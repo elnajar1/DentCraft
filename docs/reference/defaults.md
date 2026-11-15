@@ -9,8 +9,9 @@ they are kept apart:
 - **Proposed**: what DentCraft should use. Based on generally published prosthodontic guidance;
   each must be checked against the material maker's instructions for use before release 0.3.
 
-Atomica's defaults were **not observed** (see `workflow.md`, Sources). The one measured Atomica
-result, a lower posterior crown, has a mean shell thickness near 1.0 mm.
+- **Atomica**: read from its parameter panel on 2026-11-15 (see `workflow.md`, Sources). The one
+  measured Atomica result, the lower posterior crown shipped with the 1-unit sample, has a mean
+  shell thickness near 1.0 mm; designs made in the walk could not be exported (credits).
 
 ## How the reference programs treat defaults
 
@@ -47,6 +48,32 @@ to them. Gap D2: mark a slider whose value differs from the material default and
 | Watertight single-shell output | on for printed materials, off for milled | |
 | Connector minimum | by cross-section area or by height and width; value from the material | number not published |
 
+## Observed Atomica values
+
+The panel opens with milling and the last-used material (zirconia on a fresh case after it was
+picked once; empty the very first time). Changing the material rewrites the three main numbers;
+the advanced numbers did not change between the materials tried. Lengths in mm, area in mm².
+
+| Material (production) | Min. thickness | Cement gap | Occlusal contact | Connector section |
+|---|---|---|---|---|
+| Zirconia, monolithic (milled) | 0.80 | 0.08 | 0.01 | 20 |
+| Lithium disilicate (milled) | 1.20 | 0.10 | 0.01 | not read |
+| PMMA, provisional (milled) | 1.10 | 0.08 | 0.01 | not read |
+| Composite resin (milled) | 1.00 | 0.11 | 0.01 | 20 |
+| Hybrid ceramic, full cast metal (milled) | not read | not read | not read | not read |
+| Resin, permanent (printed; default when printing is chosen) | 0.90 | 0.10 | 0.01 | not read |
+| Resin, provisional (printed) | not read | not read | not read | not read |
+
+Advanced values, the same for every material tried: mesial and distal contact 0.00, thickness
+at the margin 0.18, occlusal thickness 0.50, cement-gap transition 0.50, no-gap ("flat") band
+gap 0.06 at 60°. Sculpt brush: radius 50 (its own scale), strength 0.5, protect-selection on.
+Chart numbering: FDI. There is no per-material range shown and no colour mark on edited values.
+
+Compared with DentCraft: Atomica's cement gaps (0.08–0.11) are well above DentCraft's
+(0.03–0.06) and above the 0.05 proposed below; its zirconia minimum thickness (0.80) is above
+DentCraft's 0.7 occlusal / 0.5 wall; its connector default (20 mm², the same for zirconia and
+composite) is more than twice DentCraft's 9 mm² for zirconia.
+
 ## DentCraft today and proposed
 
 Lengths in mm, areas in mm².
@@ -76,5 +103,6 @@ Material-independent values:
 
 ## Open questions for the owner
 
-1. Which cement gap does your lab use for milled zirconia and for printed resin?
+1. Which cement gap does your lab use for milled zirconia and for printed resin? (Atomica starts
+   at 0.08 and 0.10.)
 2. Smallest finishing bur diameter on your mill (for the tool compensation default).

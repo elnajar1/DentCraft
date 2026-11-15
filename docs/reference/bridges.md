@@ -2,8 +2,9 @@
 
 How a 3-unit bridge is set up, designed and checked in the reference workflow, and the design
 this gives DentCraft's Phase 4. Written in our own words from exocad's public wiki (read
-2026-11-12). Atomica's bridge flow was **not observed** (see `workflow.md`, Sources); its
-`3 unit bridge` sample has two jaw scans and no finished design to measure.
+2026-11-12), and from driving Atomica on its `3 unit bridge` sample (2026-11-15, bridge 37–35
+with pontic 36). Atomica's bridge could not be exported (export needs paid credits), so there
+is no Atomica bridge to measure.
 
 ## Reference behaviour
 
@@ -76,6 +77,29 @@ this gives DentCraft's Phase 4. Written in our own words from exocad's public wi
 - At merge, the junction between connector and unit is joined into one watertight shell when
   the output is for printing; for milling overlapping shells are accepted.
 
+## Atomica's bridge flow (observed)
+
+- **Setup on the chart.** In the bridge tab the user clicks the two end abutments; the teeth
+  between are filled in and the middle one becomes the pontic. A summary line lists the crown
+  units and the pontic. Right-click on a unit switches it between pontic and crown. Material is
+  not chosen here.
+- **Margins** are detected for the abutments only, both in one remote run (about 75 s), then
+  each can be edited like a single crown's.
+- **Parameters** are the crown panel plus one bridge field: connector cross-section, default
+  20 mm² (the same for zirconia and composite resin). There is no pontic parameter (no distance
+  to gingiva, no base shape) and no connector position, shape, or height-and-width choice.
+- **Generation** builds abutment crowns, pontic and connectors together remotely (about 3 min,
+  stages named as for a crown). The result is a single item in the model list.
+- **Pontic base**: seen from the buccal side, the pontic's underside reaches down to the ridge;
+  it was not adjustable.
+- **Connectors** cannot be selected, moved, measured or edited after generation; only the
+  general sculpt brushes apply. No colour check of connector size or thin regions was seen.
+- **Export** is one file for the whole bridge, behind the same credit check as a crown.
+
+So Atomica keeps one number (connector area) and trusts its generator; exocad exposes every
+connector for checking and editing. DentCraft's slices below follow exocad's checks but should
+start, like Atomica, by generating everything from the chart with no extra input.
+
 ## DentCraft today
 
 - `RestorationKind::Pontic` and its step list (Anatomy, PonticBase, Occlusion, Sculpt,
@@ -120,5 +144,5 @@ Each line is one buildable slice, in order.
 
 ## Open points
 
-- Atomica's pontic and connector steps, defaults and error display: to be observed.
+- Atomica's connector default for lithium disilicate and the other materials was not read.
 - Whether the owner's lab mills bridges on 3/4 axes (common axis mandatory) or prints them.
