@@ -1,8 +1,15 @@
 DentCraft
 Copyright (c) 2026 Dr. Mahmoud ElNajar and DentCraft contributors.
-DentCraft is created by Dr. Mahmoud ElNajar and supported by 4K Dental Models (https://4kdental.com).
+DentCraft is created by Dr. Mahmoud ElNajar and developed with the support of 4K Dental Models
+(https://4kdental.com/DentCraft).
 Licensed under the MIT License or the Apache License, Version 2.0, at your option
 (LICENSE-MIT, LICENSE-APACHE).
+
+Brand assets
+
+The 4K Dental Models logos and marks in crates/dentcraft/assets/brand/ (and
+docs/assets/sponsor-4k-*.png) are not covered by MIT or Apache-2.0. All rights are reserved by
+4K Dental Models; forks must remove them. See crates/dentcraft/assets/brand/LICENSE.md.
 
 Third-party material
 

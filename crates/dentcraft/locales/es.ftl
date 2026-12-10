@@ -6,6 +6,27 @@
 ## App bar
 
 language-tip = Idioma de la interfaz
+help-menu = Ayuda
+help-menu-tip = Acerca de DentCraft y actualizaciones
+help-about = Acerca de DentCraft…
+help-check-updates = Buscar actualizaciones
+
+## About
+
+about-title = Acerca de DentCraft
+about-version = Versión { $version } · { $date } ({ $hash })
+about-licence = Licencia: { $licence }
+about-support = Desarrollado con el apoyo de 4K Dental Models
+about-support-short = Con el apoyo de 4K Dental Models
+about-website = 4kdental.com/DentCraft
+about-github = Repositorio en GitHub
+about-updates = Buscar actualizaciones
+about-credits-heading = Créditos
+about-credits-crates = Construido con Rust, eframe/egui, wgpu, glam, spade, rayon, fluent-bundle y resvg. Tokens de diseño e iconos adaptados de SolidCraft (Apache-2.0).
+about-credits-library = Biblioteca dental: { $library } (respaldo paramétrico basado en literatura pública de anatomía dental).
+about-brand-note = Las marcas de 4K Dental Models son marcas registradas de 4K Dental Models (todos los derechos reservados; excluidas de MIT/Apache-2.0).
+about-disclaimer = Software de investigación: no es un dispositivo médico aprobado ni certificado.
+about-close = Cerrar
 
 ## Browser sections
 

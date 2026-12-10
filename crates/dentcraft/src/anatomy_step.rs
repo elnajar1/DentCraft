@@ -590,6 +590,11 @@ impl AnatomyStep {
         }
     }
 
+    /// Display label for the active tooth library (folder name or parametric fallback).
+    pub fn library_label(&self) -> String {
+        self.library.label()
+    }
+
     /// Whether a tooth's first crown was built since the last call, so the view can take it in.
     pub fn take_new_crown(&mut self) -> bool {
         std::mem::take(&mut self.new_crown)

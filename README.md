@@ -19,7 +19,8 @@
 
 <p align="center">
   <a href="https://github.com/elnajar1/DentCraft/releases/tag/v0.2.1"><b>Download 0.2.1 for Windows</b></a> ·
-  <a href="CHANGELOG.md">What's new</a> · <a href="ROADMAP.md">Roadmap</a>
+  <a href="CHANGELOG.md">What's new</a> · <a href="ROADMAP.md">Roadmap</a> ·
+  Supported by <a href="https://4kdental.com/DentCraft">4K Dental Models</a>
 </p>
 
 ## Built around the crown
@@ -198,14 +199,14 @@ If you use DentCraft in research or teaching, please cite it ([CITATION.cff](CIT
 ## About
 
 DentCraft is created and maintained by **[Dr. Mahmoud ElNajar](https://github.com/elnajar1)**
-and supported by **[4K Dental Models](https://4kdental.com)**, a maker of artificial teeth and
-endodontic training models for dental students and residents.
+and developed with the support of **[4K Dental Models](https://4kdental.com/DentCraft)**, a maker
+of artificial teeth and endodontic training models for dental students and residents.
 
 <p align="center">
-  <a href="https://4kdental.com">
+  <a href="https://4kdental.com/DentCraft">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sponsor-4k-dark.png" />
-      <img src="docs/assets/sponsor-4k-light.png" alt="Supported by 4K Dental Models" width="440" />
+      <img src="docs/assets/sponsor-4k-light.png" alt="Developed with the support of 4K Dental Models" width="440" />
     </picture>
   </a>
 </p>
@@ -214,6 +215,11 @@ endodontic training models for dental students and residents.
 
 DentCraft is free and open source, licensed under either of [MIT](LICENSE-MIT) or
 [Apache-2.0](LICENSE-APACHE) at your option. See [NOTICE](NOTICE).
+
+The **4K Dental Models** logos and brand assets in
+[`crates/dentcraft/assets/brand/`](crates/dentcraft/assets/brand/LICENSE.md) (and
+`docs/assets/sponsor-4k-*.png`) are **not** covered by the MIT or Apache-2.0 licences: all rights
+are reserved by 4K Dental Models, and forks must remove them.
 
 DentCraft is independent and is not affiliated with, sponsored by or endorsed by any dental CAD
 vendor. Product names appear only to describe compatibility.
@@ -234,7 +240,7 @@ vendor. Product names appear only to describe compatibility.
 نسخة Windows جاهزة للتحميل، وmacOS وLinux متاحين بالبناء من المصدر. البرنامج مجاني للجميع؛
 الجسور وباقي أنواع التركيبات لسه ضمن خطة التطوير.
 
-صمّم البرنامج ويطوّره **د. محمود النجار**، بدعم من **[4K Dental Models](https://4kdental.com)**.
+صمّم البرنامج ويطوّره **د. محمود النجار**، بدعم من **[4K Dental Models](https://4kdental.com/DentCraft)**.
 
 البرنامج لسه في مرحلة التطوير المبكرة، ومش جهاز طبي معتمد. أي تصميم لازم يراجعه متخصص قبل
 استخدامه إكلينيكيًا. مساهماتك وملاحظاتك كفني أسنان أو طبيب مرحّب بيها جدًا.
