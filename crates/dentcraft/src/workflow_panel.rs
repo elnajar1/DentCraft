@@ -1201,6 +1201,9 @@ fn contacts_section(
                 }
                 None => {}
             }
+            if let Some(note) = &card.note {
+                ui.label(RichText::new(note).size(SIZE_SMALL).color(p.text_dim));
+            }
             if let Some(error) = &card.error {
                 ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
             }
