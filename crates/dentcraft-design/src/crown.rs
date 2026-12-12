@@ -2354,6 +2354,48 @@ mod tests {
     }
 
     #[test]
+    fn build_crown_recovers_margin_whose_vertex_mean_leaves_kernel() {
+        let mut die = prepared_stump(&StumpParams {
+            base_radius: 4.0,
+            top_radius: 3.4,
+            plate_half_width: 8.0,
+            segments: 96,
+            ..Default::default()
+        })
+        .unwrap();
+        // Bend the stump into a smooth kidney outline (like a grooved molar):
+        // the unweighted boundary vertex mean leaves the star-shaped kernel,
+        // while a non-empty kernel remains inside the concave side.
+        let warp = |p: &mut DVec3| {
+            p.x *= 1.25;
+            p.y = p.y * 0.75 + 0.18 * p.x * p.x;
+        };
+        die.mesh.positions.iter_mut().for_each(warp);
+        die.margin.iter_mut().for_each(warp);
+        let inner = intaglio(&die, 0.05);
+        let (px, py, pz) = frame(die.axis, DVec3::X).unwrap();
+        let mean = centroid(&inner.mesh, &inner.boundary).unwrap();
+        let default_polar = Polar {
+            origin: mean,
+            x: px,
+            y: py,
+            z: pz,
+        };
+        assert!(
+            matches!(
+                default_polar.ordered(&inner.mesh, &inner.boundary),
+                Err(DesignError::UnsupportedCrownOutline)
+            ),
+            "fixture must require the kernel-origin fallback"
+        );
+        let (template, cervical) = crown_template(4.0, 5.5, 64, 18).unwrap();
+        let params = CrownParams::default();
+        let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        let crown = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
+        verify(&crown, &inner, &die, &params);
+    }
+
+    #[test]
     #[ignore]
     fn perf_build_crown() {
         let die = prepared_stump(&StumpParams {
