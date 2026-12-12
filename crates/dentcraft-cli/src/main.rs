@@ -12,8 +12,18 @@ use dentcraft_mesh::TriMesh;
 use dentcraft_workflow::plan;
 use serde::Serialize;
 
+const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\nDeveloped with the support of 4K Dental Models (https://4kdental.com/DentCraft)"
+);
+
 #[derive(Parser)]
-#[command(name = "dentcraft", version, about = "Headless DentCraft dental CAD")]
+#[command(
+    name = "dentcraft",
+    version,
+    long_version = LONG_VERSION,
+    about = "Headless DentCraft dental CAD"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -330,5 +340,16 @@ mod tests {
                 command: LibraryCommand::FromSetup { .. }
             })
         ));
+    }
+
+    #[test]
+    fn long_version_credits_4k_dental_with_url() {
+        let Err(err) = Cli::try_parse_from(["dentcraft", "--version"]) else {
+            panic!("expected clap to exit with version output");
+        };
+        let text = err.to_string();
+        assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+        assert!(text.contains("4K Dental Models"), "{text}");
+        assert!(text.contains("https://4kdental.com/DentCraft"), "{text}");
     }
 }

@@ -18,6 +18,7 @@ use eframe::egui::{
 
 use crate::anatomy_step::{self, ANATOMY, AnatomyStep, LibrarySource};
 use crate::axis_step::{self, AXIS, AxisStep};
+use crate::brand::{self, BrandAsset};
 use crate::browser::{self, SECTIONS_KEY, Section, Sections};
 use crate::chart::{self, ChartEdit};
 use crate::contacts_step::{self, CONTACTS, ContactsStep};
@@ -68,6 +69,8 @@ pub struct StartOptions {
     pub workspace_menu_open: bool,
     /// Show the case setup screen even when the case has units.
     pub case_setup_open: bool,
+    /// Show the Help -> About DentCraft dialog at startup.
+    pub about_open: bool,
     /// Start in Expert mode with its strip pinned, for repeatable layout checks.
     pub expert_open: bool,
     pub screenshot: Option<PathBuf>,
@@ -229,6 +232,8 @@ pub struct DentCraftApp {
     /// The case setup screen is shown: for a new case, a case without units and from the
     /// toolbar.
     case_setup: bool,
+    /// The Help -> About DentCraft dialog is shown.
+    about_open: bool,
     /// Open and collapsed sections of the side panels.
     sections: Sections,
     /// The active viewport tool.
@@ -353,6 +358,7 @@ impl DentCraftApp {
             window_title: String::new(),
             workspace_menu: WorkspaceMenu::new(start.workspace_menu_open),
             case_setup: false,
+            about_open: start.about_open,
             sections,
             tools: Tools::default(),
             pending_measure: start.measure,
@@ -417,8 +423,8 @@ impl DentCraftApp {
                 message: format!("Autosave is off: {reason}"),
             });
         }
-        // A scripted run of a case with units goes straight to the design.
-        app.case_setup = start.case_setup_open || app.case.units.is_empty();
+        // A scripted run of a case with units (or `--open about`) skips auto-opening case setup.
+        app.case_setup = start.case_setup_open || (!start.about_open && app.case.units.is_empty());
         app
     }
 
@@ -1565,7 +1571,9 @@ impl DentCraftApp {
                     self.theme = self.theme.toggled();
                     ui.ctx().set_theme(self.theme.egui_theme());
                 }
-                ui.add_space(2.0);
+                ui.add_space(4.0);
+                self.help_menu(ui);
+                ui.add_space(4.0);
                 self.language_picker(ui);
                 ui.add_space(6.0);
                 let mut chosen = None;
@@ -1839,6 +1847,36 @@ impl DentCraftApp {
         }
     }
 
+    /// Compact Help menu in the app bar: About DentCraft and Check for updates.
+    fn help_menu(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette();
+        let response = ui
+            .add(
+                egui::Button::new(
+                    RichText::new(tr!("help-menu"))
+                        .size(SIZE_SMALL)
+                        .color(p.text),
+                )
+                .frame(false),
+            )
+            .on_hover_text(tr!("help-menu-tip"));
+        egui::Popup::menu(&response)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(4.0)
+            .show(|ui| {
+                ui.set_min_width(172.0);
+                if ui.button(tr!("help-about")).clicked() {
+                    self.about_open = true;
+                    ui.close();
+                }
+                if ui.button(tr!("help-check-updates")).clicked() {
+                    ui.ctx()
+                        .open_url(egui::OpenUrl::new_tab(brand::RELEASES_URL));
+                    ui.close();
+                }
+            });
+    }
+
     /// Compact interface-language selector of the app bar: the two-letter code, with each
     /// language listed under its own name.
     fn language_picker(&mut self, ui: &mut egui::Ui) {
@@ -1876,7 +1914,9 @@ impl DentCraftApp {
         let width = (screen.width() - 80.0).clamp(480.0, 920.0);
         let height = (screen.height() - 220.0).clamp(240.0, 720.0);
         let mut close = false;
-        let modal = egui::Modal::new(egui::Id::unique("case_setup"))
+        let modal_id = egui::Id::unique("case_setup");
+        let modal = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).fade_in(false))
             .frame(
                 egui::Frame::new()
                     .fill(p.panel)
@@ -1922,32 +1962,199 @@ impl DentCraftApp {
                     }
                 });
                 ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let dark = self.theme == ThemeKind::Dark;
+                    let brand_resp = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if let Some((tex, size)) =
+                                brand::texture(ctx, BrandAsset::Mark, 22.0, dark)
+                            {
+                                ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                    tex.id(),
+                                    size,
+                                )));
+                            }
+                            ui.label(
+                                RichText::new(tr!("about-support-short"))
+                                    .size(SIZE_SMALL)
+                                    .color(p.text_dim),
+                            );
+                        })
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(brand::SUPPORT_URL);
+                    if brand_resp.clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(brand::SUPPORT_URL));
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let start = !self.case.units.is_empty();
+                        let label = tr!(if start {
+                            "case-setup-start"
+                        } else {
+                            "case-setup-close"
+                        });
+                        let button = egui::Button::new(RichText::new(label).color(if start {
+                            egui::Color32::WHITE
+                        } else {
+                            p.text
+                        }))
+                        .min_size(vec2(120.0, 30.0));
+                        let button = if start { button.fill(p.accent) } else { button };
+                        let tip = tr!(if start {
+                            "case-setup-start-tip"
+                        } else {
+                            "case-setup-close-tip"
+                        });
+                        if ui.add(button).on_hover_text(tip).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if close || modal.should_close() {
+            self.case_setup = false;
+        }
+    }
+
+    /// Help -> About DentCraft modal: version, build metadata, licence, 4K Dental Models
+    /// support credit, links and open-source / tooth-library credits.
+    fn about_modal(&mut self, ctx: &egui::Context) {
+        if !self.about_open || self.recovery_prompt.is_some() {
+            return;
+        }
+        let p = self.palette();
+        let dark = self.theme == ThemeKind::Dark;
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 80.0).clamp(360.0, 520.0);
+        let mut close = false;
+        let modal_id = egui::Id::unique("about_dentcraft");
+        let modal = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).fade_in(false))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(RADIUS_LG))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.add(
+                        egui::Image::new(egui::load::SizedTexture::new(
+                            self.logo_large.id(),
+                            [48.0, 48.0],
+                        ))
+                        .corner_radius(CornerRadius::same(RADIUS_LG)),
+                    );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new("DentCraft").heading().strong().color(p.text));
+                        ui.label(
+                            RichText::new(tr!(
+                                "about-version",
+                                version = brand::VERSION,
+                                date = brand::BUILD_DATE,
+                                hash = brand::GIT_HASH
+                            ))
+                            .size(SIZE_SMALL)
+                            .color(p.text_dim),
+                        );
+                        ui.label(
+                            RichText::new(tr!("about-licence", licence = brand::LICENCE))
+                                .size(SIZE_SMALL)
+                                .color(p.text_dim),
+                        );
+                    });
+                });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    if let Some((tex, size)) =
+                        brand::texture(ctx, BrandAsset::Horizontal, 54.0, dark)
+                    {
+                        let img = ui
+                            .add(
+                                egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(brand::SUPPORT_URL);
+                        if img.clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(brand::SUPPORT_URL));
+                        }
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(RichText::new(tr!("about-support")).color(p.text));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.hyperlink_to(tr!("about-website"), brand::SUPPORT_URL);
+                            ui.label(RichText::new("·").color(p.text_dim));
+                            ui.hyperlink_to(tr!("about-github"), brand::REPO_URL);
+                            ui.label(RichText::new("·").color(p.text_dim));
+                            ui.hyperlink_to(tr!("about-updates"), brand::RELEASES_URL);
+                        });
+                    });
+                });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                ui.label(
+                    RichText::new(tr!("about-credits-heading"))
+                        .size(SIZE_SMALL)
+                        .strong()
+                        .color(p.text),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tr!("about-credits-crates"))
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tr!(
+                        "about-credits-library",
+                        library = self.anatomy.library_label()
+                    ))
+                    .size(SIZE_SMALL)
+                    .color(p.text_dim),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tr!("about-brand-note"))
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(tr!("about-disclaimer"))
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
+
+                ui.add_space(14.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let start = !self.case.units.is_empty();
-                    let label = tr!(if start {
-                        "case-setup-start"
-                    } else {
-                        "case-setup-close"
-                    });
-                    let button = egui::Button::new(RichText::new(label).color(if start {
-                        egui::Color32::WHITE
-                    } else {
-                        p.text
-                    }))
-                    .min_size(vec2(120.0, 30.0));
-                    let button = if start { button.fill(p.accent) } else { button };
-                    let tip = tr!(if start {
-                        "case-setup-start-tip"
-                    } else {
-                        "case-setup-close-tip"
-                    });
-                    if ui.add(button).on_hover_text(tip).clicked() {
+                    let button = egui::Button::new(RichText::new(tr!("about-close")).color(p.text))
+                        .min_size(vec2(96.0, 28.0));
+                    if ui.add(button).clicked() {
                         close = true;
                     }
                 });
             });
         if close || modal.should_close() {
-            self.case_setup = false;
+            self.about_open = false;
         }
     }
 
@@ -2059,7 +2266,7 @@ impl DentCraftApp {
     }
 
     fn scan_list(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        if self.objects.is_empty() {
+        if self.objects.is_empty() && !self.case_setup && !self.about_open {
             ui.label(
                 RichText::new(tr!("scans-empty"))
                     .size(SIZE_SMALL)
@@ -2496,7 +2703,7 @@ impl DentCraftApp {
             }
         }
         let p = self.palette();
-        if self.objects.is_empty() {
+        if self.objects.is_empty() && !self.case_setup && !self.about_open {
             let mut clicked = false;
             let area = egui::Rect::from_center_size(rect.center(), vec2(420.0, 260.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
@@ -2990,6 +3197,7 @@ impl eframe::App for DentCraftApp {
             .show(ui, |ui| self.central(ui));
 
         self.case_setup_modal(&ctx);
+        self.about_modal(&ctx);
         self.confirm_discard_modal(&ctx);
         self.confirm_close_modal(&ctx);
         self.recovery_modal(&ctx);

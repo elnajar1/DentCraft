@@ -4,6 +4,7 @@ mod anatomy_step;
 mod app;
 mod args;
 mod axis_step;
+mod brand;
 mod browser;
 mod chart;
 mod contacts_step;
@@ -106,6 +107,7 @@ fn main() -> ExitCode {
         hide: args.hide,
         workspace_menu_open: args.open == Some(OpenArg::WorkspaceMenu),
         case_setup_open: args.open == Some(OpenArg::CaseSetup),
+        about_open: args.open == Some(OpenArg::About),
         expert_open: args.open == Some(OpenArg::ExpertStrip),
         screenshot: args.screenshot,
         measure: args.measure,

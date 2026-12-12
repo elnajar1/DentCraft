@@ -15,8 +15,18 @@ use crate::theme::ThemeKind;
 /// Default window size, in logical points.
 pub const DEFAULT_SIZE: [u32; 2] = [1600, 1000];
 
+const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\nDeveloped with the support of 4K Dental Models (https://4kdental.com/DentCraft)"
+);
+
 #[derive(Debug, Parser)]
-#[command(name = "dentcraft", version, about = "DentCraft — open dental CAD")]
+#[command(
+    name = "dentcraft",
+    version,
+    long_version = LONG_VERSION,
+    about = "DentCraft — open dental CAD"
+)]
 pub struct Args {
     /// Scan files to open (STL, PLY or OBJ).
     pub files: Vec<PathBuf>,
@@ -43,7 +53,7 @@ pub struct Args {
     #[arg(long, value_name = "ROLE", value_parser = parse_role)]
     pub hide: Vec<ScanRole>,
 
-    /// Popup to show open at startup, e.g. for a screenshot: workspace-menu.
+    /// Popup to show open at startup, e.g. for a screenshot: workspace-menu, case-setup, about.
     #[arg(long, value_enum, value_name = "POPUP")]
     pub open: Option<OpenArg>,
 
@@ -177,6 +187,8 @@ pub enum OpenArg {
     WorkspaceMenu,
     /// The case setup screen: teeth chart, material and scans.
     CaseSetup,
+    /// The Help -> About DentCraft dialog.
+    About,
 }
 
 /// Parses a scan role as written on the command line.
@@ -537,5 +549,15 @@ mod tests {
         assert!(Args::try_parse_from(["dentcraft", "--margin", "99@0,0,0"]).is_err());
         assert!(Args::try_parse_from(["dentcraft", "--tooth", "50"]).is_err());
         assert!(Args::try_parse_from(["dentcraft", "--step", "sculpt"]).is_err());
+    }
+
+    #[test]
+    fn open_about_and_long_version_work() {
+        let args = Args::try_parse_from(["dentcraft", "--open", "about"]).unwrap();
+        assert_eq!(args.open, Some(OpenArg::About));
+        let err = Args::try_parse_from(["dentcraft", "--version"]).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+        assert!(text.contains("https://4kdental.com/DentCraft"), "{text}");
     }
 }

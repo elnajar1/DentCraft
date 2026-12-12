@@ -282,6 +282,11 @@ mod tests {
             ("tooth_type", "molar".into()),
             ("arch", "upper".into()),
             ("kind", "Crown".into()),
+            ("version", "0.2.1".into()),
+            ("date", "2026-12-10".into()),
+            ("hash", "70882f9".into()),
+            ("licence", "MIT OR Apache-2.0".into()),
+            ("library", "DentCraft parametric".into()),
         ]);
         for id in ids(Language::English.source()) {
             for language in Language::ALL {
