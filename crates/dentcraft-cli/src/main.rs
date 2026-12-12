@@ -51,6 +51,8 @@ enum Command {
         #[command(subcommand)]
         command: LibraryCommand,
     },
+    /// Run the DentCraft Model Context Protocol (MCP) server over stdio.
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -235,6 +237,15 @@ fn run(command: Command) -> Result<String, String> {
         Command::Library {
             command: LibraryCommand::FromSetup { setup, out },
         } => library_from_setup(&load_mesh(&setup).map_err(|e| e.to_string())?, &out),
+        Command::Mcp => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to start async runtime: {e}"))?;
+            rt.block_on(dentcraft_mcp::run_stdio())
+                .map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }
     }
 }
 
@@ -330,5 +341,11 @@ mod tests {
                 command: LibraryCommand::FromSetup { .. }
             })
         ));
+    }
+
+    #[test]
+    fn mcp_is_a_subcommand() {
+        let cli = Cli::try_parse_from(["dentcraft", "mcp"]);
+        assert!(matches!(cli.map(|c| c.command), Ok(Command::Mcp)));
     }
 }
