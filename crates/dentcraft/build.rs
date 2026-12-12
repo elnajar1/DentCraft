@@ -1,5 +1,6 @@
 //! Records the build date (UTC) and short git commit hash for the About dialog.
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,11 +8,64 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:rerun-if-changed=build.rs");
 
+    watch_git_head();
+
     let date = build_date_utc();
     let hash = git_short_hash().unwrap_or_else(|| "unknown".to_owned());
 
     println!("cargo:rustc-env=DENTCRAFT_BUILD_DATE={date}");
     println!("cargo:rustc-env=DENTCRAFT_GIT_HASH={hash}");
+}
+
+/// Emits `cargo:rerun-if-changed` directives for the current worktree's `HEAD`,
+/// the branch ref it points to, and `packed-refs`, so Cargo reruns this script
+/// whenever `HEAD` moves across commits or branches (including in git worktrees
+/// sharing a `CARGO_TARGET_DIR`).
+fn watch_git_head() {
+    let Some(head_path) = git_path("HEAD") else {
+        return;
+    };
+    emit_rerun_if_exists(&head_path);
+    if let Ok(contents) = std::fs::read_to_string(&head_path)
+        && let Some(reference) = contents.trim().strip_prefix("ref:")
+    {
+        let reference = reference.trim();
+        if !reference.is_empty()
+            && let Some(ref_path) = git_path(reference)
+        {
+            emit_rerun_if_exists(&ref_path);
+        }
+    }
+    if let Some(packed_refs) = git_path("packed-refs") {
+        emit_rerun_if_exists(&packed_refs);
+    }
+}
+
+fn git_path(name: &str) -> Option<PathBuf> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--git-path", name])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        std::env::current_dir().ok().map(|cwd| cwd.join(path))
+    }
+}
+
+fn emit_rerun_if_exists(path: &Path) {
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 }
 
 fn build_date_utc() -> String {
