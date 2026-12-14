@@ -21,7 +21,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use dentcraft_case::{Arch, Case, ContactDesign, Design, Fdi, ScanRole};
 use dentcraft_design::{
-    AdaptParams, Crown, CrownParams as BuildParams, InnerSurface, adapt_to_neighbours,
+    AdaptParams, Crown, CrownParams as BuildParams, DesignError, InnerSurface, adapt_to_neighbours,
     signed_distance_map,
 };
 use dentcraft_mesh::{Aabb, Bvh, TriMesh};
@@ -77,6 +77,8 @@ pub struct ContactsCard {
     pub antagonist: bool,
     /// What the step is busy with.
     pub busy: Option<&'static str>,
+    /// Recoverable fallback note when adaptation would fold the crown.
+    pub note: Option<String>,
     pub error: Option<String>,
 }
 
@@ -117,6 +119,8 @@ pub const MAP_MAX_MM: f64 = 0.3;
 pub const THIN_WARNING: &str = "Occlusion needs a thinner crown than the material allows \u{2014} reduce the antagonist contact or adjust the prep";
 /// Shown when there is no opposing-jaw scan.
 pub const NO_ANTAGONIST: &str = "No opposing-jaw scan: occlusion is skipped";
+/// Shown when contact adaptation would fold or intersect the crown and the original crown is kept.
+pub const FOLD_FALLBACK_NOTE: &str = "Contact adaptation would fold the crown \u{2014} keeping the original crown; inspect the distance map.";
 /// Renderer id of the crown mesh, clear of the other steps' ids.
 const MESH: MeshId = MeshId(u64::MAX - 3);
 /// First edit group of this step's drags, clear of the other steps' groups.
@@ -453,9 +457,61 @@ struct Outcome {
     shown: Shown,
     mesh: Arc<MeshData>,
     adapted: Option<Adapted>,
+    note: Option<(Stamp, String)>,
 }
 
 type Message = Result<Outcome, (Fdi, Option<Shown>, String)>;
+
+/// Outcome of attempting to adapt `base` to its neighbours and antagonist.
+enum AdaptOutcome {
+    Adapted(Adapted),
+    Folded { stamp: Stamp, note: String },
+}
+
+fn adapt_result_to_outcome(
+    stamp: Stamp,
+    crown: Crown,
+    result: Result<dentcraft_design::AdaptReport, DesignError>,
+) -> Result<AdaptOutcome, String> {
+    match result {
+        Ok(r) => Ok(AdaptOutcome::Adapted(Adapted {
+            stamp,
+            crown: Arc::new(crown),
+            report: ContactReport {
+                mesial: r.mesial_contact,
+                distal: r.distal_contact,
+                occlusal: r.min_occlusal_distance,
+                moved_area: r.moved_area,
+                thickness_ok: r.thickness_ok,
+            },
+        })),
+        Err(DesignError::CrownIntersection) => Ok(AdaptOutcome::Folded {
+            stamp,
+            note: FOLD_FALLBACK_NOTE.to_owned(),
+        }),
+        Err(e) => Err(describe(e)),
+    }
+}
+
+fn adapt_or_fallback(
+    stamp: Stamp,
+    surface: &InnerSurface,
+    params: &BuildParams,
+    mesial: Option<&TriMesh>,
+    distal: Option<&TriMesh>,
+    antagonist: Option<&TriMesh>,
+) -> Result<AdaptOutcome, String> {
+    let mut crown = (*stamp.base).clone();
+    let adapt = AdaptParams {
+        proximal_contact: stamp.contacts.proximal_contact,
+        occlusal_clearance: stamp.contacts.occlusal_clearance,
+        ..AdaptParams::default()
+    };
+    let result = adapt_to_neighbours(
+        &mut crown, surface, params, &adapt, mesial, distal, antagonist,
+    );
+    adapt_result_to_outcome(stamp, crown, result)
+}
 
 fn run(job: Job) -> Result<Outcome, String> {
     let bounds = job
@@ -478,36 +534,28 @@ fn run(job: Job) -> Result<Outcome, String> {
         .and_then(|a| antagonist_near(a, &bounds));
     let mut shown = job.shown;
     let mut adapted = None;
+    let mut note = None;
     if let Some((stamp, surface, params)) = job.adapt {
-        let mut crown = (*stamp.base).clone();
-        let adapt = AdaptParams {
-            proximal_contact: stamp.contacts.proximal_contact,
-            occlusal_clearance: stamp.contacts.occlusal_clearance,
-            ..AdaptParams::default()
-        };
-        let r = adapt_to_neighbours(
-            &mut crown,
+        match adapt_or_fallback(
+            stamp,
             &surface,
             &params,
-            &adapt,
             mesial.as_ref(),
             distal.as_ref(),
             antagonist.as_ref(),
-        )
-        .map_err(describe)?;
-        let crown = Arc::new(crown);
-        shown.crown = crown.clone();
-        adapted = Some(Adapted {
-            stamp,
-            crown,
-            report: ContactReport {
-                mesial: r.mesial_contact,
-                distal: r.distal_contact,
-                occlusal: r.min_occlusal_distance,
-                moved_area: r.moved_area,
-                thickness_ok: r.thickness_ok,
-            },
-        });
+        )? {
+            AdaptOutcome::Adapted(a) => {
+                shown.crown = a.crown.clone();
+                adapted = Some(a);
+            }
+            AdaptOutcome::Folded {
+                stamp,
+                note: message,
+            } => {
+                shown.crown = stamp.base.clone();
+                note = Some((stamp, message));
+            }
+        }
     }
     let mesh = &shown.crown.mesh;
     let all: Vec<u32> = (0..mesh.positions.len() as u32).collect();
@@ -549,6 +597,7 @@ fn run(job: Job) -> Result<Outcome, String> {
         shown,
         mesh: Arc::new(mesh),
         adapted,
+        note,
     })
 }
 
@@ -615,6 +664,8 @@ pub struct ContactsStep {
     auto: BTreeMap<Fdi, Arc<Crown>>,
     /// "Adapt" was pressed.
     adapt_requested: bool,
+    /// Teeth whose last adaptation fell back to the un-adapted crown because it would fold.
+    notes: BTreeMap<Fdi, (Stamp, String)>,
     /// The last adaptation of the tooth failed.
     error: Option<(Fdi, String)>,
     /// The opposing jaw's mesh, copied once.
@@ -651,6 +702,7 @@ impl ContactsStep {
             adapted: BTreeMap::new(),
             auto: BTreeMap::new(),
             adapt_requested: false,
+            notes: BTreeMap::new(),
             error: None,
             antagonist: None,
             next_group: FIRST_GROUP,
@@ -735,7 +787,14 @@ impl ContactsStep {
             .get(&tooth)
             .map(|t| t.contacts)
             .unwrap_or_default();
+        let current_stamp = base.and_then(|b| Self::stamp(case, objects, tooth, b));
         let current = base.and_then(|b| self.current(case, objects, tooth, b));
+        let note = current_stamp.as_ref().and_then(|stamp| {
+            self.notes
+                .get(&tooth)
+                .filter(|(s, _)| s == stamp)
+                .map(|(_, text)| text.clone())
+        });
         let busy = upstream.or(match self.running {
             Some(true) => Some("Adapting crown\u{2026}"),
             Some(false) => Some("Measuring distances\u{2026}"),
@@ -755,6 +814,7 @@ impl ContactsStep {
             outdated: current.is_none() && self.adapted.contains_key(&tooth),
             antagonist: antagonist_scan(objects, tooth).is_some(),
             busy,
+            note,
             error: self
                 .error
                 .as_ref()
@@ -808,7 +868,12 @@ impl ContactsStep {
                     self.map_available = o.map_available;
                     if let Some(a) = o.adapted {
                         self.error = self.error.take().filter(|(t, _)| *t != o.shown.tooth);
+                        self.notes.remove(&o.shown.tooth);
                         self.adapted.insert(o.shown.tooth, a);
+                    } else if let Some(note) = o.note {
+                        self.error = self.error.take().filter(|(t, _)| *t != o.shown.tooth);
+                        self.adapted.remove(&o.shown.tooth);
+                        self.notes.insert(o.shown.tooth, note);
                     }
                     *self.mesh.borrow_mut() = Some(o.mesh);
                     self.shown = Some(o.shown);
@@ -1205,5 +1270,111 @@ mod tests {
             design.teeth.is_empty(),
             "back to the default, the entry goes"
         );
+    }
+
+    #[test]
+    fn fold_fallback_keeps_original_crown_with_note_and_clears_error() {
+        let base = Arc::new(Crown {
+            mesh: TriMesh::new(vec![], vec![]),
+            margin_vertices: vec![],
+            report: dentcraft_design::CrownReport {
+                min_thickness: 0.5,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+        let stamp = Stamp {
+            base: base.clone(),
+            contacts: ContactDesign::default(),
+            jaw: MeshId(1),
+            antagonist: None,
+        };
+        let outcome = adapt_result_to_outcome(
+            stamp.clone(),
+            (*base).clone(),
+            Err(DesignError::CrownIntersection),
+        )
+        .expect("fold should fall back instead of returning an error");
+        let AdaptOutcome::Folded {
+            stamp: folded_stamp,
+            note,
+        } = outcome
+        else {
+            panic!("expected Folded fallback");
+        };
+        assert!(folded_stamp == stamp);
+        assert_eq!(note, FOLD_FALLBACK_NOTE);
+
+        // Non-fold errors still surface as errors.
+        let err = adapt_result_to_outcome(
+            stamp.clone(),
+            (*base).clone(),
+            Err(DesignError::InvalidCrownSurface),
+        );
+        assert!(err.is_err());
+
+        // Receiving a Folded outcome clears any prior error, drops any stale adaptation,
+        // keeps the distance map, and exposes the note on the card.
+        let mut step = ContactsStep::new(None);
+        step.error = Some((t(36), "old error".to_owned()));
+        step.auto.insert(t(36), base.clone());
+        let shown = Shown {
+            reference: MapReference::All,
+            tooth: t(36),
+            crown: base.clone(),
+            jaw: MeshId(1),
+            antagonist: None,
+        };
+        let empty_mesh = Arc::new(TriMesh::new(vec![], vec![]));
+        let mesh = Arc::new(MeshData::from_mesh(&empty_mesh));
+        step.tx
+            .send(Ok(Outcome {
+                map_available: true,
+                shown: shown.clone(),
+                mesh,
+                adapted: None,
+                note: Some((stamp.clone(), note.clone())),
+            }))
+            .unwrap();
+        let mut case = Case::new("test");
+        let objects = vec![crate::objects::SceneObject {
+            id: MeshId(1),
+            name: "lower.stl".to_owned(),
+            path: std::path::PathBuf::from("lower.stl"),
+            role: ScanRole::Lower,
+            color: [200, 200, 200],
+            visible: true,
+            opacity: 1.0,
+            auto_hidden: false,
+            state: crate::objects::ObjectState::Ready(Box::new(crate::loader::Loaded {
+                mesh: (*empty_mesh).clone(),
+                bvh: Bvh::build(&empty_mesh),
+                render: Arc::new(MeshData::from_mesh(&empty_mesh)),
+            })),
+        }];
+        step.update(StepFrame {
+            case: &case,
+            objects: &objects,
+            tooth: Some(t(36)),
+            placed: Some((base.clone(), DVec3::X)),
+            surface: None,
+            prep: None,
+            jaw: Some((MeshId(1), empty_mesh)),
+        });
+        assert!(step.adapted(&case, &objects, t(36), &base).is_none());
+        let card = step.card(&case, &objects, t(36), Some(&base), None);
+        assert_eq!(card.error, None);
+        assert_eq!(card.note.as_deref(), Some(FOLD_FALLBACK_NOTE));
+        assert_eq!(card.map_available, Some(true));
+
+        // Changing a contact target invalidates the stamp and clears the stale note.
+        case.design
+            .teeth
+            .entry(t(36))
+            .or_default()
+            .contacts
+            .proximal_contact = -0.05;
+        let updated = step.card(&case, &objects, t(36), Some(&base), None);
+        assert_eq!(updated.note, None);
     }
 }

@@ -125,6 +125,149 @@ fn polyline_distance(p: DVec3, line: &[DVec3]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// Signed twice-area and area centroid `(2A, centroid)` of a 2D polygon.
+fn polygon_area_and_centroid(poly: &[DVec2]) -> Option<(f64, DVec2)> {
+    if poly.len() < 3 {
+        return None;
+    }
+    let mut area2 = 0.0;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let c = a.perp_dot(b);
+        area2 += c;
+        cx += (a.x + b.x) * c;
+        cy += (a.y + b.y) * c;
+    }
+    if !area2.is_finite() || area2.abs() < 1e-12 {
+        return None;
+    }
+    let centroid = DVec2::new(cx / (3.0 * area2), cy / (3.0 * area2));
+    centroid.is_finite().then_some((area2, centroid))
+}
+
+/// Exact convex 2D kernel of a simple polygon via half-plane clipping
+/// (Sutherland–Hodgman): every point strictly inside the returned convex
+/// polygon sees every edge of `poly` in strictly monotonic polar order.
+fn polygon_kernel(poly: &[DVec2]) -> Vec<DVec2> {
+    let Some((area2, _)) = polygon_area_and_centroid(poly) else {
+        return Vec::new();
+    };
+    let ccw: Vec<DVec2> = if area2 < 0.0 {
+        poly.iter().rev().copied().collect()
+    } else {
+        poly.to_vec()
+    };
+    let mut lo = DVec2::splat(f64::INFINITY);
+    let mut hi = DVec2::splat(f64::NEG_INFINITY);
+    for &p in &ccw {
+        if !p.is_finite() {
+            return Vec::new();
+        }
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    let mut kernel = vec![
+        DVec2::new(lo.x, lo.y),
+        DVec2::new(hi.x, lo.y),
+        DVec2::new(hi.x, hi.y),
+        DVec2::new(lo.x, hi.y),
+    ];
+    for i in 0..ccw.len() {
+        let a = ccw[i];
+        let b = ccw[(i + 1) % ccw.len()];
+        let edge = b - a;
+        if edge.length_squared() < 1e-24 {
+            continue;
+        }
+        let inside = |p: DVec2| edge.perp_dot(p - a) >= 0.0;
+        let intersect = |p: DVec2, q: DVec2| {
+            let d = q - p;
+            let denom = edge.perp_dot(d);
+            if denom.abs() < 1e-18 {
+                p
+            } else {
+                let t = -edge.perp_dot(p - a) / denom;
+                p + d * t.clamp(0.0, 1.0)
+            }
+        };
+        let mut next = Vec::with_capacity(kernel.len() + 1);
+        for j in 0..kernel.len() {
+            let cur = kernel[j];
+            let nxt = kernel[(j + 1) % kernel.len()];
+            let cur_in = inside(cur);
+            let nxt_in = inside(nxt);
+            if cur_in && nxt_in {
+                next.push(nxt);
+            } else if cur_in {
+                next.push(intersect(cur, nxt));
+            } else if nxt_in {
+                next.push(intersect(cur, nxt));
+                next.push(nxt);
+            }
+        }
+        kernel = next;
+        if kernel.len() < 3 {
+            return Vec::new();
+        }
+    }
+    kernel
+}
+
+/// Finds a strictly interior point of the projected boundary's star-shaped
+/// kernel, as close as safely possible to `center` (first trying the polygon
+/// area centroid if it lies in the kernel, else nudging the closest point on
+/// the kernel boundary inward toward the kernel's area centroid).
+fn star_origin(
+    mesh: &TriMesh,
+    boundary: &[u32],
+    center: DVec3,
+    x: DVec3,
+    y: DVec3,
+) -> Option<DVec3> {
+    let poly: Vec<DVec2> = boundary
+        .iter()
+        .map(|&v| {
+            let d = *mesh.positions.get(v as usize)? - center;
+            Some(DVec2::new(d.dot(x), d.dot(y)))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let kernel = polygon_kernel(&poly);
+    let (_, kernel_centroid) = polygon_area_and_centroid(&kernel)?;
+    // Closest point on the convex kernel boundary to (0, 0), then stepped
+    // strictly inside toward the kernel's area centroid so no edge lies on a
+    // polar ray.
+    let mut best = kernel_centroid;
+    let mut best_d2 = f64::INFINITY;
+    for i in 0..kernel.len() {
+        let a = kernel[i];
+        let b = kernel[(i + 1) % kernel.len()];
+        let e = b - a;
+        let len2 = e.length_squared();
+        let p = if len2 < 1e-24 {
+            a
+        } else {
+            let t = (-a.dot(e) / len2).clamp(0.0, 1.0);
+            a + e * t
+        };
+        let d2 = p.length_squared();
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = p;
+        }
+    }
+    let inward = kernel_centroid - best;
+    let dist = inward.length();
+    let shift = if dist < 1e-12 {
+        kernel_centroid
+    } else {
+        best + inward * (0.5_f64.min(dist * 0.25) / dist)
+    };
+    Some(center + x * shift.x + y * shift.y)
+}
+
 fn centroid(mesh: &TriMesh, boundary: &[u32]) -> Option<DVec3> {
     if boundary.is_empty() {
         return None;
@@ -831,12 +974,13 @@ pub fn build_crown(
     let axis = unit_axis(inner.axis).map_err(|_| DesignError::InvalidCrownSurface)?;
     let (px, py, pz) = frame(axis, x).or_else(|_| frame(axis, y))?;
     let margin_center = centroid(&inner.mesh, &inner.boundary).unwrap();
+    let axial_drop = (margin_center - placement.origin).dot(pz).max(0.0);
     // Keep the radial certificate below both the preparation and the seated
     // template. Raising its pole to the margin can turn a valid anatomical
     // shoulder's radial Jacobian negative without any surface intersection.
     // An axial shift leaves all projected margin angles and offsets unchanged.
-    let polar = Polar {
-        origin: margin_center - pz * (margin_center - placement.origin).dot(pz).max(0.0),
+    let mut polar = Polar {
+        origin: margin_center - pz * axial_drop,
         x: px,
         y: py,
         z: pz,
@@ -845,7 +989,19 @@ pub fn build_crown(
     if (0..inner.mesh.triangles.len()).any(|i| inner.mesh.triangle_cross(i).dot(pz) >= 0.0) {
         return Err(DesignError::InvalidCrownSurface);
     }
-    let margin_angles = polar.ordered(&inner.mesh, &inner.boundary)?;
+    // When a scalloped or asymmetric margin is not star-shaped about its
+    // unweighted vertex mean, fall back to a point strictly inside its 2D
+    // star-shaped kernel as close as safely possible to the margin centre.
+    let margin_angles = match polar.ordered(&inner.mesh, &inner.boundary) {
+        Ok(angles) => angles,
+        Err(DesignError::UnsupportedCrownOutline) => {
+            let shifted = star_origin(&inner.mesh, &inner.boundary, margin_center, px, py)
+                .ok_or(DesignError::UnsupportedCrownOutline)?;
+            polar.origin = shifted - pz * axial_drop;
+            polar.ordered(&inner.mesh, &inner.boundary)?
+        }
+        Err(e) => return Err(e),
+    };
     let margin: Vec<_> = margin_angles
         .iter()
         .map(|v| inner.mesh.positions[v.1 as usize])
@@ -2129,6 +2285,114 @@ mod tests {
         assert!(crown_template(3.0, f64::NAN, 16, 8).is_err());
         assert!(crown_template(3.0, 4.0, 3, 8).is_err());
         assert!(crown_template(3.0, 4.0, 16, 0).is_err());
+    }
+
+    #[test]
+    fn star_origin_recovers_kernel_pole_and_rejects_degenerate_polygons() {
+        // Degenerate / empty inputs return empty kernel and None.
+        assert!(polygon_kernel(&[]).is_empty());
+        assert!(polygon_kernel(&[DVec2::ZERO, DVec2::X]).is_empty());
+        assert!(polygon_kernel(&[DVec2::ZERO, DVec2::X, DVec2::new(2.0, 0.0)]).is_empty());
+        assert!(polygon_kernel(&[DVec2::ZERO, DVec2::X, DVec2::new(f64::NAN, 1.0)]).is_empty());
+
+        // An L-shaped polygon whose unweighted vertex mean (crowded along the outer arms)
+        // lies outside the corner kernel still has a valid non-empty kernel.
+        let mut pts = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(6.0, 0.0),
+            DVec2::new(6.0, 2.0),
+            DVec2::new(2.0, 2.0),
+            DVec2::new(2.0, 6.0),
+            DVec2::new(0.0, 6.0),
+        ];
+        // Add extra vertices along the two far arms in order so the vertex mean falls outside the L.
+        for k in (1..10).rev() {
+            let t = k as f64 / 10.0;
+            pts.insert(2, DVec2::new(6.0, 2.0 * t));
+        }
+        let positions: Vec<DVec3> = pts.iter().map(|p| DVec3::new(p.x, p.y, 0.0)).collect();
+        let boundary: Vec<u32> = (0..positions.len() as u32).collect();
+        let mesh = TriMesh::new(positions, vec![]);
+        let mean = centroid(&mesh, &boundary).unwrap();
+        let bad_polar = Polar {
+            origin: mean,
+            x: DVec3::X,
+            y: DVec3::Y,
+            z: DVec3::Z,
+        };
+        assert!(matches!(
+            bad_polar.ordered(&mesh, &boundary),
+            Err(DesignError::UnsupportedCrownOutline)
+        ));
+        let shifted = star_origin(&mesh, &boundary, mean, DVec3::X, DVec3::Y).unwrap();
+        let good_polar = Polar {
+            origin: shifted,
+            x: DVec3::X,
+            y: DVec3::Y,
+            z: DVec3::Z,
+        };
+        assert!(good_polar.ordered(&mesh, &boundary).is_ok());
+
+        // A spiral/C-shaped polygon with an empty kernel must return None.
+        let spiral = [
+            DVec2::new(0.0, 0.0),
+            DVec2::new(8.0, 0.0),
+            DVec2::new(8.0, 8.0),
+            DVec2::new(0.0, 8.0),
+            DVec2::new(0.0, 6.0),
+            DVec2::new(6.0, 6.0),
+            DVec2::new(6.0, 2.0),
+            DVec2::new(2.0, 2.0),
+            DVec2::new(2.0, 4.0),
+            DVec2::new(4.0, 4.0),
+            DVec2::new(4.0, 5.0),
+            DVec2::new(1.0, 5.0),
+            DVec2::new(1.0, 1.0),
+            DVec2::new(0.0, 1.0),
+        ];
+        assert!(polygon_kernel(&spiral).is_empty());
+    }
+
+    #[test]
+    fn build_crown_recovers_margin_whose_vertex_mean_leaves_kernel() {
+        let mut die = prepared_stump(&StumpParams {
+            base_radius: 4.0,
+            top_radius: 3.4,
+            plate_half_width: 8.0,
+            segments: 96,
+            ..Default::default()
+        })
+        .unwrap();
+        // Bend the stump into a smooth kidney outline (like a grooved molar):
+        // the unweighted boundary vertex mean leaves the star-shaped kernel,
+        // while a non-empty kernel remains inside the concave side.
+        let warp = |p: &mut DVec3| {
+            p.x *= 1.25;
+            p.y = p.y * 0.75 + 0.18 * p.x * p.x;
+        };
+        die.mesh.positions.iter_mut().for_each(warp);
+        die.margin.iter_mut().for_each(warp);
+        let inner = intaglio(&die, 0.05);
+        let (px, py, pz) = frame(die.axis, DVec3::X).unwrap();
+        let mean = centroid(&inner.mesh, &inner.boundary).unwrap();
+        let default_polar = Polar {
+            origin: mean,
+            x: px,
+            y: py,
+            z: pz,
+        };
+        assert!(
+            matches!(
+                default_polar.ordered(&inner.mesh, &inner.boundary),
+                Err(DesignError::UnsupportedCrownOutline)
+            ),
+            "fixture must require the kernel-origin fallback"
+        );
+        let (template, cervical) = crown_template(4.0, 5.5, 64, 18).unwrap();
+        let params = CrownParams::default();
+        let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        let crown = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
+        verify(&crown, &inner, &die, &params);
     }
 
     #[test]

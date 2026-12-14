@@ -110,6 +110,34 @@ Using `docs/reference/bridges.md` and cases 03 (3-unit), Atomica's 3-unit and 4-
 Quality checks before export (watertight, self-intersection, minimum thickness, connector area,
 margin fit), the design report (HTML/JSON), then release 0.3 with the owner's approval.
 
+## Phase 6 — Beat cloud & credit-gated CAD (offline, free, open)
+
+Driven by `docs/reference/occlutrace.md` and `docs/reference/workflow.md`. DentCraft keeps its
+structural advantage — **open source, completely offline, free with no per-unit credits, patient
+data never leaves the machine, every parameter visible** — while matching and surpassing the
+high-throughput workflows of cloud and credit-gated tools. Each bullet below is sized as one
+self-contained PR:
+
+1. **Design with defaults (`GEd` / `GO3`)** *(1 PR)*: after the margin is confirmed, one primary
+   action runs insertion axis, inner surface, anatomy placement and contact adaptation in sequence,
+   displaying each stage name and progress with Cancel, and lands directly on the review view.
+2. **Headless batch mode and review queue (`GO1`)** *(1 PR)*: add `dentcraft-cli batch <dir>` to
+   process a folder of cases end to end (margin detection, design with defaults, export and status
+   manifest), paired with a review queue panel in the app grouping cases into *Needs check*,
+   *Ready* and *Working* so technicians step through flagged cases without waiting.
+3. **Bite alignment step (`GO7`)** *(1 PR)*: add bite alignment as both an independent step/tool
+   and a `dentcraft-cli bite-align` command — registers opposing full-arch or quadrant scans from
+   tooth surfaces, supports exclusion-region painting over artifacts, displays the occlusal contact
+   map and cross-section, and writes the aligned opposing scan as a new file while keeping the
+   original untouched.
+4. **Printable model builder (`GO8`)** *(1 PR)*: generate print-ready arch base models directly
+   from the case scans with a choice of removable die (socketed) or loose die, plus an optional
+   posterior articulator attachment when both arches are present, exporting one watertight STL per
+   part.
+5. **Multi-case ZIP export with CAM sidecar (`GO10` / `G9b`)** *(1 PR)*: package one or many ready
+   cases into a single ZIP archive containing per-unit/bridge STLs, an optional `+Z` insertion-axis
+   CAM orientation toggle, and open JSON construction metadata beside each mesh.
+
 ## How the work is run
 
 - Order: 0 → 1 and 2 in parallel → 3 → 4 → 5. Phases 2–4 are lists of small single-purpose
