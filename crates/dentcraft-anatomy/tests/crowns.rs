@@ -529,3 +529,20 @@ fn no_triangle_faces_into_the_crown() {
         );
     }
 }
+
+#[test]
+fn every_fdi_tooth_is_radially_single_valued_about_cervical_pole() {
+    let mut bad = Vec::new();
+    for fdi in Fdi::all() {
+        let t = crown(fdi, &CrownParams::default());
+        let pole = dentcraft_anatomy::radial_pole(&t.mesh, &t.cervical);
+        let failing = dentcraft_anatomy::radially_failing(&t.mesh, pole, 0.0);
+        if !failing.is_empty() {
+            bad.push((fdi.code(), failing.len()));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "parametric teeth failing build_crown radial check: {bad:?}"
+    );
+}

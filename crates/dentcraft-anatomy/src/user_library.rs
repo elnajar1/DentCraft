@@ -680,7 +680,7 @@ pub fn radially_failing(mesh: &TriMesh, pole: DVec3, margin: f64) -> Vec<usize> 
 /// Smooths the neighbourhood of the faces failing the radial test until none fails with
 /// [`RADIAL_MARGIN`]; the cervical line stays fixed. Bounded by [`REPAIR_ROUNDS`] and
 /// [`REPAIR_MAX_MOVE`].
-fn repair_radial(mesh: &mut TriMesh, cervical: &[u32]) -> Result<RadialRepair, String> {
+pub(crate) fn repair_radial(mesh: &mut TriMesh, cervical: &[u32]) -> Result<RadialRepair, String> {
     let pole = radial_pole(mesh, cervical);
     let faces = radially_failing(mesh, pole, 0.0).len();
     let original = mesh.positions.clone();
