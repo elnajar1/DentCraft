@@ -18,9 +18,10 @@ fn main() {
 }
 
 /// Emits `cargo:rerun-if-changed` directives for the current worktree's `HEAD`,
-/// the branch ref it points to, and `packed-refs`, so Cargo reruns this script
-/// whenever `HEAD` moves across commits or branches (including in git worktrees
-/// sharing a `CARGO_TARGET_DIR`).
+/// the branch ref it points to (or its nearest existing ancestor directory when
+/// the ref is currently packed), and `packed-refs`, so Cargo reruns this script
+/// whenever `HEAD` moves across commits or branches (including after `git gc` /
+/// `git pack-refs` and in git worktrees sharing a `CARGO_TARGET_DIR`).
 fn watch_git_head() {
     let Some(head_path) = git_path("HEAD") else {
         return;
@@ -33,7 +34,7 @@ fn watch_git_head() {
         if !reference.is_empty()
             && let Some(ref_path) = git_path(reference)
         {
-            emit_rerun_if_exists(&ref_path);
+            emit_rerun_for_path_or_ancestor(&ref_path);
         }
     }
     if let Some(packed_refs) = git_path("packed-refs") {
@@ -65,6 +66,18 @@ fn git_path(name: &str) -> Option<PathBuf> {
 fn emit_rerun_if_exists(path: &Path) {
     if path.exists() {
         println!("cargo:rerun-if-changed={}", path.display());
+    }
+}
+
+/// Emits `cargo:rerun-if-changed` for `path` if it exists, or otherwise for its
+/// nearest existing ancestor directory so creating a new loose ref file after
+/// `git pack-refs` still invalidates the build script.
+fn emit_rerun_for_path_or_ancestor(path: &Path) {
+    for candidate in path.ancestors() {
+        if candidate.exists() {
+            println!("cargo:rerun-if-changed={}", candidate.display());
+            return;
+        }
     }
 }
 
