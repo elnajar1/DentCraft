@@ -34,7 +34,7 @@ pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
 
 pub mod margin;
 pub mod orient;
-pub use margin::{Margin, MarginTracer};
+pub use margin::{Margin, MarginTracer, PROPOSAL_MARGIN_LENGTH_MM};
 pub use orient::{JawFrame, arch_front, jaw_frame, occlusal_direction};
 pub use synthetic::{FinishLine, ToothParams, prepared_tooth};
 

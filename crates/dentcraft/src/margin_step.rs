@@ -83,7 +83,7 @@ impl Mode {
 }
 
 /// The margin of a plausible tooth is this long, in millimetres.
-const MARGIN_LENGTH_MM: std::ops::RangeInclusive<f64> = 8.0..=45.0;
+const MARGIN_LENGTH_MM: std::ops::RangeInclusive<f64> = dentcraft_design::PROPOSAL_MARGIN_LENGTH_MM;
 /// ... and its centroid is at most this far from the click, in millimetres.
 const MAX_SEED_OFFSET_MM: f64 = 8.0;
 
@@ -1551,9 +1551,9 @@ mod tests {
         assert_eq!(step.card(t(33)).note, Some(trace_note()));
         assert!(design.is_empty());
 
-        // Too short (6.3 mm), too long, and far from the click are all implausible.
+        // Too short (6.3 mm), too long (59.7 mm), and far from the click are all implausible.
         let far = ring(4.0, 40).into_iter().map(|p| p + DVec3::X * 30.0);
-        for points in [ring(1.0, 40), ring(8.0, 40), far.collect()] {
+        for points in [ring(1.0, 40), ring(9.5, 40), far.collect()] {
             step.shared.borrow_mut().leave_manual(Mode::Auto);
             step.finish(propose_job(), margin_of(points), &mut design, &mut history);
             assert_eq!(step.shared.borrow().mode, Mode::Manual);
