@@ -68,6 +68,32 @@ pub struct AxisResult {
     pub min_draft_deg: f64,
 }
 
+/// One prepared abutment of a bridge: its preparation triangles on the jaw scan and optionally its
+/// traced margin curve.
+#[derive(Clone, Copy, Debug)]
+pub struct AbutmentRef<'a> {
+    pub region: &'a [u32],
+    pub margin: Option<&'a [DVec3]>,
+}
+
+/// Result of a common bridge insertion-axis search across one or more abutments.
+#[derive(Clone, Debug)]
+pub struct CommonAxisResult {
+    /// Shared unit insertion direction pointing away from the preparations.
+    pub axis: DVec3,
+    /// Sum of occluded centroid areas across all abutments (mm²).
+    pub total_undercut_area: f64,
+    /// Worst-case (minimum) fifth-percentile axial wall draft across abutments (degrees).
+    pub min_draft_deg: f64,
+    /// Maximum margin overhang depth across abutments with margins (mm), or `None` when no
+    /// abutment supplied a margin.
+    pub max_margin_overhang_mm: Option<f64>,
+    /// Angle in degrees from the normalized initial axis.
+    pub tilt_deg: f64,
+    /// Per-abutment metrics evaluated at the chosen shared `axis`, in input order.
+    pub per_abutment: Vec<AxisResult>,
+}
+
 /// Area-weighted unit normal, or `None` for invalid indices, nonfinite geometry,
 /// an empty/zero-area region, or cancelling normals. Duplicate triangle indices count once.
 pub fn average_normal(mesh: &TriMesh, region: &[u32]) -> Option<DVec3> {
@@ -226,6 +252,211 @@ pub fn best_insertion_axis_with_margin_and_params(
     params: &UndercutParams,
 ) -> Result<AxisResult, DesignError> {
     search(mesh, region, Some(margin), initial, max_tilt_deg, params)
+}
+
+/// Search one shared insertion axis for all abutments of a bridge.
+///
+/// Objective order matches [`best_insertion_axis_with_margin`]:
+/// 1. Minimize the worst-case (maximum) margin overhang depth across abutments that supply a
+///    margin, rejecting directions where any margin projection is invalid.
+/// 2. Minimize total occluded undercut area summed across all abutments.
+/// 3. Maximize the worst-case (minimum) fifth-percentile axial-wall draft across abutments.
+/// 4. Minimize tilt from `initial` (or the average of abutment normals when omitted).
+pub fn best_common_insertion_axis(
+    mesh: &TriMesh,
+    abutments: &[AbutmentRef<'_>],
+    initial: Option<DVec3>,
+    max_tilt_deg: f64,
+) -> Result<CommonAxisResult, DesignError> {
+    best_common_insertion_axis_with_params(
+        mesh,
+        abutments,
+        initial,
+        max_tilt_deg,
+        &UndercutParams::default(),
+    )
+}
+
+/// Common bridge insertion-axis search with an explicit horizontal noise threshold.
+pub fn best_common_insertion_axis_with_params(
+    mesh: &TriMesh,
+    abutments: &[AbutmentRef<'_>],
+    initial: Option<DVec3>,
+    max_tilt_deg: f64,
+    params: &UndercutParams,
+) -> Result<CommonAxisResult, DesignError> {
+    params.validate()?;
+    if !max_tilt_deg.is_finite() || !(0.0..=90.0).contains(&max_tilt_deg) {
+        return Err(DesignError::InvalidParameter(
+            "max_tilt_deg must be in [0, 90]",
+        ));
+    }
+    if abutments.is_empty() {
+        return Err(DesignError::EmptyRegion);
+    }
+    struct Prepared<'a> {
+        region: Region,
+        margin: Option<&'a [DVec3]>,
+        all: Vec<Sample>,
+        sampled: Vec<Sample>,
+        average: Option<DVec3>,
+    }
+    let mut preps = Vec::with_capacity(abutments.len());
+    let mut normal_sum = DVec3::ZERO;
+    for a in abutments {
+        let mut region = Region::new(mesh, a.region)?;
+        region.min_undercut_depth = params.min_undercut_depth;
+        let all = samples(&region.mesh);
+        let sampled = stratified(&all, 2048);
+        let average = average_normal(mesh, a.region);
+        if let Some(n) = average {
+            normal_sum += n;
+        }
+        preps.push(Prepared {
+            region,
+            margin: a.margin,
+            all,
+            sampled,
+            average,
+        });
+    }
+    let mean_normal = (normal_sum.length_squared() > 1e-24).then(|| normal_sum.normalize());
+    let initial = unit_axis(initial.or(mean_normal).ok_or(DesignError::InvalidAxis)?)?;
+    let total_area: f64 = preps
+        .iter()
+        .flat_map(|p| p.all.iter())
+        .map(|s| s.area)
+        .sum();
+    let area_tolerance = total_area * 1e-10;
+    let margin_tolerance = preps
+        .iter()
+        .map(|p| p.region.tolerance)
+        .fold(0.0_f64, f64::max);
+    let any_margin = preps.iter().any(|p| p.margin.is_some());
+    let limit = max_tilt_deg.to_radians();
+    let frame = Frame::new(DVec3::ZERO, initial);
+    let mut directions = vec![initial];
+    if let Some(n) = mean_normal.filter(|n| n.dot(initial) >= limit.cos()) {
+        directions.push(n);
+    }
+    for p in &preps {
+        if let Some(n) = p.average.filter(|n| n.dot(initial) >= limit.cos()) {
+            directions.push(n);
+        }
+    }
+    if limit > 0.0 {
+        for i in 1..=96 {
+            let angle = (1.0 - (1.0 - limit.cos()) * i as f64 / 96.0).acos();
+            directions.push(direction(frame, angle, i as f64 * 2.399_963_229_728_653));
+        }
+    }
+    let evaluate_common = |axis: DVec3, full: bool| -> AxisResult {
+        let mut total_undercut = 0.0;
+        let mut min_draft = f64::INFINITY;
+        for p in &preps {
+            let set = if full { &p.all } else { &p.sampled };
+            let r = evaluate(&p.region, set, axis, initial);
+            total_undercut += r.undercut_area;
+            min_draft = min_draft.min(r.min_draft_deg);
+        }
+        AxisResult {
+            margin_overhang: None,
+            axis,
+            undercut_area: total_undercut,
+            tilt_deg: axis.dot(initial).clamp(-1.0, 1.0).acos().to_degrees(),
+            min_draft_deg: if min_draft.is_finite() {
+                min_draft
+            } else {
+                0.0
+            },
+        }
+    };
+    let choose_batch = |dirs: &[DVec3]| -> Result<AxisResult, DesignError> {
+        if any_margin {
+            let measured: Vec<_> = dirs
+                .par_iter()
+                .filter_map(|&axis| {
+                    let mut max_depth = 0.0_f64;
+                    for p in &preps {
+                        if let Some(margin) = p.margin {
+                            let m =
+                                crate::margin_overhang::measure(&p.region, margin, axis).ok()?;
+                            max_depth = max_depth.max(m.depth);
+                        }
+                    }
+                    Some((axis, max_depth))
+                })
+                .collect();
+            let minimum = measured
+                .iter()
+                .map(|&(_, d)| d)
+                .fold(f64::INFINITY, f64::min);
+            measured
+                .par_iter()
+                .filter(|&&(_, d)| d <= minimum + margin_tolerance)
+                .map(|&(axis, _)| evaluate_common(axis, false))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .reduce(|a, b| prefer(a, b, area_tolerance))
+                .ok_or(DesignError::InvalidMargin)
+        } else {
+            dirs.par_iter()
+                .map(|&axis| evaluate_common(axis, false))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .reduce(|a, b| prefer(a, b, area_tolerance))
+                .ok_or(DesignError::InvalidAxis)
+        }
+    };
+
+    let mut best = choose_batch(&directions)?;
+    let mut step = limit / 5.0;
+    for _ in 0..5 {
+        if step == 0.0 {
+            break;
+        }
+        let frame = Frame::new(DVec3::ZERO, best.axis);
+        let mut dirs = vec![best.axis];
+        for radius in [0.5, 1.0] {
+            for i in 0..16 {
+                let d = direction(frame, step * radius, TAU * i as f64 / 16.0);
+                if d.dot(initial) >= limit.cos() - 1e-14 {
+                    dirs.push(d);
+                }
+            }
+        }
+        best = choose_batch(&dirs)?;
+        step *= 0.35;
+    }
+
+    let mut per_abutment = Vec::with_capacity(preps.len());
+    let mut total_undercut_area = 0.0;
+    let mut min_draft_deg = f64::INFINITY;
+    let mut max_margin_overhang_mm: Option<f64> = None;
+    for p in &preps {
+        let mut r = evaluate(&p.region, &p.all, best.axis, initial);
+        if let Some(margin) = p.margin {
+            let m = crate::margin_overhang::measure(&p.region, margin, best.axis)?;
+            max_margin_overhang_mm =
+                Some(max_margin_overhang_mm.map_or(m.depth, |cur| cur.max(m.depth)));
+            r.margin_overhang = Some(m);
+        }
+        total_undercut_area += r.undercut_area;
+        min_draft_deg = min_draft_deg.min(r.min_draft_deg);
+        per_abutment.push(r);
+    }
+    Ok(CommonAxisResult {
+        axis: best.axis,
+        total_undercut_area,
+        min_draft_deg: if min_draft_deg.is_finite() {
+            min_draft_deg
+        } else {
+            0.0
+        },
+        max_margin_overhang_mm,
+        tilt_deg: best.axis.dot(initial).clamp(-1.0, 1.0).acos().to_degrees(),
+        per_abutment,
+    })
 }
 
 fn search(
@@ -759,6 +990,83 @@ mod tests {
         let normal = unit_axis(DVec3::new(-0.0, 0.0, 1.0)).unwrap();
         assert_eq!(normal.x.to_bits(), 0.0_f64.to_bits());
         assert_eq!(normal.y.to_bits(), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn common_bridge_axis_compromises_between_two_tilted_abutments() {
+        // Two abutments 16 mm apart, tilted +8° and -8° in the XZ plane with 10° wall taper,
+        // so +Z (the bisector) has zero undercut on both while either individual axis undercuts
+        // the opposite abutment.
+        let left = prepared_stump(&StumpParams {
+            base_radius: 3.0,
+            top_radius: 2.1, // ~10° taper over 5 mm height
+            height: 5.0,
+            tilt_deg: 8.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let right = prepared_stump(&StumpParams {
+            base_radius: 3.0,
+            top_radius: 2.1,
+            height: 5.0,
+            tilt_deg: -8.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let shift = DVec3::new(16.0, 0.0, 0.0);
+        let mut positions = left.mesh.positions.clone();
+        let v_off = positions.len() as u32;
+        let t_off = left.mesh.triangles.len() as u32;
+        positions.extend(right.mesh.positions.iter().map(|&p| p + shift));
+        let mut triangles = left.mesh.triangles.clone();
+        triangles.extend(
+            right
+                .mesh
+                .triangles
+                .iter()
+                .map(|&[a, b, c]| [a + v_off, b + v_off, c + v_off]),
+        );
+        let combined = TriMesh::new(positions, triangles);
+        let right_region: Vec<u32> = right.region.iter().map(|&t| t + t_off).collect();
+        let right_margin: Vec<DVec3> = right.margin.iter().map(|&p| p + shift).collect();
+
+        let abutments = [
+            AbutmentRef {
+                region: &left.region,
+                margin: Some(&left.margin),
+            },
+            AbutmentRef {
+                region: &right_region,
+                margin: Some(&right_margin),
+            },
+        ];
+        let res = best_common_insertion_axis(&combined, &abutments, None, 30.0).unwrap();
+        assert_eq!(res.per_abutment.len(), 2);
+        assert!(
+            res.total_undercut_area < 1e-6,
+            "expected zero total undercut, got {}",
+            res.total_undercut_area
+        );
+        assert!(
+            res.axis.angle_between(DVec3::Z).to_degrees() < 2.0,
+            "expected near-bisector +Z, got {}",
+            res.axis
+        );
+        assert!(res.max_margin_overhang_mm.unwrap() < 1e-6);
+
+        // Degenerate inputs are rejected cleanly.
+        assert!(matches!(
+            best_common_insertion_axis(&combined, &[], None, 30.0),
+            Err(DesignError::EmptyRegion)
+        ));
+        assert!(matches!(
+            best_common_insertion_axis(&combined, &abutments, Some(DVec3::NAN), 30.0),
+            Err(DesignError::InvalidAxis)
+        ));
+        assert!(matches!(
+            best_common_insertion_axis(&combined, &abutments, None, 95.0),
+            Err(DesignError::InvalidParameter(_))
+        ));
     }
 
     #[test]

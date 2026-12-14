@@ -173,6 +173,8 @@ impl Case {
     }
 
     /// Sets or replaces the restoration on a tooth. Connectors that no longer fit are dropped.
+    /// Setting a pontic automatically connects it to adjacent connectable units; setting a
+    /// connectable unit next to an existing pontic connects them too.
     pub fn set_unit(&mut self, tooth: Fdi, kind: RestorationKind) {
         match self.units.iter_mut().find(|u| u.tooth == tooth) {
             Some(unit) => unit.kind = kind,
@@ -180,6 +182,17 @@ impl Case {
         }
         if !kind.can_connect() {
             self.connectors.retain(|c| !c.touches(tooth));
+            return;
+        }
+        let neighbours: Vec<Fdi> = self
+            .units
+            .iter()
+            .filter(|u| u.tooth != tooth && u.tooth.is_adjacent(tooth) && u.kind.can_connect())
+            .filter(|u| kind == RestorationKind::Pontic || u.kind == RestorationKind::Pontic)
+            .map(|u| u.tooth)
+            .collect();
+        for neighbour in neighbours {
+            self.set_connected(tooth, neighbour, true);
         }
     }
 
@@ -225,6 +238,27 @@ impl Case {
             }
         }
         groups
+    }
+
+    /// Prepared abutment teeth in the same multi-unit bridge as `tooth`, ordered along the arch.
+    /// Returns an empty list when `tooth` is a single unit or has fewer than two abutments.
+    pub fn bridge_abutments(&self, tooth: Fdi) -> Vec<Fdi> {
+        let Some(group) = self
+            .bridges()
+            .into_iter()
+            .find(|g| g.len() > 1 && g.contains(&tooth))
+        else {
+            return Vec::new();
+        };
+        let abutments: Vec<Fdi> = group
+            .into_iter()
+            .filter(|&t| self.unit(t).is_some_and(|u| u.kind.has_preparation()))
+            .collect();
+        if abutments.len() >= 2 {
+            abutments
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn scan(&self, role: ScanRole) -> Option<&Scan> {
@@ -509,6 +543,35 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn pontic_auto_connects_to_adjacent_connectable_units_in_either_order() {
+        // Pontic added between existing crowns auto-connects both sides.
+        let mut case = Case::new("bridge-auto");
+        case.set_unit(t(14), RestorationKind::Crown);
+        case.set_unit(t(16), RestorationKind::Crown);
+        case.set_unit(t(15), RestorationKind::Pontic);
+        assert!(case.is_connected(t(14), t(15)));
+        assert!(case.is_connected(t(15), t(16)));
+        assert!(case.validate().is_empty());
+        assert_eq!(case.bridge_abutments(t(14)), vec![t(16), t(14)]);
+        assert_eq!(case.bridge_abutments(t(15)), vec![t(16), t(14)]);
+
+        // Pontic added first, then crowns beside it auto-connect too; veneers do not.
+        let mut reverse = Case::new("bridge-reverse");
+        reverse.set_unit(t(25), RestorationKind::Pontic);
+        reverse.set_unit(t(24), RestorationKind::Veneer);
+        assert!(!reverse.is_connected(t(24), t(25)));
+        reverse.set_unit(t(26), RestorationKind::Coping);
+        assert!(reverse.is_connected(t(25), t(26)));
+        reverse.set_unit(t(24), RestorationKind::Crown);
+        assert!(reverse.is_connected(t(24), t(25)));
+        // Manual disconnect still works.
+        assert!(reverse.set_connected(t(24), t(25), false));
+        assert!(!reverse.is_connected(t(24), t(25)));
+        // Single abutment bridge has no multi-abutment common-axis group.
+        assert!(reverse.bridge_abutments(t(26)).is_empty());
     }
 
     #[test]

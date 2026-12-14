@@ -681,9 +681,20 @@ impl DentCraftApp {
             StepAction::AxisFromView => {
                 if let Some(tooth) = self.tooth {
                     let dir = -self.viewport.camera.forward().as_dvec3();
-                    self.axis
-                        .set_from_view(&mut self.case.design, &mut self.history, tooth, dir);
+                    let bridge = self.case.bridge_abutments(tooth);
+                    self.axis.set_from_view(
+                        &mut self.case.design,
+                        &mut self.history,
+                        tooth,
+                        &bridge,
+                        dir,
+                    );
                 }
+                return;
+            }
+            StepAction::SetBridgeCommonAxis(on) => {
+                let occlusal = self.occlusal(self.tooth);
+                self.axis.set_bridge_common(on, occlusal);
                 return;
             }
             StepAction::ApplyParameters(scope) => {
@@ -927,7 +938,7 @@ impl DentCraftApp {
             && has_margin
             && self
                 .axis
-                .card(&self.case.design, tooth, None)
+                .card(&self.case.design, tooth, 0, None)
                 .error
                 .is_none()
         {
@@ -2120,9 +2131,10 @@ impl DentCraftApp {
             margin: self.tooth.map(|t| self.margin.card(t)),
             needs_trace: &needs_trace,
             orient: Some(self.orient.card(self.case.design.jaw_frame.is_some())),
-            axis: self
-                .tooth
-                .map(|t| self.axis.card(&self.case.design, t, occlusal)),
+            axis: self.tooth.map(|t| {
+                let abutments = self.case.bridge_abutments(t).len();
+                self.axis.card(&self.case.design, t, abutments, occlusal)
+            }),
             inner: self
                 .tooth
                 .map(|t| self.inner.card(&self.case.design, &self.case.material, t)),
@@ -2370,12 +2382,16 @@ impl DentCraftApp {
             .filter(|s| s.id == StepId::InsertionAxis)
             .and(self.tooth);
         let occlusal = self.occlusal(tooth);
+        let bridge_abutments = tooth
+            .map(|t| self.case.bridge_abutments(t))
+            .unwrap_or_default();
         self.axis.update(axis_step::StepFrame {
             design: &mut self.case.design,
             history: &mut self.history,
             objects: &self.objects,
             margin: &mut self.margin,
             tooth,
+            bridge_abutments,
             occlusal,
         });
         self.pending_inner_step();
@@ -2763,7 +2779,14 @@ impl DentCraftApp {
         let cards = [
             (
                 "Insertion axis",
-                self.axis.card(&self.case.design, tooth, occlusal).error,
+                self.axis
+                    .card(
+                        &self.case.design,
+                        tooth,
+                        self.case.bridge_abutments(tooth).len(),
+                        occlusal,
+                    )
+                    .error,
             ),
             ("Margin", self.margin.card(tooth).error),
             ("Inner surface", inner_error),

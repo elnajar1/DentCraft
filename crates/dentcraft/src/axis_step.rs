@@ -13,7 +13,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use dentcraft_case::{Design, Fdi, ToothDesign};
 use dentcraft_design::{
-    MarginTracer, UndercutParams, best_insertion_axis_with_margin, undercut_map,
+    AbutmentRef, MarginTracer, UndercutParams, best_common_insertion_axis,
+    best_insertion_axis_with_margin, undercut_map,
 };
 use dentcraft_mesh::TriMesh;
 use dentcraft_render::{MeshData, MeshId, Overlay, colormap};
@@ -42,6 +43,32 @@ const MAX_TILT_DEG: f64 = 30.0;
 /// Undo label of setting the axis (on entry, "Best axis", "From view").
 pub fn set_label(tooth: Fdi) -> String {
     format!("Set insertion axis {tooth}")
+}
+
+/// Undo label of setting one shared insertion axis across a bridge's abutments.
+pub fn bridge_label(teeth: &[Fdi]) -> String {
+    let list = teeth
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("Set bridge insertion axis {list}")
+}
+
+/// Sets the same insertion axis on every tooth in `teeth` as one undoable edit.
+pub fn set_axes(
+    design: &mut Design,
+    history: &mut History,
+    teeth: &[Fdi],
+    axis: DVec3,
+    label: &str,
+    group: Option<EditGroup>,
+) {
+    let before = design.clone();
+    for &tooth in teeth {
+        design.teeth.entry(tooth).or_default().insertion_axis = Some(axis);
+    }
+    history.record(label, before, design, group);
 }
 
 /// Vertex colour of an undercut `depth` (mm) over the scan: alpha 0 (the scan's own colour) below
@@ -150,9 +177,11 @@ pub(crate) fn region_centroid(mesh: &TriMesh, region: &[u32]) -> DVec3 {
     }
 }
 
-/// The preparation found inside a margin.
+/// The preparation(s) found inside the margin(s).
 struct Prep {
-    region: Vec<u32>,
+    /// Per-abutment `(tooth, region)` pairs, starting with the active tooth.
+    abutments: Vec<(Fdi, Vec<u32>)>,
+    /// Centroid of the active tooth's preparation (where the arrow handle sits).
     centroid: DVec3,
 }
 
@@ -264,15 +293,17 @@ enum Want {
     Fixed(DVec3),
 }
 
-/// Identifies the preparation: the tooth and its stored margin curve.
-type Key = (Fdi, Vec<DVec3>);
+/// Identifies the preparation(s): the active tooth and every `(abutment, margin)` pair included in
+/// the axis calculation (1 entry for a single tooth, or all abutments when sharing one bridge
+/// axis).
+type Key = (Fdi, Vec<(Fdi, Vec<DVec3>)>);
 
 struct Job {
     key: Key,
     scan: MeshId,
     mesh: Arc<TriMesh>,
     tracer: Arc<MarginTracer>,
-    seed: DVec3,
+    seeds: Vec<DVec3>,
     prep: Option<Arc<Prep>>,
     want: Want,
 }
@@ -293,40 +324,80 @@ fn run(job: Job) -> Result<Outcome, String> {
     let prep = match job.prep {
         Some(p) => p,
         None => {
-            let region = prep_region(&job.tracer, &job.key.1, job.seed)?;
-            let centroid = region_centroid(mesh, &region);
-            Arc::new(Prep { region, centroid })
+            let mut abutments = Vec::with_capacity(job.key.1.len());
+            for ((tooth, curve), &seed) in job.key.1.iter().zip(&job.seeds) {
+                let region = prep_region(&job.tracer, curve, seed)?;
+                abutments.push((*tooth, region));
+            }
+            let centroid = region_centroid(mesh, &abutments[0].1);
+            Arc::new(Prep {
+                abutments,
+                centroid,
+            })
         }
     };
     let err = |e: dentcraft_design::DesignError| capitalize(&e.to_string());
-    // Seating the margin comes first: the search minimises the margin overhang
-    // (beyond the seal band), then occluded area, draft and tilt.
-    let (result, best) = match job.want {
-        Want::Best(initial) => (
-            best_insertion_axis_with_margin(mesh, &prep.region, &job.key.1, initial, MAX_TILT_DEG)
-                .map_err(err)?,
-            true,
-        ),
-        Want::Fixed(axis) => (
-            best_insertion_axis_with_margin(mesh, &prep.region, &job.key.1, Some(axis), 0.0)
-                .map_err(err)?,
-            false,
-        ),
+    let (axis, best, min_draft_deg) = if prep.abutments.len() > 1 {
+        let refs: Vec<AbutmentRef<'_>> = prep
+            .abutments
+            .iter()
+            .zip(&job.key.1)
+            .map(|((_, region), (_, margin))| AbutmentRef {
+                region,
+                margin: Some(margin.as_slice()),
+            })
+            .collect();
+        match job.want {
+            Want::Best(initial) => {
+                let r =
+                    best_common_insertion_axis(mesh, &refs, initial, MAX_TILT_DEG).map_err(err)?;
+                (r.axis, true, r.min_draft_deg)
+            }
+            Want::Fixed(axis) => {
+                let r = best_common_insertion_axis(mesh, &refs, Some(axis), 0.0).map_err(err)?;
+                (r.axis, false, r.min_draft_deg)
+            }
+        }
+    } else {
+        let region = &prep.abutments[0].1;
+        let margin = &job.key.1[0].1;
+        // Seating the margin comes first: the search minimises the margin overhang
+        // (beyond the seal band), then occluded area, draft and tilt.
+        match job.want {
+            Want::Best(initial) => {
+                let r =
+                    best_insertion_axis_with_margin(mesh, region, margin, initial, MAX_TILT_DEG)
+                        .map_err(err)?;
+                (r.axis, true, r.min_draft_deg)
+            }
+            Want::Fixed(axis) => {
+                let r = best_insertion_axis_with_margin(mesh, region, margin, Some(axis), 0.0)
+                    .map_err(err)?;
+                (r.axis, false, r.min_draft_deg)
+            }
+        }
     };
-    let map = undercut_map(mesh, &prep.region, result.axis).map_err(err)?;
     let mut colors = vec![[0.0; 4]; mesh.positions.len()];
-    for (&v, &d) in map.vertices.iter().zip(&map.horizontal_depths) {
-        colors[v as usize] = undercut_color(d);
+    let mut total_undercut = 0.0;
+    for (_, region) in &prep.abutments {
+        let map = undercut_map(mesh, region, axis).map_err(err)?;
+        total_undercut += map.undercut_area;
+        for (&v, &d) in map.vertices.iter().zip(&map.horizontal_depths) {
+            let c = undercut_color(d);
+            if c[3] > colors[v as usize][3] {
+                colors[v as usize] = c;
+            }
+        }
     }
     let colors = MeshData::with_colors(mesh, &colors).map_err(|e| e.to_string())?;
     Ok(Outcome {
         key: job.key,
         scan: job.scan,
         prep,
-        axis: result.axis,
+        axis,
         best,
-        undercut_mm2: map.undercut_area,
-        min_draft_deg: result.min_draft_deg,
+        undercut_mm2: total_undercut,
+        min_draft_deg,
         colors: Arc::new(colors),
     })
 }
@@ -340,6 +411,8 @@ pub struct StepFrame<'a> {
     pub margin: &'a mut MarginStep,
     /// Tooth being worked on, when the step is active.
     pub tooth: Option<Fdi>,
+    /// All abutments in the active tooth's bridge (2 or more), or empty for a single crown.
+    pub bridge_abutments: Vec<Fdi>,
     /// The jaw's occlusal direction, once it is oriented.
     pub occlusal: Option<DVec3>,
 }
@@ -349,6 +422,9 @@ pub struct AxisStep {
     shared: Rc<RefCell<Shared>>,
     key: Option<Key>,
     prep: Option<Arc<Prep>>,
+    /// Share one common insertion axis across all abutments of a bridge (`G2c`). On by default;
+    /// technicians can uncheck for 5-axis milling or printed bridges.
+    bridge_common: bool,
     /// Axis, area and draft of the shown map.
     shown: Option<(DVec3, f64, f64)>,
     /// The tooth's preparation has been searched for its best axis this visit.
@@ -374,6 +450,7 @@ impl AxisStep {
             shared: Rc::default(),
             key: None,
             prep: None,
+            bridge_common: true,
             shown: None,
             searched: false,
             failed: false,
@@ -394,6 +471,23 @@ impl AxisStep {
         *self = Self::new(self.repaint.take());
     }
 
+    /// Toggles whether a multi-abutment bridge shares one common insertion axis (`G2c`).
+    pub fn set_bridge_common(&mut self, on: bool, occlusal: Option<DVec3>) {
+        if self.bridge_common == on {
+            return;
+        }
+        self.bridge_common = on;
+        self.key = None;
+        self.prep = None;
+        self.shown = None;
+        self.searched = false;
+        self.failed = false;
+        self.error = None;
+        if on {
+            self.waiting = Some(Want::Best(occlusal));
+        }
+    }
+
     pub fn tool(&self) -> Box<dyn Tool> {
         Box::new(AxisTool {
             shared: self.shared.clone(),
@@ -406,7 +500,13 @@ impl AxisStep {
     }
 
     /// What the step panel shows for `tooth`.
-    pub fn card(&self, design: &Design, tooth: Fdi, occlusal: Option<DVec3>) -> AxisCard {
+    pub fn card(
+        &self,
+        design: &Design,
+        tooth: Fdi,
+        bridge_abutments: usize,
+        occlusal: Option<DVec3>,
+    ) -> AxisCard {
         let stored = design.teeth.get(&tooth);
         let axis = stored.and_then(|t| t.insertion_axis);
         let current = self.key.as_ref().is_some_and(|k| k.0 == tooth);
@@ -417,6 +517,8 @@ impl AxisStep {
         AxisCard {
             tooth,
             has_margin: stored.is_some_and(|t| t.margin.is_some()),
+            bridge_abutments,
+            bridge_common: self.bridge_common,
             tilt_deg: axis
                 .zip(occlusal)
                 .map(|(a, o)| a.angle_between(o).to_degrees()),
@@ -445,23 +547,37 @@ impl AxisStep {
         self.waiting = Some(Want::Best(occlusal));
     }
 
-    /// Sets the axis of `tooth` to `dir` (the reversed view direction).
+    /// Sets the axis of `tooth` (or every abutment in its bridge when sharing one axis) to `dir`
+    /// (the reversed view direction).
     pub fn set_from_view(
         &mut self,
         design: &mut Design,
         history: &mut History,
         tooth: Fdi,
+        bridge_abutments: &[Fdi],
         dir: DVec3,
     ) {
         if let Some(axis) = dir.try_normalize() {
             self.failed = false;
-            set_axis(design, history, tooth, Some(axis), &set_label(tooth), None);
+            if self.bridge_common && bridge_abutments.len() >= 2 {
+                set_axes(
+                    design,
+                    history,
+                    bridge_abutments,
+                    axis,
+                    &bridge_label(bridge_abutments),
+                    None,
+                );
+            } else {
+                set_axis(design, history, tooth, Some(axis), &set_label(tooth), None);
+            }
         }
     }
 
     /// Runs one frame: records the tool's tilts, follows the stored margin and axis, starts and
     /// finishes worker jobs.
     pub fn update(&mut self, f: StepFrame<'_>) {
+        let active_bridge = self.bridge_common && f.bridge_abutments.len() >= 2;
         let requests = std::mem::take(&mut self.shared.borrow_mut().requests);
         for request in requests {
             let Some(tooth) = f.tooth else { continue };
@@ -472,14 +588,25 @@ impl AxisStep {
                         EditGroup(self.next_group)
                     });
                     self.failed = false;
-                    set_axis(
-                        f.design,
-                        f.history,
-                        tooth,
-                        Some(axis),
-                        TILT_LABEL,
-                        Some(group),
-                    );
+                    if active_bridge {
+                        set_axes(
+                            f.design,
+                            f.history,
+                            &f.bridge_abutments,
+                            axis,
+                            TILT_LABEL,
+                            Some(group),
+                        );
+                    } else {
+                        set_axis(
+                            f.design,
+                            f.history,
+                            tooth,
+                            Some(axis),
+                            TILT_LABEL,
+                            Some(group),
+                        );
+                    }
                 }
                 Request::DragEnd => {
                     if self.drag.take().is_some() {
@@ -493,7 +620,21 @@ impl AxisStep {
             self.finish(message, f.design, f.history);
         }
         let stored = f.tooth.and_then(|t| f.design.teeth.get(&t));
-        let key = f.tooth.zip(stored.and_then(|t| t.margin.clone()));
+        let key: Option<Key> = f.tooth.and_then(|tooth| {
+            let own_margin = stored.and_then(|t| t.margin.clone())?;
+            let mut pairs = vec![(tooth, own_margin)];
+            if active_bridge {
+                for &other in &f.bridge_abutments {
+                    if other == tooth {
+                        continue;
+                    }
+                    if let Some(m) = f.design.teeth.get(&other).and_then(|t| t.margin.clone()) {
+                        pairs.push((other, m));
+                    }
+                }
+            }
+            Some((tooth, pairs))
+        });
         if key != self.key {
             self.key = key.clone();
             self.prep = None;
@@ -553,12 +694,16 @@ impl AxisStep {
             return;
         };
         let up = f.occlusal.or(axis).unwrap_or(DVec3::Z);
-        let Some(seed) = region_seed(&key.1, up, &loaded.bvh, &loaded.mesh) else {
-            self.error = Some("Cannot find the preparation inside the margin".to_owned());
-            self.waiting = None;
-            self.failed = true;
-            return;
-        };
+        let mut seeds = Vec::with_capacity(key.1.len());
+        for (_, curve) in &key.1 {
+            let Some(seed) = region_seed(curve, up, &loaded.bvh, &loaded.mesh) else {
+                self.error = Some("Cannot find the preparation inside the margin".to_owned());
+                self.waiting = None;
+                self.failed = true;
+                return;
+            };
+            seeds.push(seed);
+        }
         let Some(want) = self.waiting.take() else {
             return;
         };
@@ -567,7 +712,7 @@ impl AxisStep {
             scan,
             mesh: tracer.mesh().clone(),
             tracer,
-            seed,
+            seeds,
             prep: self.prep.clone(),
             want,
         };
@@ -610,15 +755,27 @@ impl AxisStep {
         self.new_prep |= self.prep.is_none();
         self.prep = Some(outcome.prep);
         if outcome.best {
-            let tooth = outcome.key.0;
-            set_axis(
-                design,
-                history,
-                tooth,
-                Some(outcome.axis),
-                &set_label(tooth),
-                None,
-            );
+            let teeth: Vec<Fdi> = outcome.key.1.iter().map(|(t, _)| *t).collect();
+            if teeth.len() > 1 {
+                set_axes(
+                    design,
+                    history,
+                    &teeth,
+                    outcome.axis,
+                    &bridge_label(&teeth),
+                    None,
+                );
+            } else {
+                let tooth = outcome.key.0;
+                set_axis(
+                    design,
+                    history,
+                    tooth,
+                    Some(outcome.axis),
+                    &set_label(tooth),
+                    None,
+                );
+            }
         }
         self.shown = Some((outcome.axis, outcome.undercut_mm2, outcome.min_draft_deg));
         self.shared.borrow_mut().colors = Some(ScanColors {
@@ -755,6 +912,7 @@ mod tests {
                 objects: &objects,
                 margin: &mut margin,
                 tooth: Some(tooth),
+                bridge_abutments: Vec::new(),
                 occlusal: None,
             });
         }
@@ -770,6 +928,7 @@ mod tests {
             objects: &objects,
             margin: &mut margin,
             tooth: Some(tooth),
+            bridge_abutments: Vec::new(),
             occlusal: None,
         });
         let tilted = design.teeth[&tooth].insertion_axis.unwrap();
@@ -777,5 +936,31 @@ mod tests {
         assert_eq!(history.undo_label(), Some(TILT_LABEL));
         assert_eq!(history.undo(&mut design).as_deref(), Some(TILT_LABEL));
         assert_eq!(design.teeth[&tooth].insertion_axis, Some(DVec3::Z));
+    }
+
+    #[test]
+    fn bridge_common_axis_updates_all_abutments_as_one_undo_step() {
+        let abutments = [t(14), t(16)];
+        let mut design = Design::default();
+        let mut history = History::default();
+        let mut step = AxisStep::new(None);
+        step.set_from_view(
+            &mut design,
+            &mut history,
+            t(14),
+            &abutments,
+            DVec3::new(0.0, 0.0, 2.0),
+        );
+        assert_eq!(design.teeth[&t(14)].insertion_axis, Some(DVec3::Z));
+        assert_eq!(design.teeth[&t(16)].insertion_axis, Some(DVec3::Z));
+        assert_eq!(
+            history.undo_label(),
+            Some("Set bridge insertion axis 14/16")
+        );
+        // Unchecking common axis lets a single abutment change independently.
+        step.set_bridge_common(false, None);
+        step.set_from_view(&mut design, &mut history, t(14), &abutments, DVec3::Y);
+        assert_eq!(design.teeth[&t(14)].insertion_axis, Some(DVec3::Y));
+        assert_eq!(design.teeth[&t(16)].insertion_axis, Some(DVec3::Z));
     }
 }

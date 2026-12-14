@@ -56,6 +56,8 @@ pub enum StepAction {
     BestAxis,
     /// Set the current tooth's insertion axis to the reversed view direction.
     AxisFromView,
+    /// Toggle sharing one insertion axis across all abutments of a bridge (`G2c`).
+    SetBridgeCommonAxis(bool),
     /// Set an inner-surface parameter of the current tooth; `true` while its value is dragged.
     SetInner(InnerParam, f64, bool),
     /// A drag of an inner-surface parameter ended.
@@ -143,6 +145,10 @@ pub const INNER_NEEDS_AXIS: &str = "Set the insertion axis first";
 pub struct AxisCard {
     pub tooth: Fdi,
     pub has_margin: bool,
+    /// Number of abutments in this tooth's connected bridge (0 for a single unit).
+    pub bridge_abutments: usize,
+    /// Whether the bridge abutments share one common insertion axis (`G2c`).
+    pub bridge_common: bool,
     /// Angle between the axis and the jaw's occlusal direction.
     pub tilt_deg: Option<f64>,
     /// Undercut area and minimum draft of the shown axis.
@@ -774,6 +780,21 @@ fn axis_section(
             );
             if let Some(error) = &card.error {
                 ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+            }
+            if card.bridge_abutments >= 2 {
+                let mut shared = card.bridge_common;
+                if ui
+                    .checkbox(
+                        &mut shared,
+                        format!("One axis for bridge ({} abutments)", card.bridge_abutments),
+                    )
+                    .on_hover_text(
+                        "Share one insertion axis across all abutments (uncheck for 5-axis milling or printing)",
+                    )
+                    .changed()
+                {
+                    action = Some(StepAction::SetBridgeCommonAxis(shared));
+                }
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
