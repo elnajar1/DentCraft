@@ -151,6 +151,7 @@ pub fn material_name(material: &Material) -> String {
             Material::lithium_disilicate(),
             "material-lithium-disilicate",
         ),
+        (Material::printed_resin(), "material-printed-resin"),
         (Material::pmma(), "material-pmma"),
         (Material::wax(), "material-wax"),
     ];

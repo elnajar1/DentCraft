@@ -78,6 +78,7 @@ issue-missing-jaw-scan =
 
 material-zirconia = Zirconio monolítico
 material-lithium-disilicate = Disilicato de litio
+material-printed-resin = Resina impresa (permanente)
 material-pmma = PMMA (provisional)
 material-wax = Cera / resina calcinable
 material-cement-gap = Espacio para cemento

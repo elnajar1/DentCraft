@@ -374,14 +374,14 @@ mod tests {
             .set_parameter(Parameters(SetParameterArgs {
                 tooth: Some(36),
                 parameter: "cement_gap".into(),
-                value: Some(0.95), // above 0.20 mm max -> clamped
+                value: Some(0.95), // above zirconia 0.15 mm max -> clamped
                 string_value: None,
             }))
             .await
             .unwrap();
         let clamp_json = extract_json(&clamp_res);
         assert_eq!(clamp_json["clamped"], true);
-        assert!((clamp_json["applied"].as_f64().unwrap() - 0.2).abs() < 1e-9);
+        assert!((clamp_json["applied"].as_f64().unwrap() - 0.15).abs() < 1e-9);
 
         // Set a realistic cement gap and verify thickness clamping against zirconia minimum
         let gap_res = server

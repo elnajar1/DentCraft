@@ -71,12 +71,18 @@ impl InnerParam {
         }
     }
 
-    /// Values the panel accepts, in millimetres.
-    pub fn range(self) -> RangeInclusive<f64> {
+    /// Values the panel accepts for `material`, in millimetres.
+    pub fn range_for(self, material: &Material) -> RangeInclusive<f64> {
         match self {
-            Self::CementGap => 0.0..=0.2,
+            Self::CementGap => {
+                let (lo, hi) = material.cement_gap_bounds();
+                lo..=hi
+            }
             Self::SealGap => 0.0..=0.1,
-            Self::SealWidth => 0.0..=2.0,
+            Self::SealWidth => {
+                let (lo, hi) = material.margin_seal_width_bounds();
+                lo..=hi
+            }
             Self::TransitionWidth => 0.0..=2.0,
         }
     }
@@ -100,10 +106,19 @@ impl InnerParam {
         }
     }
 
-    /// `value` rounded to the shown decimals and clamped to the range.
-    fn round(self, value: f64) -> f64 {
+    fn is_overridden(self, o: &InnerSurfaceOverrides) -> bool {
+        match self {
+            Self::CementGap => o.cement_gap.is_some(),
+            Self::SealGap => o.seal_gap.is_some(),
+            Self::SealWidth => o.seal_width.is_some(),
+            Self::TransitionWidth => o.transition_width.is_some(),
+        }
+    }
+
+    /// `value` rounded to the shown decimals and clamped to `material`'s allowed range.
+    fn round_for(self, material: &Material, value: f64) -> f64 {
         let scale = 10f64.powi(self.decimals() as i32);
-        let r = self.range();
+        let r = self.range_for(material);
         ((value * scale).round() / scale).clamp(*r.start(), *r.end())
     }
 }
@@ -149,13 +164,24 @@ pub fn set_param(
     value: f64,
     group: Option<EditGroup>,
 ) {
-    let value = param.round(value);
+    let value = param.round_for(material, value);
     let default = param.get(&resolve(material, &InnerSurfaceOverrides::default()));
     let before = design.clone();
     let overrides = &mut design.teeth.entry(tooth).or_default().inner_surface;
     *param.slot(overrides) = ((value - default).abs() > 1e-9).then_some(value);
     prune(design, tooth);
     history.record(&edit_label(param, value), before, design, group);
+}
+
+/// Removes one parameter override of `tooth`, restoring it to the material's default.
+pub fn reset_param(design: &mut Design, history: &mut History, tooth: Fdi, param: InnerParam) {
+    let before = design.clone();
+    if let Some(t) = design.teeth.get_mut(&tooth) {
+        *param.slot(&mut t.inner_surface) = None;
+    }
+    prune(design, tooth);
+    let label = format!("Reset {} to material", param.name().to_lowercase());
+    history.record(&label, before, design, None);
 }
 
 /// Removes every override of `tooth`, back to the material's values.
@@ -462,17 +488,17 @@ impl InnerStep {
     /// What the step panel shows for `tooth`.
     pub fn card(&self, design: &Design, material: &Material, tooth: Fdi) -> InnerCard {
         let stored = design.teeth.get(&tooth);
-        let params = resolve(
-            material,
-            &stored.map(|t| t.inner_surface).unwrap_or_default(),
-        );
+        let overrides = stored.map(|t| t.inner_surface).unwrap_or_default();
+        let params = resolve(material, &overrides);
         let current = self.wanted.as_ref().is_some_and(|k| k.tooth == tooth);
         InnerCard {
             tooth,
             has_margin: stored.is_some_and(|t| t.margin.is_some()),
             has_axis: stored.is_some_and(|t| t.insertion_axis.is_some()),
             values: InnerParam::ALL.map(|p| p.get(&params)),
-            overridden: stored.is_some_and(|t| !t.inner_surface.is_empty()),
+            ranges: InnerParam::ALL.map(|p| p.range_for(material)),
+            param_overridden: InnerParam::ALL.map(|p| p.is_overridden(&overrides)),
+            overridden: !overrides.is_empty(),
             section: self.section,
             busy: (current && self.busy()).then_some("Computing inner surface…"),
             error: self.error.clone().filter(|_| current),
@@ -682,7 +708,7 @@ mod tests {
         );
         assert_eq!(history.undo_label(), Some("Set cement gap 0.040 mm"));
         assert_eq!(design.teeth[&tooth].inner_surface.cement_gap, Some(0.04));
-        assert_eq!(material.cement_gap, 0.03, "the material is untouched");
+        assert_eq!(material.cement_gap, 0.05, "the material is untouched");
         // A drag is one undo step, named for its last value.
         for v in [0.81, 0.86, 0.9] {
             step.set_param(
@@ -730,6 +756,73 @@ mod tests {
             None,
         );
         assert_eq!(history.undo_label(), Some("Set transition width 2.00 mm"));
+    }
+
+    #[test]
+    fn sliders_clamp_to_material_range_and_reset_individually() {
+        let tooth = t(36);
+        let zirconia = Material::zirconia();
+        let resin = Material::printed_resin();
+        let mut design = design_with(tooth);
+        let mut history = History::default();
+        let step = InnerStep::new(None);
+
+        // Zirconia clamps cement gap to 0.02..=0.15 mm; printed resin allows up to 0.20 mm.
+        set_param(
+            &mut design,
+            &mut history,
+            &zirconia,
+            tooth,
+            InnerParam::CementGap,
+            0.005,
+            None,
+        );
+        assert_eq!(design.teeth[&tooth].inner_surface.cement_gap, Some(0.02));
+        set_param(
+            &mut design,
+            &mut history,
+            &zirconia,
+            tooth,
+            InnerParam::CementGap,
+            0.19,
+            None,
+        );
+        assert_eq!(design.teeth[&tooth].inner_surface.cement_gap, Some(0.15));
+        set_param(
+            &mut design,
+            &mut history,
+            &resin,
+            tooth,
+            InnerParam::CementGap,
+            0.19,
+            None,
+        );
+        assert_eq!(design.teeth[&tooth].inner_surface.cement_gap, Some(0.19));
+
+        // Override seal width too, then reset only cement gap; seal width stays overridden.
+        set_param(
+            &mut design,
+            &mut history,
+            &resin,
+            tooth,
+            InnerParam::SealWidth,
+            1.1,
+            None,
+        );
+        let card = step.card(&design, &resin, tooth);
+        assert_eq!(card.param_overridden, [true, false, true, false]);
+        assert_eq!(card.ranges[0], 0.04..=0.20);
+
+        reset_param(&mut design, &mut history, tooth, InnerParam::CementGap);
+        assert_eq!(history.undo_label(), Some("Reset cement gap to material"));
+        assert_eq!(design.teeth[&tooth].inner_surface.cement_gap, None);
+        assert_eq!(design.teeth[&tooth].inner_surface.seal_width, Some(1.1));
+        let card = step.card(&design, &resin, tooth);
+        assert_eq!(card.param_overridden, [false, false, true, false]);
+
+        // Undo restores the cement-gap override.
+        history.undo(&mut design);
+        assert_eq!(design.teeth[&tooth].inner_surface.cement_gap, Some(0.19));
     }
 
     #[test]

@@ -727,6 +727,12 @@ impl DentCraftApp {
                 }
                 return;
             }
+            StepAction::ResetInnerParam(param) => {
+                if let Some(tooth) = self.tooth {
+                    inner_step::reset_param(&mut self.case.design, &mut self.history, tooth, param);
+                }
+                return;
+            }
             StepAction::SetAnatomy(param, value, dragging) => {
                 if let Some(tooth) = self.tooth {
                     self.anatomy.set_param(

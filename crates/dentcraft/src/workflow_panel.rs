@@ -62,6 +62,8 @@ pub enum StepAction {
     EndInnerDrag,
     /// Remove the current tooth's inner-surface overrides.
     ResetInner,
+    /// Remove a single inner-surface parameter override of the current tooth.
+    ResetInnerParam(InnerParam),
     /// Turn the section view on or off.
     ToggleSection,
     /// Set an anatomy slider of the current tooth (shown units); `true` while it is dragged.
@@ -127,6 +129,10 @@ pub struct InnerCard {
     pub has_axis: bool,
     /// Parameter values in [`InnerParam::ALL`] order, in millimetres.
     pub values: [f64; 4],
+    /// Material-clamped `[min, max]` ranges in [`InnerParam::ALL`] order, in millimetres.
+    pub ranges: [std::ops::RangeInclusive<f64>; 4],
+    /// Whether each parameter differs from the material default.
+    pub param_overridden: [bool; 4],
     /// The tooth overrides the material.
     pub overridden: bool,
     pub section: bool,
@@ -839,19 +845,37 @@ fn inner_section(
                 }
                 return;
             }
-            for (param, &value) in InnerParam::ALL.into_iter().zip(&card.values) {
+            for (idx, (param, &value)) in InnerParam::ALL.into_iter().zip(&card.values).enumerate()
+            {
+                let edited = card.param_overridden[idx];
                 ui.horizontal(|ui| {
-                    ui.label(
+                    let label = if edited {
+                        RichText::new(format!("• {}", param.name()))
+                            .size(SIZE_SMALL)
+                            .color(p.accent)
+                            .strong()
+                    } else {
                         RichText::new(param.name())
                             .size(SIZE_SMALL)
-                            .color(p.text_dim),
-                    );
+                            .color(p.text_dim)
+                    };
+                    ui.label(label);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if edited
+                            && small_button(ui, "\u{21ba}", true, false)
+                                .on_hover_text(format!(
+                                    "Reset {} to material default",
+                                    param.name().to_lowercase()
+                                ))
+                                .clicked()
+                        {
+                            action = Some(StepAction::ResetInnerParam(param));
+                        }
                         let mut v = value;
                         let step = 10f64.powi(-(param.decimals() as i32));
                         let r = ui.add(
                             egui::DragValue::new(&mut v)
-                                .range(param.range())
+                                .range(card.ranges[idx].clone())
                                 .speed(step)
                                 .fixed_decimals(param.decimals())
                                 .suffix(" mm"),

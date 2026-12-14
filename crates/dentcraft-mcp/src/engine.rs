@@ -330,9 +330,15 @@ impl Engine {
 
         let material = state.case.material.clone();
         let (min, max, unit): (f64, f64, &str) = match param.as_str() {
-            "cement_gap" => (0.0, 0.2, "mm"),
+            "cement_gap" => {
+                let (lo, hi) = material.cement_gap_bounds();
+                (lo, hi, "mm")
+            }
             "seal_gap" => (0.0, 0.1, "mm"),
-            "seal_width" | "margin_seal_width" => (0.0, 2.0, "mm"),
+            "seal_width" | "margin_seal_width" => {
+                let (lo, hi) = material.margin_seal_width_bounds();
+                (lo, hi, "mm")
+            }
             "transition_width" => (0.0, 2.0, "mm"),
             "min_occlusal_thickness" => (material.min_occlusal_thickness, 3.0, "mm"),
             "min_wall_thickness" => (material.min_wall_thickness, 3.0, "mm"),
@@ -1181,10 +1187,14 @@ fn parse_material(text: &str) -> Result<Material, String> {
     match text.trim().to_ascii_lowercase().as_str() {
         "zirconia" | "zirconia (monolithic)" => Ok(Material::zirconia()),
         "lithium_disilicate" | "lithium disilicate" | "emax" => Ok(Material::lithium_disilicate()),
+        "printed_resin" | "printed resin" | "printed resin (permanent)" | "resin" => {
+            Ok(Material::printed_resin())
+        }
         "pmma" | "pmma (provisional)" => Ok(Material::pmma()),
         "wax" | "wax / burnout resin" => Ok(Material::wax()),
         other => Err(format!(
-            "unknown material '{other}' (expected zirconia, lithium_disilicate, pmma, or wax)"
+            "unknown material '{other}' \
+             (expected zirconia, lithium_disilicate, printed_resin, pmma, or wax)"
         )),
     }
 }
