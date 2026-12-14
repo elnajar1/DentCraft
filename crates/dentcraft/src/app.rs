@@ -279,6 +279,8 @@ pub struct DentCraftApp {
     pending_tooth: Option<Fdi>,
     pending_margin: Vec<(Fdi, DVec3)>,
     pending_margin_points: Vec<(Fdi, Vec<DVec3>)>,
+    /// Active one-click "Design with defaults" pipeline for a single tooth (`GEd`).
+    auto_design: Option<crate::auto_design::AutoDesign>,
 }
 
 /// The logo shipped with the app, decoded to RGBA.
@@ -385,6 +387,7 @@ impl DentCraftApp {
             pending_tooth: start.tooth,
             pending_margin: start.margin,
             pending_margin_points: start.margin_points,
+            auto_design: None,
             case,
             objects: Vec::new(),
             next_id: 1,
@@ -622,6 +625,7 @@ impl DentCraftApp {
             .map(|s| s.teeth.clone());
         let (result, tooth) = match action {
             StepAction::Next | StepAction::Back => {
+                self.auto_design = None;
                 let forward = action == StepAction::Next;
                 if let Some(t) = walks_teeth
                     .as_deref()
@@ -648,9 +652,16 @@ impl DentCraftApp {
                     (result, last)
                 }
             }
-            StepAction::Skip => (self.session.skip(), None),
-            StepAction::GoTo(index) => (self.session.go_to(index), None),
+            StepAction::Skip => {
+                self.auto_design = None;
+                (self.session.skip(), None)
+            }
+            StepAction::GoTo(index) => {
+                self.auto_design = None;
+                (self.session.go_to(index), None)
+            }
             StepAction::Tooth(index, tooth) => {
+                self.auto_design = None;
                 let result = if index == self.session.current_index() {
                     Ok(())
                 } else {
@@ -663,6 +674,27 @@ impl DentCraftApp {
                     let axis = self.margin_axis(Some(tooth));
                     self.margin.detect_again(tooth, axis);
                 }
+                return;
+            }
+            StepAction::NudgeMargin(delta) => {
+                if let Some(tooth) = self.tooth {
+                    let axis = self
+                        .case
+                        .design
+                        .teeth
+                        .get(&tooth)
+                        .and_then(|t| t.insertion_axis)
+                        .or_else(|| self.margin_axis(Some(tooth)));
+                    self.margin.nudge(tooth, delta, axis, &self.objects);
+                }
+                return;
+            }
+            StepAction::DesignWithDefaults => {
+                self.start_auto_design();
+                return;
+            }
+            StepAction::CancelAutoDesign => {
+                self.auto_design = None;
                 return;
             }
             StepAction::AutoOrient => {
@@ -898,6 +930,148 @@ impl DentCraftApp {
         self.occlusal(tooth)
     }
 
+    /// Moves the session to `target` (advancing through prerequisites when ahead, or jumping back
+    /// when earlier) and enters it on `tooth`.
+    fn go_to_step(&mut self, target: StepId, tooth: Option<Fdi>) {
+        let Some(target_idx) = self.session.steps().iter().position(|s| s.id == target) else {
+            return;
+        };
+        if target_idx > self.session.current_index() {
+            while self.session.current().is_some_and(|s| s.id != target) {
+                if self.session.complete().is_err() {
+                    break;
+                }
+            }
+        } else if target_idx < self.session.current_index() {
+            let _ = self.session.go_to(target_idx);
+        }
+        self.enter_step(tooth);
+    }
+
+    /// Starts one-click "Design with defaults" for the current tooth (`GEd`).
+    fn start_auto_design(&mut self) {
+        let Some(tooth) = self.tooth else { return };
+        let Some(unit) = self.case.unit(tooth) else {
+            return;
+        };
+        if unit.kind == dentcraft_case::RestorationKind::Pontic {
+            return;
+        }
+        let stored = self.case.design.teeth.get(&tooth);
+        if stored.is_none_or(|t| t.margin.is_none()) {
+            return;
+        }
+        let has_axis = stored.is_some_and(|t| t.insertion_axis.is_some());
+        let has_inner = self
+            .inner
+            .built(&self.case.design, &self.case.material, tooth)
+            .is_some();
+        let has_crown = self.anatomy.crown(&self.case, tooth).is_some();
+        self.auto_design = Some(crate::auto_design::AutoDesign::start(
+            tooth, has_axis, has_inner, has_crown,
+        ));
+        self.tick_auto_design();
+    }
+
+    /// Advances an active "Design with defaults" run one frame.
+    fn tick_auto_design(&mut self) {
+        let Some(mut run) = self.auto_design else {
+            return;
+        };
+        let tooth = run.tooth;
+        let current_step = self.session.current().map(|s| s.id);
+        let has_contacts_step = self
+            .session
+            .steps()
+            .iter()
+            .any(|s| s.id == StepId::Occlusion && s.teeth.contains(&tooth));
+        let (busy, ready, failed) = match run.stage {
+            crate::auto_design::Stage::Axis => {
+                let card = self
+                    .axis
+                    .card(&self.case.design, tooth, self.occlusal(Some(tooth)));
+                let has_axis = self
+                    .case
+                    .design
+                    .teeth
+                    .get(&tooth)
+                    .is_some_and(|t| t.insertion_axis.is_some());
+                (
+                    self.axis.busy() || self.margin.busy(),
+                    has_axis,
+                    card.error.is_some(),
+                )
+            }
+            crate::auto_design::Stage::Inner => {
+                let card = self
+                    .inner
+                    .card(&self.case.design, &self.case.material, tooth);
+                let has_inner = self
+                    .inner
+                    .built(&self.case.design, &self.case.material, tooth)
+                    .is_some();
+                (self.inner.busy(), has_inner, card.error.is_some())
+            }
+            crate::auto_design::Stage::Anatomy => {
+                let inner = self
+                    .inner
+                    .card(&self.case.design, &self.case.material, tooth);
+                let card = self.anatomy.card(
+                    &self.case,
+                    tooth,
+                    inner.busy.is_some(),
+                    inner.error.filter(|_| inner.has_margin && inner.has_axis),
+                );
+                let has_crown = self.anatomy.crown(&self.case, tooth).is_some();
+                (
+                    self.inner.busy() || self.anatomy.busy(),
+                    has_crown,
+                    card.error.is_some() || card.inner_failed,
+                )
+            }
+            crate::auto_design::Stage::Contacts => {
+                let inner = self
+                    .inner
+                    .card(&self.case.design, &self.case.material, tooth);
+                let base = self.anatomy.crown(&self.case, tooth);
+                let card = self.contacts.card(
+                    &self.case,
+                    &self.objects,
+                    tooth,
+                    base.as_ref(),
+                    inner
+                        .busy
+                        .or(self.anatomy.busy().then_some("Building crown\u{2026}")),
+                );
+                let done = !card.outdated && (card.report.is_some() || card.note.is_some());
+                (
+                    self.inner.busy() || self.anatomy.busy() || self.contacts.busy(),
+                    done,
+                    card.error.is_some(),
+                )
+            }
+        };
+        let decision = run.poll(crate::auto_design::Snapshot {
+            current_step,
+            busy,
+            ready,
+            failed,
+            has_contacts_step,
+        });
+        match decision {
+            crate::auto_design::Decision::Wait => {
+                self.auto_design = Some(run);
+            }
+            crate::auto_design::Decision::GoTo(step) => {
+                self.auto_design = Some(run);
+                self.go_to_step(step, Some(tooth));
+            }
+            crate::auto_design::Decision::Finish | crate::auto_design::Decision::Abort => {
+                self.auto_design = None;
+            }
+        }
+    }
+
     /// `--step inner` or `--step anatomy`: once the Insertion axis step has set the tooth's axis,
     /// completes the steps up to the target and opens it on the same tooth.
     fn pending_inner_step(&mut self) {
@@ -1083,6 +1257,7 @@ impl DentCraftApp {
         self.contacts.reset();
         self.export.reset();
         self.tooth = None;
+        self.auto_design = None;
         self.case_setup = case.units.is_empty();
         self.case = case;
     }
@@ -1505,6 +1680,23 @@ impl DentCraftApp {
         }
         if delete {
             self.tools.delete();
+        }
+        if self
+            .session
+            .current()
+            .is_some_and(|s| s.id == StepId::Margin)
+        {
+            let (up, down) = ctx.input(|i| {
+                (
+                    i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
+                    i.key_pressed(Key::Minus),
+                )
+            });
+            if up {
+                self.apply_step_action(StepAction::NudgeMargin(margin_step::MARGIN_NUDGE_MM));
+            } else if down {
+                self.apply_step_action(StepAction::NudgeMargin(-margin_step::MARGIN_NUDGE_MM));
+            }
         }
     }
 
@@ -2111,13 +2303,33 @@ impl DentCraftApp {
                 })
             });
         let needs_trace = self.margin.needs_trace();
+        let margin_card = self.tooth.map(|t| self.margin.card(t));
+        let can_auto_design = self.auto_design.is_none()
+            && self.session.current().is_some_and(|s| {
+                matches!(
+                    s.id,
+                    StepId::Margin | StepId::InsertionAxis | StepId::InnerSurface | StepId::Anatomy
+                )
+            })
+            && margin_card.as_ref().is_none_or(|c| c.waypoints.is_none())
+            && self.tooth.is_some_and(|t| {
+                self.case
+                    .unit(t)
+                    .is_some_and(|u| u.kind != dentcraft_case::RestorationKind::Pontic)
+                    && self
+                        .case
+                        .design
+                        .teeth
+                        .get(&t)
+                        .is_some_and(|d| d.margin.is_some())
+            });
         let action = WorkflowView {
             session: &self.session,
             case: &self.case,
             has_jaw_scan,
             error: self.workflow_error.as_deref(),
             tooth: self.tooth,
-            margin: self.tooth.map(|t| self.margin.card(t)),
+            margin: margin_card,
             needs_trace: &needs_trace,
             orient: Some(self.orient.card(self.case.design.jaw_frame.is_some())),
             axis: self
@@ -2149,6 +2361,8 @@ impl DentCraftApp {
                 )
             }),
             export,
+            auto_design: self.auto_design.as_ref().map(|r| r.label()),
+            can_auto_design,
         }
         .show(ui, viewport);
         if let Some(action) = action {
@@ -2429,6 +2643,7 @@ impl DentCraftApp {
             jaw,
         });
         self.pending_finish_step();
+        self.tick_auto_design();
         self.pending_export_run();
         if self.export.update()
             && let Some(s) = self.export.summary()

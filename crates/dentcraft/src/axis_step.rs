@@ -34,6 +34,8 @@ pub const AXIS: &str = "Insertion axis";
 pub const TILT_LABEL: &str = "Tilt insertion axis";
 /// Undercut depth, in millimetres, that gets the full colour of the map.
 pub const MAX_UNDERCUT_MM: f32 = 0.3;
+/// Undercut area below this threshold (mm²) counts as clear of undercuts (`G2a`).
+pub const UNDERCUT_CLEAR_MM2: f64 = 0.01;
 /// Length of the drawn axis and radius of the sphere its tip moves on, in millimetres.
 const ARROW_MM: f64 = 10.0;
 /// Largest tilt the best-axis search tries from its initial direction, in degrees.

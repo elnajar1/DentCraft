@@ -3,6 +3,7 @@
 mod anatomy_step;
 mod app;
 mod args;
+mod auto_design;
 mod axis_step;
 mod browser;
 mod chart;

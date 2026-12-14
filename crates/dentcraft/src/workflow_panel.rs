@@ -38,8 +38,14 @@ pub enum StepAction {
     Tooth(usize, Fdi),
     /// Propose the margin again from the last click.
     DetectAgain,
+    /// Shift the current tooth's margin up or down along the axis by `f64` mm (`G1e`).
+    NudgeMargin(f64),
     /// Remove the current tooth's margin.
     ClearMargin,
+    /// Run insertion axis, inner surface, anatomy and contacts with defaults (`GEd`).
+    DesignWithDefaults,
+    /// Stop an active one-click "Design with defaults" run.
+    CancelAutoDesign,
     /// Trace the current tooth's margin by hand, point by point.
     TraceByHand,
     /// Store the hand-traced margin.
@@ -153,6 +159,18 @@ pub struct AxisCard {
     pub error: Option<String>,
 }
 
+impl AxisCard {
+    /// True when the best/current axis leaves essentially zero undercut inside the margin (`G2a`).
+    pub fn is_clear(&self) -> bool {
+        self.has_margin
+            && self.busy.is_none()
+            && self.error.is_none()
+            && self
+                .undercut_mm2
+                .is_some_and(|a| a < crate::axis_step::UNDERCUT_CLEAR_MM2)
+    }
+}
+
 /// Shown for a tooth without a margin in the Insertion axis step.
 pub const AXIS_NEEDS_MARGIN: &str = "Trace the margin first";
 
@@ -234,6 +252,10 @@ pub struct WorkflowView<'a> {
     pub contacts: Option<ContactsCard>,
     /// The Finish & export step's card, when that step is active.
     pub export: Option<ExportCard>,
+    /// Live stage label when one-click "Design with defaults" is running (`GEd`).
+    pub auto_design: Option<&'a str>,
+    /// Whether "Design with defaults" can be started from the current step and tooth.
+    pub can_auto_design: bool,
 }
 
 /// Fixed rectangles keep scrolling content from moving navigation or leaking clicks.
@@ -408,7 +430,14 @@ const CHIP_TICK: f32 = 10.0;
 
 /// A small chip with a tooth number, tinted with its restoration colour, ringed when it is the
 /// current tooth and ticked when its work is done. Returns true when a clickable chip was clicked.
-fn tooth_chip(ui: &mut Ui, tooth: Fdi, case: &Case, mark: ChipMark, p: &Palette) -> bool {
+fn tooth_chip(
+    ui: &mut Ui,
+    step: StepId,
+    tooth: Fdi,
+    case: &Case,
+    mark: ChipMark,
+    p: &Palette,
+) -> bool {
     // Solid restoration fills with dark numbers read at 4.5:1 or better in both themes.
     let (tint, ink) = case
         .unit(tooth)
@@ -447,7 +476,11 @@ fn tooth_chip(ui: &mut Ui, tooth: Fdi, case: &Case, mark: ChipMark, p: &Palette)
     }
     if let Some(unit) = case.unit(tooth) {
         let done = if mark.done {
-            " · margin done".to_owned()
+            match step {
+                StepId::Margin => " · margin done".to_owned(),
+                StepId::InsertionAxis => " · axis set".to_owned(),
+                _ => " · done".to_owned(),
+            }
         } else if mark.needs_trace {
             format!(" · {}", tr!("margin-needs-trace"))
         } else {
@@ -492,7 +525,7 @@ fn active_card(
                     view.tooth,
                     view.needs_trace,
                 );
-                if tooth_chip(ui, tooth, view.case, mark, p) {
+                if tooth_chip(ui, id, tooth, view.case, mark, p) {
                     action = Some(StepAction::Tooth(index, tooth));
                 }
             }
@@ -569,6 +602,44 @@ fn active_card(
             NOT_YET_NOTE
         };
         note_box(ui, note, p);
+    }
+    if let Some(stage) = view.auto_design {
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0, p.accent))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                    ui.label(
+                        RichText::new(format!("Design with defaults: {stage}"))
+                            .size(SIZE_SMALL)
+                            .color(p.text)
+                            .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if small_button(ui, "Cancel", true, false)
+                            .on_hover_text("Stop automatic design and keep work completed so far")
+                            .clicked()
+                        {
+                            action = Some(StepAction::CancelAutoDesign);
+                        }
+                    });
+                });
+            });
+    } else if view.can_auto_design {
+        ui.add_space(6.0);
+        if small_button(ui, "Design with defaults", true, true)
+            .on_hover_text(
+                "Run insertion axis, inner surface, anatomy and contacts using the active material's defaults",
+            )
+            .clicked()
+        {
+            action = Some(StepAction::DesignWithDefaults);
+        }
     }
     let targets = crate::step_parameters::targets(view.case, session, view.tooth, None);
     if !targets.is_empty() {
@@ -701,6 +772,29 @@ fn margin_section(ui: &mut Ui, card: &MarginCard, case: &Case, p: &Palette) -> O
                     action = Some(StepAction::ClearMargin);
                 }
             });
+            if has_margin && card.waypoints.is_none() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new("Shift line")
+                            .size(SIZE_SMALL)
+                            .color(p.text_dim),
+                    );
+                    let step = crate::margin_step::MARGIN_NUDGE_MM;
+                    if small_button(ui, "\u{2212}0.05 mm", card.busy.is_none(), false)
+                        .on_hover_text("Move the whole margin down 0.05 mm (-)")
+                        .clicked()
+                    {
+                        action = Some(StepAction::NudgeMargin(-step));
+                    }
+                    if small_button(ui, "+0.05 mm", card.busy.is_none(), false)
+                        .on_hover_text("Move the whole margin up 0.05 mm (+)")
+                        .clicked()
+                    {
+                        action = Some(StepAction::NudgeMargin(step));
+                    }
+                });
+            }
         });
     action
 }
@@ -767,6 +861,14 @@ fn axis_section(
             );
             value(ui, "Min draft", card.min_draft_deg.map(degrees));
             undercut_legend(ui, p);
+            if card.is_clear() {
+                ui.label(
+                    RichText::new("No undercuts inside the margin \u{2014} ready to continue.")
+                        .size(SIZE_SMALL)
+                        .color(p.accent)
+                        .strong(),
+                );
+            }
             ui.label(
                 RichText::new("Drag the arrow tip to tilt the axis.")
                     .size(SIZE_SMALL)
@@ -1561,6 +1663,8 @@ mod tests {
                             anatomy: None,
                             contacts: None,
                             export: None,
+                            auto_design: None,
+                            can_auto_design: false,
                         }
                         .show(ui, viewport));
                     },
@@ -1581,5 +1685,27 @@ mod tests {
         for id in StepId::ALL.into_iter().filter(|id| *id != StepId::Scans) {
             assert!(blocker(id, false, false).is_none(), "{id:?}");
         }
+    }
+
+    #[test]
+    fn axis_card_reports_clear_only_when_ready_and_below_threshold() {
+        let mut card = AxisCard {
+            tooth: Fdi::new(36).unwrap(),
+            has_margin: true,
+            tilt_deg: Some(2.0),
+            undercut_mm2: Some(0.0),
+            min_draft_deg: Some(6.0),
+            busy: None,
+            error: None,
+        };
+        assert!(card.is_clear());
+        card.undercut_mm2 = Some(0.05);
+        assert!(!card.is_clear());
+        card.undercut_mm2 = Some(0.0);
+        card.busy = Some("Mapping undercuts…");
+        assert!(!card.is_clear());
+        card.busy = None;
+        card.error = Some("failed".to_owned());
+        assert!(!card.is_clear());
     }
 }

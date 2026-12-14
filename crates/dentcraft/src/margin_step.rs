@@ -31,12 +31,15 @@ pub const MARGIN: &str = "Margin";
 const NEAR: f64 = 0.5;
 /// A margin keeps at least this many control points.
 const MIN_CONTROLS: usize = 3;
+/// Step size, in millimetres, when nudging the whole margin up or down (`G1e`).
+pub const MARGIN_NUDGE_MM: f64 = 0.05;
 
 /// An edit of the margin, named for the Undo tooltip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edit {
     Detect,
     Move,
+    Nudge,
     Insert,
     Delete,
     Clear,
@@ -127,12 +130,26 @@ impl Edit {
         match self {
             Self::Detect => format!("Detect margin {tooth}"),
             Self::Move => "Move margin point".to_owned(),
+            Self::Nudge => format!("Shift margin {tooth}"),
             Self::Insert => "Insert margin point".to_owned(),
             Self::Delete => "Delete margin point".to_owned(),
             Self::Clear => format!("Clear margin {tooth}"),
             Self::Manual => format!("Trace margin {tooth}"),
         }
     }
+}
+
+/// Shifts every margin control point by `delta_mm` along `axis` (normalized). Returns `None` for
+/// fewer than [`MIN_CONTROLS`] points, a zero/non-finite shift, or a degenerate axis.
+pub fn nudge_controls(controls: &[DVec3], axis: DVec3, delta_mm: f64) -> Option<Vec<DVec3>> {
+    if controls.len() < MIN_CONTROLS || !delta_mm.is_finite() || delta_mm == 0.0 {
+        return None;
+    }
+    if !axis.is_finite() || axis.length_squared() <= 1e-24 {
+        return None;
+    }
+    let offset = axis.normalize() * delta_mm;
+    Some(controls.iter().map(|&p| p + offset).collect())
 }
 
 /// What the tool asks the step to do.
@@ -801,6 +818,47 @@ impl MarginStep {
         if let Some(&(scan, seed)) = self.seeds.get(&tooth) {
             self.propose(tooth, scan, seed, axis);
         }
+    }
+
+    /// Shifts the current tooth's margin control points along `axis` by `delta_mm` and re-traces
+    /// the margin onto the scan surface (`G1e`). Returns `true` when a re-trace was queued.
+    pub fn nudge(
+        &mut self,
+        tooth: Fdi,
+        delta_mm: f64,
+        axis: Option<DVec3>,
+        objects: &[SceneObject],
+    ) -> bool {
+        let Some(scan) = self.scan.or_else(|| arch_scan(objects, tooth)) else {
+            return false;
+        };
+        let dir = axis
+            .filter(|a| a.is_finite() && a.length_squared() > 1e-24)
+            .or_else(|| match self.tracers.get(&scan) {
+                Some(Slot::Ready(_, Some(o))) => Some(*o),
+                _ => None,
+            })
+            .unwrap_or(DVec3::Z);
+        let shifted = {
+            let mut s = self.shared.borrow_mut();
+            if s.mode != Mode::Edit || s.tooth != Some(tooth) {
+                return false;
+            }
+            let Some(next) = nudge_controls(&s.controls, dir, delta_mm) else {
+                return false;
+            };
+            s.controls = next.clone();
+            next
+        };
+        self.error = None;
+        self.push(Job {
+            tooth,
+            scan,
+            kind: JobKind::Trace(shifted),
+            edit: Edit::Nudge,
+            group: None,
+        });
+        true
     }
 
     /// Clears the margin of `tooth`.
@@ -1799,5 +1857,48 @@ mod tests {
         assert!(!step.shared.borrow().waypoints.contains(&p(10.0, 10.0)));
         assert_eq!(step.shared.borrow().requests.len(), 1);
         assert_eq!(Edit::Manual.label(t(33)), "Trace margin 33");
+    }
+
+    #[test]
+    fn nudge_controls_shifts_along_normalized_axis_and_rejects_degenerate_inputs() {
+        let pts = ring(4.0, 6);
+        let up = nudge_controls(&pts, DVec3::new(0.0, 0.0, 3.0), MARGIN_NUDGE_MM).unwrap();
+        for (a, b) in pts.iter().zip(&up) {
+            assert!((b.z - (a.z + MARGIN_NUDGE_MM)).abs() < 1e-12);
+            assert!((b.x - a.x).abs() < 1e-12);
+            assert!((b.y - a.y).abs() < 1e-12);
+        }
+        assert!(nudge_controls(&pts[..2], DVec3::Z, MARGIN_NUDGE_MM).is_none());
+        assert!(nudge_controls(&pts, DVec3::ZERO, MARGIN_NUDGE_MM).is_none());
+        assert!(nudge_controls(&pts, DVec3::NAN, MARGIN_NUDGE_MM).is_none());
+        assert!(nudge_controls(&pts, DVec3::Z, 0.0).is_none());
+        assert!(nudge_controls(&pts, DVec3::Z, f64::NAN).is_none());
+    }
+
+    #[test]
+    fn nudge_queues_trace_job_and_accumulates_shifts_in_edit_mode() {
+        let mut design = Design::default();
+        let mut history = History::default();
+        let mut step = MarginStep::new(None);
+        set_margin(
+            &mut design,
+            &mut history,
+            t(33),
+            Some(ring(4.0, 24)),
+            "init",
+            None,
+        );
+        step.sync(&design, Some(t(33)));
+        step.scan = Some(MeshId(1));
+        let before_z = step.shared.borrow().controls[0].z;
+        assert!(step.nudge(t(33), MARGIN_NUDGE_MM, Some(DVec3::Z), &[]));
+        assert!(step.nudge(t(33), MARGIN_NUDGE_MM, Some(DVec3::Z), &[]));
+        let after_z = step.shared.borrow().controls[0].z;
+        assert!((after_z - (before_z + 2.0 * MARGIN_NUDGE_MM)).abs() < 1e-12);
+        assert_eq!(step.waiting.len(), 1);
+        assert_eq!(step.waiting[0].edit, Edit::Nudge);
+        // Manual mode ignores nudge.
+        step.trace_by_hand();
+        assert!(!step.nudge(t(33), MARGIN_NUDGE_MM, Some(DVec3::Z), &[]));
     }
 }
