@@ -74,6 +74,7 @@ library files) are not read.
 | `dentcraft-anatomy` | Parametric tooth library; user tooth libraries (`user_library.rs`) and set-up import (`setup.rs`) |
 | `dentcraft-design` | Design algorithms: orientation, margin detection, insertion axis, inner surface, crown build |
 | `dentcraft-render` | wgpu mesh renderer used by the app and headless screenshots |
+| `dentcraft-mcp` | Model Context Protocol (MCP) server for driving DentCraft headlessly |
 | `dentcraft-cli` | Headless command line |
 | `dentcraft` | Desktop application (egui + wgpu) |
 

@@ -239,6 +239,7 @@ fn run(command: Command) -> Result<String, String> {
         } => library_from_setup(&load_mesh(&setup).map_err(|e| e.to_string())?, &out),
         Command::Mcp => {
             let rt = tokio::runtime::Builder::new_multi_thread()
+                .thread_stack_size(64 * 1024 * 1024)
                 .enable_all()
                 .build()
                 .map_err(|e| format!("failed to start async runtime: {e}"))?;

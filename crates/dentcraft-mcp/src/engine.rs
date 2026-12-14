@@ -96,6 +96,11 @@ impl Engine {
         };
 
         let mut state = OpenCaseState::new(case, library_path, library);
+        for (&tooth, td) in &state.case.design.teeth {
+            if td.insertion_axis.is_some() {
+                state.teeth.entry(tooth).or_default().explicit_axis = true;
+            }
+        }
 
         let scan_specs: Vec<(ScanRole, PathBuf)> = state
             .case
@@ -193,6 +198,15 @@ impl Engine {
         entry.inner_surface = None;
         entry.crown = None;
         entry.adapt_report = None;
+        if !entry.explicit_axis {
+            state
+                .case
+                .design
+                .teeth
+                .entry(tooth)
+                .or_default()
+                .insertion_axis = None;
+        }
         Ok(output)
     }
 
@@ -252,6 +266,15 @@ impl Engine {
         entry.inner_surface = None;
         entry.crown = None;
         entry.adapt_report = None;
+        if !entry.explicit_axis {
+            state
+                .case
+                .design
+                .teeth
+                .entry(tooth)
+                .or_default()
+                .insertion_axis = None;
+        }
         Ok(output)
     }
 
@@ -267,7 +290,8 @@ impl Engine {
             let mat = parse_material(name)?;
             let applied_name = mat.name.clone();
             state.case.material = mat;
-            // Re-clamp existing per-tooth thickness overrides against the new material minimums.
+            // Re-clamp existing per-tooth thickness overrides against the new material minimums
+            // and invalidate cached inner surfaces/crowns built under the previous material.
             for designed in state.teeth.values_mut() {
                 if let Some(ref mut v) = designed.thickness.min_occlusal {
                     *v = v.clamp(state.case.material.min_occlusal_thickness, 3.0);
@@ -275,6 +299,9 @@ impl Engine {
                 if let Some(ref mut v) = designed.thickness.min_wall {
                     *v = v.clamp(state.case.material.min_wall_thickness, 3.0);
                 }
+                designed.inner_surface = None;
+                designed.crown = None;
+                designed.adapt_report = None;
             }
             return Ok(SetParameterOutput {
                 tooth: None,
@@ -342,63 +369,80 @@ impl Engine {
                 tooth_design.inner_surface.cement_gap = Some(applied);
                 designed.inner_surface = None;
                 designed.crown = None;
+                designed.adapt_report = None;
             }
             "seal_gap" => {
                 tooth_design.inner_surface.seal_gap = Some(applied);
                 designed.inner_surface = None;
                 designed.crown = None;
+                designed.adapt_report = None;
             }
             "seal_width" | "margin_seal_width" => {
                 tooth_design.inner_surface.seal_width = Some(applied);
                 designed.inner_surface = None;
                 designed.crown = None;
+                designed.adapt_report = None;
             }
             "transition_width" => {
                 tooth_design.inner_surface.transition_width = Some(applied);
                 designed.inner_surface = None;
                 designed.crown = None;
+                designed.adapt_report = None;
             }
             "min_occlusal_thickness" => {
                 designed.thickness.min_occlusal = Some(applied);
                 designed.crown = None;
+                designed.adapt_report = None;
             }
             "min_wall_thickness" => {
                 designed.thickness.min_wall = Some(applied);
                 designed.crown = None;
+                designed.adapt_report = None;
             }
             "margin_thickness" => {
                 designed.thickness.margin_thickness = Some(applied);
                 designed.crown = None;
+                designed.adapt_report = None;
             }
             "proximal_contact" => {
                 tooth_design.contacts.proximal_contact = applied;
+                designed.crown = None;
+                designed.adapt_report = None;
             }
             "occlusal_clearance" => {
                 tooth_design.contacts.occlusal_clearance = applied;
+                designed.crown = None;
+                designed.adapt_report = None;
             }
             "mesiodistal" => {
                 tooth_design.anatomy.mesiodistal = applied;
                 designed.crown = None;
+                designed.adapt_report = None;
             }
             "buccolingual" => {
                 tooth_design.anatomy.buccolingual = applied;
                 designed.crown = None;
+                designed.adapt_report = None;
             }
             "height" => {
                 tooth_design.anatomy.height = applied;
                 designed.crown = None;
+                designed.adapt_report = None;
             }
             "cusp_height" => {
                 tooth_design.anatomy.cusp_height = applied;
                 designed.crown = None;
+                designed.adapt_report = None;
             }
             "wear" => {
                 tooth_design.anatomy.wear = applied;
                 designed.crown = None;
+                designed.adapt_report = None;
             }
             "rotation_deg" => {
                 tooth_design.anatomy.rotation_deg = applied;
                 designed.crown = None;
+                designed.adapt_report = None;
             }
             _ => unreachable!(),
         }
@@ -419,7 +463,13 @@ impl Engine {
     pub fn design_crown(&mut self, args: DesignCrownArgs) -> Result<DesignCrownOutput, String> {
         let state = self.require_case_mut()?;
         let tooth = parse_fdi(args.tooth)?;
-        ensure_unit_exists(&state.case, tooth)?;
+        let unit = ensure_unit_exists(&state.case, tooth)?;
+        if unit.kind != RestorationKind::Crown {
+            return Err(format!(
+                "tooth {tooth} is configured as {}, not crown; design_crown only supports crown units",
+                unit.kind.label().to_ascii_lowercase()
+            ));
+        }
         let role = arch_role(tooth);
         let mut notes = Vec::new();
 
@@ -589,6 +639,7 @@ impl Engine {
         )?;
 
         let mut contact_summary = None;
+        let mut new_adapt_report = None;
         let adapt_contacts = args.adapt_contacts.unwrap_or(true);
         if adapt_contacts {
             let ant_role = antagonist_role(tooth);
@@ -625,7 +676,7 @@ impl Engine {
                             moved_area_mm2: report.moved_area,
                             thickness_ok: report.thickness_ok,
                         });
-                        state.teeth.entry(tooth).or_default().adapt_report = Some(report);
+                        new_adapt_report = Some(report);
                     }
                     Err(e) => {
                         notes.push(format!(
@@ -670,8 +721,12 @@ impl Engine {
             .or_default()
             .insertion_axis = Some(inner.axis);
         let entry = state.teeth.entry(tooth).or_default();
+        if explicit_axis.is_some() {
+            entry.explicit_axis = true;
+        }
         entry.inner_surface = Some(inner);
         entry.crown = Some(built);
+        entry.adapt_report = new_adapt_report;
 
         advance_past_step(&mut state.session, StepId::Anatomy);
 
@@ -1183,15 +1238,33 @@ fn resolve_crown_params(material: &Material, overrides: &ThicknessOverrides) -> 
     params
 }
 
+/// Returns the jaw frame's occlusal direction for `tooth`: the stored direction on the arch
+/// the frame was computed on, and its opposite on the opposing arch.
+fn occlusal_for(frame: &dentcraft_case::JawFrame, teeth: &[Fdi], tooth: Option<Fdi>) -> DVec3 {
+    let occlusal = DVec3::from_array(frame.occlusal);
+    let Some(tooth) = tooth else {
+        return occlusal;
+    };
+    let frame_upper = frame
+        .upper
+        .unwrap_or_else(|| teeth.first().is_some_and(|t| t.arch() == Arch::Upper));
+    if (tooth.arch() == Arch::Upper) == frame_upper {
+        occlusal
+    } else {
+        -occlusal
+    }
+}
+
 fn estimate_occlusal_axis(
     state: &OpenCaseState,
     role: ScanRole,
     tooth: Fdi,
 ) -> Result<DVec3, String> {
-    if let Some(jf) = state.case.design.jaw_frame
-        && let Some(occ) = DVec3::from_array(jf.occlusal).try_normalize()
-    {
-        return Ok(occ);
+    if let Some(jf) = state.case.design.jaw_frame {
+        let case_teeth: Vec<Fdi> = state.case.units.iter().map(|u| u.tooth).collect();
+        if let Some(occ) = occlusal_for(&jf, &case_teeth, Some(tooth)).try_normalize() {
+            return Ok(occ);
+        }
     }
     let scan = state
         .scans
@@ -1594,4 +1667,124 @@ fn step_status_name(status: StepStatus) -> &'static str {
 #[allow(dead_code)]
 pub fn replan_session(state: &mut OpenCaseState) {
     state.session = state.session.replan(plan(&state.case));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dentcraft_case::JawFrame;
+    use dentcraft_mesh::Bvh;
+
+    #[test]
+    fn occlusal_for_flips_for_opposing_arch_and_handles_missing_arch_flag() {
+        let lower_frame = JawFrame {
+            origin: [0.0, 0.0, 0.0],
+            occlusal: [0.0, 0.0, 1.0],
+            forward: [0.0, 1.0, 0.0],
+            upper: Some(false),
+        };
+        let t36 = Fdi::new(36).unwrap();
+        let t16 = Fdi::new(16).unwrap();
+
+        assert_eq!(occlusal_for(&lower_frame, &[t36, t16], Some(t36)), DVec3::Z);
+        assert_eq!(
+            occlusal_for(&lower_frame, &[t36, t16], Some(t16)),
+            -DVec3::Z
+        );
+        assert_eq!(occlusal_for(&lower_frame, &[t36, t16], None), DVec3::Z);
+
+        // Legacy frame with `upper: None` falls back to the first tooth's arch (or lower if empty).
+        let legacy = JawFrame {
+            upper: None,
+            ..lower_frame
+        };
+        assert_eq!(occlusal_for(&legacy, &[t16, t36], Some(t16)), DVec3::Z);
+        assert_eq!(occlusal_for(&legacy, &[t16, t36], Some(t36)), -DVec3::Z);
+        assert_eq!(occlusal_for(&legacy, &[], Some(t36)), DVec3::Z);
+        assert_eq!(occlusal_for(&legacy, &[], Some(t16)), -DVec3::Z);
+    }
+
+    #[test]
+    fn region_seed_handles_degenerate_inputs_and_hits_open_patch() {
+        let empty = TriMesh::default();
+        let empty_bvh = Bvh::build(&empty);
+        assert!(region_seed(&[], DVec3::Z, &empty_bvh, &empty).is_none());
+        assert!(region_seed(&[DVec3::ZERO], DVec3::Z, &empty_bvh, &empty).is_none());
+
+        // Zero-area and duplicate-vertex degenerate mesh produces no hit.
+        let degen = TriMesh::new(vec![DVec3::ZERO, DVec3::ZERO, DVec3::X], vec![[0, 1, 2]]);
+        let degen_bvh = Bvh::build(&degen);
+        assert!(region_seed(&[DVec3::ZERO], DVec3::Z, &degen_bvh, &degen).is_none());
+
+        // Valid open quad at z = 2.0 with duplicate vertices outside the patch.
+        let patch = TriMesh::new(
+            vec![
+                DVec3::new(-2.0, -2.0, 2.0),
+                DVec3::new(2.0, -2.0, 2.0),
+                DVec3::new(2.0, 2.0, 2.0),
+                DVec3::new(-2.0, 2.0, 2.0),
+                DVec3::new(-2.0, -2.0, 2.0),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let patch_bvh = Bvh::build(&patch);
+        let ring = [
+            DVec3::new(-1.0, -1.0, 0.0),
+            DVec3::new(1.0, -1.0, 0.0),
+            DVec3::new(1.0, 1.0, 0.0),
+            DVec3::new(-1.0, 1.0, 0.0),
+        ];
+        // Zero and non-finite axes return None cleanly.
+        assert!(region_seed(&ring, DVec3::ZERO, &patch_bvh, &patch).is_none());
+        assert!(region_seed(&ring, DVec3::NAN, &patch_bvh, &patch).is_none());
+
+        let hit = region_seed(&ring, DVec3::Z, &patch_bvh, &patch).expect("ray hits patch");
+        assert!((hit - DVec3::new(0.0, 0.0, 2.0)).length() < 1e-9, "{hit}");
+    }
+
+    #[test]
+    fn margin_output_handles_empty_single_duplicate_and_closed_loops() {
+        let t36 = Fdi::new(36).unwrap();
+
+        let empty = Margin {
+            vertices: vec![],
+            points: vec![],
+        };
+        let out_empty = margin_output(t36, "detect", &empty, None);
+        assert_eq!(out_empty.point_count, 0);
+        assert_eq!(out_empty.perimeter_mm, 0.0);
+        assert_eq!(out_empty.centroid_mm, [0.0, 0.0, 0.0]);
+
+        let single = Margin {
+            vertices: vec![0],
+            points: vec![DVec3::new(1.0, 2.0, 3.0)],
+        };
+        let out_single = margin_output(t36, "trace", &single, None);
+        assert_eq!(out_single.point_count, 1);
+        assert_eq!(out_single.perimeter_mm, 0.0);
+        assert_eq!(out_single.centroid_mm, [1.0, 2.0, 3.0]);
+
+        let dup = Margin {
+            vertices: vec![0, 0, 0],
+            points: vec![DVec3::new(4.0, 5.0, 6.0); 3],
+        };
+        let out_dup = margin_output(t36, "follow", &dup, Some(DVec3::Z));
+        assert_eq!(out_dup.point_count, 3);
+        assert_eq!(out_dup.perimeter_mm, 0.0);
+        assert_eq!(out_dup.centroid_mm, [4.0, 5.0, 6.0]);
+        assert_eq!(out_dup.axis, Some([0.0, 0.0, 1.0]));
+
+        let square = Margin {
+            vertices: vec![0, 1, 2, 3],
+            points: vec![
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(2.0, 2.0, 0.0),
+                DVec3::new(0.0, 2.0, 0.0),
+            ],
+        };
+        let out_sq = margin_output(t36, "follow", &square, None);
+        assert!((out_sq.perimeter_mm - 8.0).abs() < 1e-9);
+        assert_eq!(out_sq.centroid_mm, [1.0, 1.0, 0.0]);
+    }
 }

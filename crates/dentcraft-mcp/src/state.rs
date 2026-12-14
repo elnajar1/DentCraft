@@ -53,6 +53,7 @@ pub struct ThicknessOverrides {
 #[derive(Default)]
 pub struct DesignedTooth {
     pub margin: Option<Margin>,
+    pub explicit_axis: bool,
     pub inner_surface: Option<InnerSurface>,
     pub crown: Option<Crown>,
     pub adapt_report: Option<AdaptReport>,
