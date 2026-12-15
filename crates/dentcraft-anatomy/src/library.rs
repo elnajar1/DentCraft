@@ -759,6 +759,17 @@ pub(crate) fn build_crown(fdi: Fdi, params: &CrownParams) -> CrownTemplate {
     let mut triangles = built.triangles.clone();
     let mut cervical = built.cervical.clone();
 
+    // Ensure every generated crown is radially single-valued about build_crown's
+    // cervical pole (e.g. steep distal-lingual rim on lower first premolars or
+    // extreme cusp_height parameters). Untouched when already valid.
+    let mut mesh = dentcraft_mesh::TriMesh::new(positions, triangles);
+    let pole = crate::user_library::radial_pole(&mesh, &cervical);
+    if !crate::user_library::radially_failing(&mesh, pole, 0.0).is_empty() {
+        let _ = crate::user_library::repair_radial(&mut mesh, &cervical);
+    }
+    positions = mesh.positions;
+    triangles = mesh.triangles;
+
     let field_ctx = FieldCtx {
         half_md: dims.md / 2.0,
         half_bl: dims.bl / 2.0,

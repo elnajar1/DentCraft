@@ -62,12 +62,12 @@ seated library tooth on the same scanned die. Open any image for the full worksp
 | [![Section through the orange inner surface and preparation margin](docs/assets/demo-011-inner.png)](docs/assets/demo-011-inner.png) | [![Facial view of the seated crown with its placement settings](docs/assets/demo-011-anatomy.png)](docs/assets/demo-011-anatomy.png) |
 | The section exposes the fitting surface. The cement gap is set to **0.030 mm** and the seal width to **0.80 mm**. | Width, depth and height are each set to **100%**. The placement panel records the **1.15 mm** lift. |
 
-**Review the contacts.** The development build lets you inspect the opposing jaw, either
-neighbour, or all three together. This frame shows the combined map on the original crown.
-DentCraft rejected the attempted contact adjustment when the surface folded or intersected.
-The warning and the distance map stay visible together for inspection.
+**Review the contacts.** The workspace lets you inspect the opposing jaw, either
+neighbour, or all three together. When contact adaptation would fold the crown,
+DentCraft keeps the original crown, shows the combined distance map, and displays a
+review note rather than blocking with an error.
 
-[![Combined contact map of crown 36 with the surface-intersection warning visible](docs/assets/demo-011-contacts.png)](docs/assets/demo-011-contacts.png)
+[![Combined contact map of crown 36 showing the fallback review note without an error banner](docs/assets/demo-011-contacts.png)](docs/assets/demo-011-contacts.png)
 
 ### The workspace on generated geometry
 
@@ -169,10 +169,13 @@ git clone https://github.com/elnajar1/DentCraft.git
 cd DentCraft
 cargo run --release -p dentcraft                  # desktop app
 cargo run --release -p dentcraft-cli -- --help    # command line
+cargo run --release -p dentcraft-cli -- mcp       # local MCP server for AI agents
 cargo test --workspace
 ```
 
 Linux needs the usual GUI development packages (`libxkbcommon-dev`, `libgtk-3-dev`).
+
+For driving DentCraft from Claude Desktop, Antigravity or other MCP clients (100 % local, no cloud uploads), see [docs/mcp.md](docs/mcp.md).
 
 ## Code map
 
@@ -182,7 +185,11 @@ Linux needs the usual GUI development packages (`libxkbcommon-dev`, `libgtk-3-de
 | [`dentcraft-io`](crates/dentcraft-io) | STL, PLY and OBJ import and export |
 | [`dentcraft-case`](crates/dentcraft-case) | Case model: teeth (FDI), restorations, bridges, scans, materials |
 | [`dentcraft-workflow`](crates/dentcraft-workflow) | The design wizard: steps per restoration and session state |
-| [`dentcraft-cli`](crates/dentcraft-cli) | Headless command line |
+| [`dentcraft-anatomy`](crates/dentcraft-anatomy) | Parametric tooth library, user tooth libraries and set-up import |
+| [`dentcraft-design`](crates/dentcraft-design) | Orientation, margin detection, insertion axis, inner surface, crown & contacts |
+| [`dentcraft-render`](crates/dentcraft-render) | wgpu mesh renderer for the desktop app and headless screenshots |
+| [`dentcraft-mcp`](crates/dentcraft-mcp) | Embedded local MCP server (`dentcraft-cli mcp`) for AI-driven workflows |
+| [`dentcraft-cli`](crates/dentcraft-cli) | Headless command line and MCP entrypoint |
 | [`dentcraft`](crates/dentcraft) | Desktop application (egui + wgpu) |
 
 ## Contributing
@@ -226,10 +233,11 @@ vendor. Product names appear only to describe compatibility.
 
 **تشريحك. أسلوب شغلك. وأساس مفتوح للتطوير.**
 
-**DentCraft** برنامج مفتوح المصدر لتصميم التركيبات السنية (Dental CAD)، مكتوب بلغة Rust.
-الإصدار **0.2.1** بيركّز على تصميم الكراون من التحضير لملف STL: واجهة أوسع للموديل، مكتبة أسنانك
-بمقياسها الأصلي، وتعديل موضعي عند العنق مع توضيح أي رفع إضافي أو استخدام للشكل البديل.
-تقدر تختار أجزاء التصميم وتطبّق الإعدادات على أكتر من سن مع التراجع عن العملية بخطوة واحدة.
+**DentCraft** برنامج مفتوح المصدر لتصميم التركيبات السنية (Dental CAD)، مكتوب بلغة Rust، مجاني
+بالكامل بدون رصيد وحدات وبيشتغل محلياً بالكامل على جهازك بدون رفع بيانات المرضى للسحابة.
+بيركّز حالياً على تصميم الكراون من التحضير لملف STL: واجهة أوسع للموديل، مكتبة أسنانك
+بمقياسها الأصلي، تعديل موضعي عند العنق، خريطة كونتاكت أوضح بدون رسائل خطأ تعطل الشغل،
+وسيرفر MCP مدمج (`dentcraft-cli mcp`) لتشغيل البرنامج عبر وكلاء الذكاء الاصطناعي محلياً.
 
 نسخة Windows جاهزة للتحميل، وmacOS وLinux متاحين بالبناء من المصدر. البرنامج مجاني للجميع؛
 الجسور وباقي أنواع التركيبات لسه ضمن خطة التطوير.

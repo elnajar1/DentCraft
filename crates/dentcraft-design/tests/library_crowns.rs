@@ -67,6 +67,14 @@ fn library_11() {
 fn library_13() {
     library_tooth(13, DVec3::new(0.75, 0.75, 1.4));
 }
+#[test]
+fn library_34() {
+    library_tooth(34, DVec3::new(0.7, 0.75, 1.0));
+}
+#[test]
+fn library_44() {
+    library_tooth(44, DVec3::new(0.7, 0.75, 1.0));
+}
 
 #[test]
 fn canine_33_on_sloping_noisy_margin() {

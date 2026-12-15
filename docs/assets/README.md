@@ -25,7 +25,15 @@ and visually checked for patient identifiers and private paths before publicatio
 | `demo-011-axis.png` | Facial view of the selected insertion axis |
 | `demo-011-inner.png` | Section through the inner surface with the cement gap settings |
 | `demo-011-anatomy.png` | Library crown placement and the additional lift reported by DentCraft |
-| `demo-011-contacts.png` | Combined distance map on the original crown after the solver rejected a deformation |
+| `demo-011-contacts.png` | Combined distance map on the original crown with the fallback review note (refreshed on 2026-12-14 at commit `dd30772` after PR #8 replaced the red fold error with a review note) |
+
+### Showcase refresh, 2026-12-14
+
+The owner explicitly requested publishing updated screenshots on GitHub on 2026-12-14.
+`demo-011-contacts.png` (from the same owner-authorized demo 011 case and library),
+`screenshot-dark.png`, and `screenshot-light.png` (synthetic `prepared_tooth_case`) were
+re-captured unretouched at 1600×1000 from commit `dd30772` and visually inspected for zero
+patient identifiers and zero private filesystem paths before publication.
 
 ## Synthetic workflow gallery
 

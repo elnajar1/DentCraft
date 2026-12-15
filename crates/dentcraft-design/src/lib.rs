@@ -16,7 +16,8 @@ pub use margin_overhang::{MarginOverhang, SEAL_BAND_MM, margin_overhang};
 mod review_regressions;
 
 pub use axis::{
-    AxisResult, UndercutMap, UndercutParams, average_normal, best_insertion_axis,
+    AbutmentRef, AxisResult, CommonAxisResult, UndercutMap, UndercutParams, average_normal,
+    best_common_insertion_axis, best_common_insertion_axis_with_params, best_insertion_axis,
     best_insertion_axis_with_margin, best_insertion_axis_with_margin_and_params,
     best_insertion_axis_with_params, undercut_map, undercut_map_with_params,
 };

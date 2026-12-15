@@ -1006,6 +1006,10 @@ pub fn build_crown(
         .iter()
         .map(|v| inner.mesh.positions[v.1 as usize])
         .collect();
+    let cut = margin
+        .iter()
+        .map(|p| p.dot(pz))
+        .fold(f64::INFINITY, f64::min);
     let bvh = Bvh::build(&inner.mesh);
     let (offset, offset_angles) = offset_margin(&margin, polar, params.margin_thickness)?;
     let center = centroid(template, cervical).unwrap();
@@ -1016,10 +1020,6 @@ pub fn build_crown(
     }
     // A seated library cap may extend below the entire preparation margin.
     // Remove that buried skirt instead of folding it upward into the crown.
-    let cut = margin
-        .iter()
-        .map(|p| p.dot(pz))
-        .fold(f64::INFINITY, f64::min);
     let outer_cervical = if cervical
         .iter()
         .all(|&v| outer.positions[v as usize].dot(pz) < cut - 1e-6)
@@ -1072,50 +1072,94 @@ pub fn build_crown(
     if height <= 0.0 {
         return Err(DesignError::InvalidCrownSurface);
     }
-    // Falloff span per cervical vertex: at least 2·|axial displacement| so the
-    // blended map z + D_z·w(z) stays monotone (|smoothstep'| ≤ 1.5 leaves
-    // 1 − 1.5·D_z/L ≥ 0.25), and at least 0.4·height for gentle caps. Span and
-    // displacement are interpolated with the same parameter between the
-    // bracketting cervical vertices, so L ≥ 2·|D_z| holds in between too.
-    let spans: Vec<f64> = outer_angles
-        .iter()
-        .map(|&(_, v)| (0.4 * height).max(2.0 * displacements[v as usize].dot(pz).abs()))
-        .collect();
-    let mut band_locks = locked.clone();
-    for (i, p) in outer.positions.iter().enumerate() {
-        if locked[i] {
-            continue;
-        }
-        let angle = polar.angle(*p);
-        let (a, b) = bracket(&outer_angles, angle);
-        let (va, vb) = (outer_angles[a].1 as usize, outer_angles[b].1 as usize);
-        let t = angular_fraction(polar, outer.positions[va], outer.positions[vb], angle);
-        let base = outer.positions[va].lerp(outer.positions[vb], t);
-        let span = spans[a] + (spans[b] - spans[a]) * t;
-        let w = 1.0 - smoothstep(((*p - base).dot(pz) / span).clamp(0.0, 1.0));
-        displacements[i] = displacements[va].lerp(displacements[vb], t) * w;
-        band_locks[i] = w == 0.0;
-    }
-    for (p, d) in outer.positions.iter_mut().zip(&displacements) {
-        *p += d;
-    }
-    // Taubin's λ/µ pair removes band wobble without the shrinkage a plain
-    // Laplacian pass would add on the deformed cervical band.
-    outer.taubin_smooth(3, 0.15, -0.17, Some(&band_locks), false);
+    // Falloff span per cervical vertex: at least `span_factor * |axial
+    // displacement|` so the blended map `z + D_z * w(z)` stays monotone, and at
+    // least `0.4 * height` for gentle caps. On a deeply scalloped margin where
+    // the cervix moves sharply occlusally, `2 * |D_z|` compresses axial spacing
+    // 4x and can tilt an outward cervical flare downward into a radial fold;
+    // try gentler falloff spans before falling back to vertex unfolding.
+    let placed_positions = outer.positions.clone();
+    let cervical_displacements = displacements;
+    let mut band_locks = blend_cervical(
+        &mut outer,
+        &placed_positions,
+        &outer_angles,
+        &cervical_displacements,
+        &locked,
+        height,
+        polar,
+        2.0,
+    );
     // Fitting a steep margin can legitimately rotate a face normal more than
     // 90 degrees relative to the template. Certify the fitted cap by its
-    // radial Jacobian; thickness iterations then use this fitted reference.
+    // radial Jacobian; if the default falloff creates radial folds on a deeply
+    // scalloped margin, widen the falloff before attempting vertex unfolding.
     if check_faces(&outer, &reference, polar).is_err() {
-        reference = (0..outer.triangles.len())
+        let mut fitted_ref: Vec<_> = (0..outer.triangles.len())
             .map(|i| outer.triangle_cross(i))
             .collect();
-        if check_faces(&outer, &reference, polar).is_err() {
-            unfold_band(&mut outer, &reference, &band_locks, polar)?;
+        if check_faces(&outer, &fitted_ref, polar).is_err() {
+            // Try shifting the radial certificate pole along the insertion axis
+            // inside the crown cavity (e.g. for steeply scalloped margins where
+            // margin_center lies far below the high cervical wall) and widening
+            // the cervical falloff span before resorting to vertex unfolding.
+            let base_origin = polar.origin;
+            let mut best_positions = outer.positions.clone();
+            let mut best_locks = band_locks.clone();
+            let mut best_polar = polar;
+            let mut best_bad = count_bad_radial(&outer, polar);
+            for &span_factor in &[2.0, 3.0, 4.0, 6.0] {
+                let candidate_locks = if span_factor == 2.0 {
+                    band_locks.clone()
+                } else {
+                    blend_cervical(
+                        &mut outer,
+                        &placed_positions,
+                        &outer_angles,
+                        &cervical_displacements,
+                        &locked,
+                        height,
+                        polar,
+                        span_factor,
+                    )
+                };
+                for &dz in &[0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0] {
+                    if dz >= height * 0.6 {
+                        continue;
+                    }
+                    let cand_polar = Polar {
+                        origin: base_origin + pz * dz,
+                        ..polar
+                    };
+                    let bad = count_bad_radial(&outer, cand_polar);
+                    if bad < best_bad {
+                        best_bad = bad;
+                        best_positions = outer.positions.clone();
+                        best_locks = candidate_locks.clone();
+                        best_polar = cand_polar;
+                        if best_bad == 0 {
+                            break;
+                        }
+                    }
+                }
+                if best_bad == 0 {
+                    break;
+                }
+            }
+            outer.positions = best_positions;
+            band_locks = best_locks;
+            polar = best_polar;
+            fitted_ref = (0..outer.triangles.len())
+                .map(|i| outer.triangle_cross(i))
+                .collect();
+            if best_bad > 0 {
+                unfold_band(&mut outer, &fitted_ref, &band_locks, polar)?;
+            }
         }
-        check_faces(&outer, &reference, polar)?;
         reference = (0..outer.triangles.len())
             .map(|i| outer.triangle_cross(i))
             .collect();
+        check_faces(&outer, &reference, polar)?;
     }
     check_faces(&outer, &reference, polar)?;
     let before = outer.clone();
@@ -1198,9 +1242,26 @@ fn unfold_band(
 ) -> Result<(), DesignError> {
     let initial = mesh.positions.clone();
     let pole = polar.origin - polar.z * 0.01;
+    // Reference normals captured from the deformed band include the already-folded
+    // faces themselves. Only preserve orientation against faces whose initial
+    // normal already points outward radially; folded faces must be free to turn
+    // past 90 degrees into positive radial Jacobian.
+    let valid_ref: Vec<bool> = reference
+        .iter()
+        .enumerate()
+        .map(|(f, &normal)| {
+            let [a, b, c] = mesh.triangle(f);
+            normal.is_finite()
+                && normal.length_squared() >= 1e-24
+                && normal.dot((a + b + c) / 3.0 - pole) > 0.0
+        })
+        .collect();
     for _ in 0..4096 {
         for (f, &normal) in reference.iter().enumerate() {
             for radial in [false, true] {
+                if !radial && !valid_ref[f] {
+                    continue;
+                }
                 let tri = mesh.triangles[f];
                 let p = tri.map(|v| mesh.positions[v as usize]);
                 let cross = (p[1] - p[0]).cross(p[2] - p[0]);
@@ -1244,11 +1305,75 @@ fn unfold_band(
                 }
             }
         }
-        if check_faces(mesh, reference, polar).is_ok() {
+        let all_ok = reference.iter().enumerate().all(|(f, &n)| {
+            let cross = mesh.triangle_cross(f);
+            let [a, b, c] = mesh.triangle(f);
+            cross.is_finite()
+                && cross.length_squared() >= 1e-24
+                && (!valid_ref[f] || cross.dot(n) > 0.0)
+                && cross.dot((a + b + c) / 3.0 - pole) > 0.0
+        });
+        if all_ok {
             return Ok(());
         }
     }
     Err(DesignError::CrownIntersection)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_cervical(
+    outer: &mut TriMesh,
+    placed_positions: &[DVec3],
+    outer_angles: &[(f64, u32)],
+    cervical_displacements: &[DVec3],
+    locked: &[bool],
+    height: f64,
+    polar: Polar,
+    span_factor: f64,
+) -> Vec<bool> {
+    outer.positions.clone_from_slice(placed_positions);
+    let spans: Vec<f64> = outer_angles
+        .iter()
+        .map(|&(_, v)| {
+            (0.4 * height).max(span_factor * cervical_displacements[v as usize].dot(polar.z).abs())
+        })
+        .collect();
+    let mut band_locks = locked.to_vec();
+    let mut disp = cervical_displacements.to_vec();
+    for (i, p) in outer.positions.iter().enumerate() {
+        if locked[i] {
+            continue;
+        }
+        let angle = polar.angle(*p);
+        let (a, b) = bracket(outer_angles, angle);
+        let (va, vb) = (outer_angles[a].1 as usize, outer_angles[b].1 as usize);
+        let t = angular_fraction(polar, outer.positions[va], outer.positions[vb], angle);
+        let base = outer.positions[va].lerp(outer.positions[vb], t);
+        let span = spans[a] + (spans[b] - spans[a]) * t;
+        let w = 1.0 - smoothstep(((*p - base).dot(polar.z) / span).clamp(0.0, 1.0));
+        disp[i] = cervical_displacements[va].lerp(cervical_displacements[vb], t) * w;
+        band_locks[i] = w == 0.0;
+    }
+    for (p, d) in outer.positions.iter_mut().zip(&disp) {
+        *p += d;
+    }
+    // Taubin's λ/µ pair removes band wobble without the shrinkage a plain
+    // Laplacian pass would add on the deformed cervical band.
+    outer.taubin_smooth(3, 0.15, -0.17, Some(&band_locks), false);
+    band_locks
+}
+
+fn count_bad_radial(mesh: &TriMesh, polar: Polar) -> usize {
+    let pole = polar.origin - polar.z * 0.01;
+    (0..mesh.triangles.len())
+        .filter(|&i| {
+            let cross = mesh.triangle_cross(i);
+            let [a, b, c] = mesh.triangle(i);
+            !cross.is_finite()
+                || cross.length_squared() < 1e-24
+                || cross.dot((a + b + c) / 3.0 - pole) <= 0.0
+        })
+        .count()
 }
 
 fn check_faces(mesh: &TriMesh, reference: &[DVec3], polar: Polar) -> Result<(), DesignError> {
@@ -2391,6 +2516,148 @@ mod tests {
         let (template, cervical) = crown_template(4.0, 5.5, 64, 18).unwrap();
         let params = CrownParams::default();
         let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        let crown = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
+        verify(&crown, &inner, &die, &params);
+    }
+
+    #[test]
+    fn count_bad_radial_handles_degenerate_meshes() {
+        let polar = Polar {
+            origin: DVec3::ZERO,
+            x: DVec3::X,
+            y: DVec3::Y,
+            z: DVec3::Z,
+        };
+        assert_eq!(count_bad_radial(&TriMesh::default(), polar), 0);
+
+        let zero_area = TriMesh::new(vec![DVec3::X, DVec3::X, DVec3::Y], vec![[0, 1, 2]]);
+        assert_eq!(count_bad_radial(&zero_area, polar), 1);
+
+        let nan_tri = TriMesh::new(
+            vec![DVec3::X, DVec3::Y, DVec3::new(f64::NAN, 0.0, 1.0)],
+            vec![[0, 1, 2]],
+        );
+        assert_eq!(count_bad_radial(&nan_tri, polar), 1);
+
+        // Triangle in z = 1 plane: CCW faces +Z (outward from pole at z = -0.01), CW faces -Z.
+        let outward = TriMesh::new(
+            vec![
+                DVec3::new(0.0, 0.0, 1.0),
+                DVec3::new(1.0, 0.0, 1.0),
+                DVec3::new(0.0, 1.0, 1.0),
+            ],
+            vec![[0, 1, 2]],
+        );
+        assert_eq!(count_bad_radial(&outward, polar), 0);
+        let inward = TriMesh::new(outward.positions, vec![[0, 2, 1]]);
+        assert_eq!(count_bad_radial(&inward, polar), 1);
+    }
+
+    #[test]
+    fn build_crown_handles_steeply_scalloped_margin_with_flared_cap() {
+        // Real-scan regression (tooth 11/34): a steeply scalloped margin (~3.6 mm
+        // axial range) combined with an outward cervical emergence flare compresses
+        // axial spacing under the default 2*|D_z| falloff and triggers false radial
+        // fold rejections about the margin mean. Widening the falloff and shifting
+        // the radial pole into the crown cavity recovers a verified solid.
+        let mut die = prepared_stump(&StumpParams {
+            base_radius: 3.4,
+            top_radius: 2.8,
+            height: 6.2,
+            plate_half_width: 7.0,
+            segments: 96,
+            ..Default::default()
+        })
+        .unwrap();
+        let scallop = |p: &mut DVec3| {
+            let r = (p.x * p.x + p.y * p.y).sqrt();
+            if r > 1e-12 {
+                let scale = (r / 3.4).min(1.0);
+                p.z += 2.2 * (p.x / r) * scale;
+            }
+            // Slope the synthetic base plate gently apically outside the margin,
+            // matching a root/gingival emergence outside the finish line.
+            if r > 3.4 + 1e-6 {
+                p.z -= (r - 3.4) * 0.5;
+            }
+        };
+        die.mesh.positions.iter_mut().for_each(scallop);
+        die.margin.iter_mut().for_each(scallop);
+        let inner = intaglio(&die, 0.05);
+
+        // Synthetic flared anatomical cap: flares outward from cervical radius 3.4
+        // to height-of-contour in the cervical third (like a lower premolar's
+        // facial bulge), then domes occlusally.
+        let (mut template, cervical) = crown_template(3.4, 8.2, 64, 24).unwrap();
+        for p in &mut template.positions {
+            let t = (p.z / 8.2).clamp(0.0, 1.0);
+            let flare = 1.0 + 0.50 * (std::f64::consts::PI * (t / 0.28).clamp(0.0, 1.0)).sin();
+            p.x *= flare;
+            p.y *= flare;
+        }
+        let params = CrownParams::default();
+        let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+
+        // Confirm the fixture actually produces radial folds under the default
+        // span_factor = 2.0 about the margin mean (and fails unfold_band without
+        // the widened falloff / axial pole shift).
+        let (x, y, z) = frame(placement.occlusal, placement.mesial).unwrap();
+        let (px, py, pz) = frame(inner.axis, x).unwrap();
+        let margin_center = centroid(&inner.mesh, &inner.boundary).unwrap();
+        let default_polar = Polar {
+            origin: margin_center,
+            x: px,
+            y: py,
+            z: pz,
+        };
+        let margin_angles = default_polar.ordered(&inner.mesh, &inner.boundary).unwrap();
+        let margin: Vec<_> = margin_angles
+            .iter()
+            .map(|v| inner.mesh.positions[v.1 as usize])
+            .collect();
+        let (offset, offset_angles) =
+            offset_margin(&margin, default_polar, params.margin_thickness).unwrap();
+        let center = centroid(&template, &cervical).unwrap();
+        let mut probe = template.clone();
+        for p in &mut probe.positions {
+            let q = (*p - center) * placement.scale;
+            *p = placement.origin + x * q.x + y * q.y + z * q.z;
+        }
+        let mut probe_angles = default_polar.ordered(&probe, &cervical).unwrap();
+        refine_cervical(&mut probe, &mut probe_angles, &offset_angles, default_polar);
+        let mut cerv_disp = vec![DVec3::ZERO; probe.positions.len()];
+        let mut cerv_lock = vec![false; probe.positions.len()];
+        for &(angle, v) in &probe_angles {
+            let (a, b) = bracket(&offset_angles, angle);
+            let (pa, pb) = (
+                offset[offset_angles[a].1 as usize],
+                offset[offset_angles[b].1 as usize],
+            );
+            let t = angular_fraction(default_polar, pa, pb, angle);
+            cerv_disp[v as usize] = pa.lerp(pb, t) - probe.positions[v as usize];
+            cerv_lock[v as usize] = true;
+        }
+        let probe_height = probe
+            .positions
+            .iter()
+            .map(|p| (*p - placement.origin).dot(pz))
+            .fold(0.0, f64::max);
+        let placed = probe.positions.clone();
+        let _ = blend_cervical(
+            &mut probe,
+            &placed,
+            &probe_angles,
+            &cerv_disp,
+            &cerv_lock,
+            probe_height,
+            default_polar,
+            2.0,
+        );
+        assert!(
+            count_bad_radial(&probe, default_polar) > 0,
+            "fixture must produce radial folds under default 2*|D_z| falloff about margin mean"
+        );
+
         let crown = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
         verify(&crown, &inner, &die, &params);
     }
