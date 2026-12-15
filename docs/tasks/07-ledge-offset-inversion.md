@@ -1,0 +1,3 @@
+# Phase 2.4: fix inverted edges in the margin ledge offset
+
+`offset_margin` (find it in `crates/dentcraft-design`) offsets the margin polyline to build the ledge/seal band. On some margins (concave stretches, tight curves) offset segments invert (point backwards), giving self-intersections. Fix it: detect offset edges whose direction is reversed relative to the source edge, drop them, and join their neighbours at the intersection of the neighbouring offset segments (classic polyline offset cleanup). Add unit tests: a square-ish margin with a concave notch and a tight-radius curve; assert the offset polyline is simple (no self-intersections) and keeps the requested distance within a tolerance.
