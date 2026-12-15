@@ -109,6 +109,7 @@ role-other = Other
 ## Margin step
 
 margin-trace-note = Couldn't find the margin automatically: click points along the finish line around the tooth, then click the first point or Close margin.
+margin-trace-note-kept = Couldn't find the whole margin automatically: kept {$count} points as the start of your trace. Drag them, or click along the finish line to add more, then click the first point or Close margin.
 margin-needs-trace = needs your trace
 margin-close = Close margin
 margin-close-tip = Close the loop and store the traced margin (Enter)

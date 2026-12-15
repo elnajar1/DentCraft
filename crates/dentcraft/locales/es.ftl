@@ -106,6 +106,7 @@ role-other = Otro
 ## Margin step
 
 margin-trace-note = No se encontró el margen automáticamente: haz clic en puntos a lo largo de la línea de terminación alrededor del diente y luego en el primer punto o en Cerrar margen.
+margin-trace-note-kept = No se encontró todo el margen automáticamente: se conservaron {$count} puntos como inicio de tu trazado. Arrástralos o haz clic a lo largo de la línea de terminación para añadir más y luego en el primer punto o en Cerrar margen.
 margin-needs-trace = necesita tu trazado
 margin-close = Cerrar margen
 margin-close-tip = Cerrar el contorno y guardar el margen trazado (Intro)

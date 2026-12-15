@@ -103,6 +103,16 @@ fn trace_note() -> String {
     tr!("margin-trace-note")
 }
 
+/// The note for a hand trace that starts from `kept` points of a partial detection: how many
+/// were kept, and that clicks add more along the finish line. No points kept: `trace_note`.
+fn trace_note_for(kept: usize) -> String {
+    if kept == 0 {
+        trace_note()
+    } else {
+        tr!("margin-trace-note-kept", count = kept)
+    }
+}
+
 /// A detected margin that is not plausible but lies around the clicked tooth seeds the hand
 /// trace: these points of it, else none. Usable when its centroid is near the click and it is
 /// neither a speck nor a loop around several teeth.
@@ -845,7 +855,7 @@ impl MarginStep {
             {
                 s.enter_manual(start.clone());
                 s.trace_waypoints(None);
-                self.note = Some(trace_note());
+                self.note = Some(trace_note_for(start.len()));
             }
         } else if s.mode != Mode::Manual {
             s.mode = Mode::settled(stored.is_some());
@@ -1021,7 +1031,7 @@ impl MarginStep {
                     }
                     _ => {
                         self.error = None;
-                        self.note = Some(trace_note());
+                        self.note = Some(trace_note_for(start.len()));
                     }
                 }
                 self.needs_trace.insert(job.tooth, start.clone());
@@ -1604,7 +1614,10 @@ mod tests {
         step.shared.borrow_mut().leave_manual(Mode::Auto);
         step.record(propose_job(), detected(1.0, 3), &mut design, &mut history);
         assert_eq!(note(&step), None);
-        assert_eq!(step.card(t(33)).note, Some(trace_note()));
+        // The implausible loop still seeds the hand trace, and the note counts its points.
+        let kept = step.shared.borrow().waypoints.len();
+        assert!(kept >= 3);
+        assert_eq!(step.card(t(33)).note, Some(trace_note_for(kept)));
         step.trace_by_hand();
         assert_eq!(note(&step), None);
     }
@@ -1749,6 +1762,45 @@ mod tests {
         );
         assert_eq!(step.shared.borrow().mode, Mode::Manual);
         assert!(step.shared.borrow().waypoints.len() >= 3);
+    }
+
+    #[test]
+    fn a_partial_detection_prefills_the_trace_and_the_note_counts_the_points() {
+        let mut design = Design::default();
+        let mut history = History::default();
+        let mut step = MarginStep::new(None);
+        step.sync(&design, Some(t(33)));
+        // A loop around the tooth that is too small to be plausible (about 7.5 mm).
+        step.finish(
+            propose_job(),
+            margin_of(ring(1.2, 40)),
+            &mut design,
+            &mut history,
+        );
+        let kept = step.shared.borrow().waypoints.len();
+        assert!(kept >= 3);
+        assert_eq!(step.shared.borrow().mode, Mode::Manual);
+        let card = step.card(t(33));
+        assert_eq!(card.error, None);
+        assert_eq!(card.note, Some(trace_note_for(kept)));
+        assert_ne!(card.note, Some(trace_note()));
+        assert!(card.note.unwrap().contains(&kept.to_string()));
+        // Escape cancels, Enter would store: nothing is a dead end.
+        let mut tool = step.tool();
+        assert!(tool.cancel());
+        assert_ne!(step.shared.borrow().mode, Mode::Manual);
+    }
+
+    #[test]
+    fn a_total_failure_opens_an_empty_trace_with_the_plain_note() {
+        let mut design = Design::default();
+        let mut history = History::default();
+        let mut step = MarginStep::new(None);
+        step.sync(&design, Some(t(33)));
+        step.finish(propose_job(), Err(trace_note()), &mut design, &mut history);
+        assert_eq!(step.shared.borrow().mode, Mode::Manual);
+        assert!(step.shared.borrow().waypoints.is_empty());
+        assert_eq!(step.card(t(33)).note, Some(trace_note()));
     }
 
     #[test]
