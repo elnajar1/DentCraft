@@ -91,6 +91,9 @@ library files) are not read.
 - **Economy**: small, single-purpose changes; read code by range; don't re-run whole cases when a
   few teeth cover the change.
 - The owner writes Egyptian Arabic; answer in Arabic, keep code, commits and docs in English.
+- **Reports to the owner** (chat replies, run summaries, notifications): short, in Egyptian
+  Arabic, and open with the decisions or actions needed from the owner before anything else.
+  GitHub comments stay in English.
 
 ## Working on this machine (Windows)
 
