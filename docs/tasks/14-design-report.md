@@ -1,0 +1,3 @@
+# Phase 5: design report (HTML and JSON)
+
+Add `dentcraft-cli report <case>` and a File > Save design report action that write `report.json` and a self-contained `report.html` (no external assets, inline CSS) beside the export: case id (no patient name unless the user typed one), date, DentCraft version, per unit tooth number, restoration kind, material, every design parameter with its value, the quality-check results if available, mesh stats (volume, size, triangles). JSON schema documented in `docs/report.md`. Tests: the JSON round-trips through serde and contains every parameter of a sample case built in the test.

@@ -1,0 +1,3 @@
+# Phase 6.2a: headless batch mode, dentcraft-cli batch <dir>
+
+Add `dentcraft-cli batch <dir> [--out <dir>] [--jobs N]`: for every case folder inside `<dir>` run the existing headless pipeline (whatever `dentcraft-cli` already exposes for a single case: margin detection, design with defaults or the step sequence, export), never stop on one failure, and write `batch-manifest.json` with per case and per unit: status (ready / needs-check / failed), the reason, time taken, output files. Reuse the single-case code path, do not duplicate it. Tests with tiny synthetic cases in a temp dir: one good case -> ready, one broken scan -> failed with reason, manifest lists both. The in-app review queue is a later task.

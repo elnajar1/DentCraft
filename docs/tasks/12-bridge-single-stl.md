@@ -1,0 +1,3 @@
+# Phase 4.5: merge bridge units into one watertight body and export one STL
+
+Combine the abutment crowns, pontics and connectors of a bridge into one closed, manifold mesh (union where they overlap; reuse existing mesh boolean/repair code in dentcraft-mesh if there is any, else a robust approach such as voxel/SDF remesh restricted to the connector zones so margins stay exact). Export one STL per bridge from the app and from dentcraft-cli. Add a scoreboard-style test: a synthetic 3-unit bridge exports as one component, closed, with no self-intersections; margins of the abutments are unchanged within 0.01 mm.

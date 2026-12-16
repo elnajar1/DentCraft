@@ -1,0 +1,3 @@
+# Phase 5: quality checks before export
+
+Before export (app and dentcraft-cli), run checks on each restoration and show a short report: watertight/closed, single component, self-intersections, minimum thickness against the material minimum (sample points on the outer surface, ray-cast inward to the inner surface), connector area (if bridge code provides it), and margin fit (max distance between the restoration's margin line and the case margin). Each check: pass / warn / fail with the measured value and the limit. Failures warn but do not block export (the user confirms). Pure functions in dentcraft-design or dentcraft-mesh with unit tests on synthetic meshes (a closed box passes; an open box fails watertight; a thin plate fails thickness).

@@ -1,0 +1,3 @@
+# Phase 4.3: connector cross-section area check against the material minimum
+
+For bridges, measure each connector's minimum cross-section area (slice the merged/connected geometry with planes perpendicular to the line between neighbouring unit centres across the connector region, take the smallest closed section area) and compare it with `Material.min_connector` (dentcraft-case). Show per connector: area in mm², the minimum, and a green/amber/red state in the bridge step; red must be visible but must not block (a note says how to fix: raise the connector size). Pure measurement in dentcraft-design with unit tests on synthetic geometry (two boxes joined by a cylinder of known radius: area = pi r² within 2 %).

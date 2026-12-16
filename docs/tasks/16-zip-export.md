@@ -1,0 +1,3 @@
+# Phase 6.5: multi-case ZIP export with open JSON metadata
+
+Add export of one or many ready cases into one ZIP: per unit/bridge STL, plus a JSON sidecar beside each mesh (tooth, kind, material, insertion axis as a unit vector, parameters, DentCraft version), and an option to rotate the mesh so the insertion axis is +Z for CAM. Available as `dentcraft-cli export-zip <case>... --out file.zip [--axis-z]` and from the app's export panel. Check Cargo.lock for a zip crate before adding one (licence must be MIT/Apache compatible). Tests: the ZIP contains the expected names, the JSON parses, with --axis-z the stored axis is (0,0,1) and the mesh is rotated accordingly.
