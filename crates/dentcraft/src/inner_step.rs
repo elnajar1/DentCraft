@@ -22,6 +22,7 @@ use glam::DVec3;
 
 use crate::axis_step::{prep_region, region_centroid, region_seed};
 use crate::history::{EditGroup, History};
+use crate::i18n::tr;
 use crate::margin_step::{MarginStep, arch_scan};
 use crate::objects::SceneObject;
 use crate::theme::Palette;
@@ -599,7 +600,7 @@ impl InnerStep {
             return;
         }
         let Some(scan) = arch_scan(f.objects, key.tooth) else {
-            self.error = Some("No jaw scan for this tooth".to_owned());
+            self.error = Some(tr!("error-no-jaw-tooth"));
             self.failed = Some(key);
             return;
         };
@@ -607,7 +608,7 @@ impl InnerStep {
             Ok(Some(t)) => t,
             Ok(None) => return,
             Err(e) => {
-                self.error = Some(format!("Cannot use this scan: {e}"));
+                self.error = Some(tr!("error-scan-unusable", reason = e.to_string()));
                 self.failed = Some(key);
                 return;
             }
@@ -621,7 +622,7 @@ impl InnerStep {
             return;
         };
         let Some(seed) = region_seed(&key.margin, key.axis, &loaded.bvh, &loaded.mesh) else {
-            self.error = Some("Cannot find the preparation inside the margin".to_owned());
+            self.error = Some(tr!("error-no-preparation"));
             self.failed = Some(key);
             return;
         };

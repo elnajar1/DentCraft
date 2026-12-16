@@ -271,6 +271,48 @@ mod tests {
         }
     }
 
+    /// Every literal id passed to `tr!(..)` or `message(..)`/`message_args(..)` in the app's
+    /// sources must exist in the English file, or the interface would show a bare id.
+    #[test]
+    fn every_message_id_used_in_code_exists_in_english() {
+        let english = ids(Language::English.source());
+        let mut used = 0;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            // Skip this file's own tests and macro docs, which mention ids as examples.
+            if path.ends_with("i18n.rs") {
+                continue;
+            }
+            for call in ["tr!(\"", "message(\"", "message_args(\""] {
+                for part in text.split(call).skip(1) {
+                    let id = part.split('"').next().unwrap();
+                    if id.is_empty()
+                        || !id
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                    {
+                        continue;
+                    }
+                    used += 1;
+                    assert!(
+                        english.iter().any(|e| e == id),
+                        "{} uses message id `{id}`, which en.ftl lacks",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert!(
+            used > 20,
+            "scanned too few ids ({used}); is the pattern stale?"
+        );
+    }
+
     #[test]
     fn every_message_formats_in_every_language() {
         // Variables some messages need; a missing one is a formatting error.
