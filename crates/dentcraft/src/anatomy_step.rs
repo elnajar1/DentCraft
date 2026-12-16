@@ -360,6 +360,13 @@ fn run(key: Key, stamp: Stamp, source: &LibrarySource) -> Result<Outcome, String
     })
 }
 
+/// Total wall-clock budget across the axial-lift retries of one library crown fit.
+const FIT_RETRY_BUDGET: std::time::Duration = if cfg!(debug_assertions) {
+    std::time::Duration::from_secs(300)
+} else {
+    std::time::Duration::from_secs(20)
+};
+
 /// Places `template` on the key's inner surface and builds the crown, with the tooth's mesial
 /// direction as placed.
 fn fit(
@@ -394,6 +401,7 @@ fn fit(
     let mesial = ((placement.mesial - z * placement.mesial.dot(z)) * template_sign(key.tooth))
         .normalize_or_zero();
     let params = BuildParams::new(key.min_occlusal, key.min_wall);
+    let fit_started = std::time::Instant::now();
     let mut built = build_crown(
         inner,
         &template.mesh,
@@ -409,7 +417,8 @@ fn fit(
             if !matches!(
                 built,
                 Err(DesignError::CrownIntersection | DesignError::CrownThickness { .. })
-            ) {
+            ) || fit_started.elapsed() >= FIT_RETRY_BUDGET
+            {
                 break;
             }
             let mut candidate = placement;

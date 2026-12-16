@@ -15,6 +15,9 @@ pub enum DesignError {
     /// The locked cervical edge or bounded correction could not satisfy thickness.
     #[error("crown thickness correction did not converge (worst deficit {deficit:.6} mm)")]
     CrownThickness { deficit: f64 },
+    /// Crown assembly exceeded its iteration, sampling, or time budget without converging.
+    #[error("crown assembly exceeded its convergence budget ({stage})")]
+    CrownBuildBudget { stage: &'static str },
     /// The projected scan lacks a sufficiently symmetric complete arch.
     #[error("partial arch: forward cannot be determined from this scan")]
     PartialArch,

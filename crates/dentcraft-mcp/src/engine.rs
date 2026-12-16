@@ -1360,6 +1360,12 @@ struct FitContext<'a> {
     jaw_forward: Option<DVec3>,
 }
 
+const FIT_RETRY_BUDGET: std::time::Duration = if cfg!(debug_assertions) {
+    std::time::Duration::from_secs(300)
+} else {
+    std::time::Duration::from_secs(20)
+};
+
 fn fit_template(
     ctx: &FitContext<'_>,
     template: &CrownTemplate,
@@ -1394,6 +1400,7 @@ fn fit_template(
         DVec3::ZERO
     };
     let placement = adjust_placement(placement, ctx.tooth, ctx.anatomy);
+    let fit_started = std::time::Instant::now();
     let mut built = build_crown(
         ctx.inner,
         &template.mesh,
@@ -1407,7 +1414,8 @@ fn fit_template(
             if !matches!(
                 built,
                 Err(DesignError::CrownIntersection | DesignError::CrownThickness { .. })
-            ) {
+            ) || fit_started.elapsed() >= FIT_RETRY_BUDGET
+            {
                 break;
             }
             let mut candidate = placement;
