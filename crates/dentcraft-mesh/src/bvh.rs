@@ -143,6 +143,28 @@ impl Bvh {
         best
     }
 
+    /// Visits every triangle index whose bounding box overlaps `query`.
+    pub fn query_aabb(&self, query: Aabb, mut visit: impl FnMut(u32)) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = vec![0u32];
+        while let Some(index) = stack.pop() {
+            let node = &self.nodes[index as usize];
+            if !aabb_overlaps(node.bounds, query) {
+                continue;
+            }
+            if node.count > 0 {
+                for &triangle in self.leaf(node) {
+                    visit(triangle);
+                }
+            } else {
+                stack.push(node.first);
+                stack.push(node.first + 1);
+            }
+        }
+    }
+
     /// The point of the mesh nearest to `p`.
     pub fn closest_point(&self, mesh: &TriMesh, p: DVec3) -> Option<ClosestPoint> {
         if self.nodes.is_empty() {
@@ -185,11 +207,20 @@ impl Bvh {
     }
 }
 
-fn triangle_bounds([a, b, c]: [DVec3; 3]) -> Aabb {
+pub(crate) fn triangle_bounds([a, b, c]: [DVec3; 3]) -> Aabb {
     Aabb {
         min: a.min(b).min(c),
         max: a.max(b).max(c),
     }
+}
+
+fn aabb_overlaps(a: Aabb, b: Aabb) -> bool {
+    a.min.x <= b.max.x
+        && a.max.x >= b.min.x
+        && a.min.y <= b.max.y
+        && a.max.y >= b.min.y
+        && a.min.z <= b.max.z
+        && a.max.z >= b.min.z
 }
 
 fn union(a: Aabb, b: Aabb) -> Aabb {

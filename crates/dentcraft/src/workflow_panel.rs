@@ -1,6 +1,7 @@
 //! The floating current-step wizard, with scrolling parameters and fixed navigation.
 
 use dentcraft_case::{Case, Fdi};
+use dentcraft_design::{CheckKind, CheckStatus, QualityCheck};
 use dentcraft_workflow::{Session, StepId, StepStatus};
 use eframe::egui::{
     self, Align, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, RichText, Sense, Stroke,
@@ -1408,6 +1409,9 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
                             );
                         }
                         ui.label(RichText::new(text).size(SIZE_SMALL).color(p.text_dim));
+                        if let Some(report) = &row.quality {
+                            quality_checks_list(ui, &report.checks, p);
+                        }
                     }
                     None => {
                         if let Some(index) = row.anatomy_step
@@ -1422,6 +1426,23 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
                 if let Some(Err(error)) = &row.result {
                     ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
                 }
+            }
+            if card.checking {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                    ui.label(
+                        RichText::new("Checking quality\u{2026}")
+                            .size(SIZE_SMALL)
+                            .color(p.text_dim),
+                    );
+                });
+            }
+            if card.has_failures {
+                ui.label(
+                    RichText::new("Quality checks found issues \u{2014} confirm to export anyway.")
+                        .size(SIZE_SMALL)
+                        .color(p.danger),
+                );
             }
             ui.add_space(2.0);
             let mut simplify = card.simplify;
@@ -1461,6 +1482,95 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
             }
         });
     action
+}
+
+fn quality_status_color(status: CheckStatus, dark: bool, p: &Palette) -> egui::Color32 {
+    match status {
+        CheckStatus::Pass => {
+            if dark {
+                p.inner_surface
+            } else {
+                egui::Color32::from_rgb(18, 126, 94)
+            }
+        }
+        CheckStatus::Warn => {
+            if dark {
+                egui::Color32::from_rgb(235, 178, 66)
+            } else {
+                egui::Color32::from_rgb(166, 104, 12)
+            }
+        }
+        CheckStatus::Fail => p.danger,
+    }
+}
+
+fn quality_value_text(check: &QualityCheck) -> String {
+    match check.kind {
+        CheckKind::Watertight => {
+            if check.status == CheckStatus::Pass {
+                "closed".to_owned()
+            } else if check.measured > 0.0 {
+                format!("{} bad", check.measured.round() as usize)
+            } else {
+                "open".to_owned()
+            }
+        }
+        CheckKind::SingleComponent => format!("{} / 1", check.measured.round() as usize),
+        CheckKind::SelfIntersections => format!("{} / 0", check.measured.round() as usize),
+        CheckKind::MinThickness => format!(
+            "{} / {} mm",
+            widgets::fmt_mm(check.measured, 2),
+            widgets::fmt_mm(check.limit, 2)
+        ),
+        CheckKind::ConnectorArea => format!(
+            "{} / {} mm\u{b2}",
+            widgets::fmt_mm(check.measured, 1),
+            widgets::fmt_mm(check.limit, 1)
+        ),
+        CheckKind::MarginFit => format!(
+            "{} / {} mm",
+            widgets::fmt_mm(check.measured, 3),
+            widgets::fmt_mm(check.limit, 2)
+        ),
+    }
+}
+
+fn quality_checks_list(ui: &mut Ui, checks: &[QualityCheck], p: &Palette) {
+    let dark = ui.visuals().dark_mode;
+    egui::Frame::new()
+        .fill(p.panel_header)
+        .corner_radius(CornerRadius::same(RADIUS_SM))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for check in checks {
+                let color = quality_status_color(check.status, dark, p);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(check.kind.label())
+                            .size(SIZE_SMALL)
+                            .color(p.text_dim),
+                    )
+                    .on_hover_text(&check.detail);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(check.status.label())
+                                .size(SIZE_SMALL)
+                                .color(color)
+                                .strong(),
+                        )
+                        .on_hover_text(&check.detail);
+                        ui.label(
+                            RichText::new(quality_value_text(check))
+                                .size(SIZE_SMALL)
+                                .color(p.text),
+                        )
+                        .on_hover_text(&check.detail);
+                    });
+                });
+            }
+        });
 }
 
 /// A gradient bar of the undercut colour map with its range.

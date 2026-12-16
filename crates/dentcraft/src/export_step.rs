@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
-use dentcraft_case::{Fdi, RestorationKind, Unit};
-use dentcraft_design::Crown;
+use dentcraft_case::{Fdi, Material, RestorationKind, Unit};
+use dentcraft_design::{
+    Crown, InnerSurface, QualityInput, QualityReport, check_restoration, crown_margin_points,
+};
 use dentcraft_mesh::{DecimateOptions, decimate};
 use eframe::egui;
+use glam::DVec3;
 
 /// Largest distance simplification may move the crown's surface, in millimetres.
 pub const MAX_ERROR_MM: f64 = 0.002;
@@ -49,10 +52,25 @@ pub struct PlanItem {
     pub kind: RestorationKind,
     /// The unit's current crown; `None` when it is missing or out of date.
     pub crown: Option<Arc<Crown>>,
+    /// The unit's current intaglio surface, when available for outer-to-inner thickness checks.
+    pub inner: Option<Arc<InnerSurface>>,
+    /// The case's margin line for this tooth, when available for margin-fit checks.
+    pub case_margin: Option<Vec<DVec3>>,
 }
 
 /// Every unit of the case along the arch, with its crown when one is built and current.
+#[cfg(test)]
 pub fn plan(units: &[Unit], crown: impl Fn(Fdi) -> Option<Arc<Crown>>) -> Vec<PlanItem> {
+    plan_with_context(units, crown, |_| None, |_| None)
+}
+
+/// Every unit of the case along the arch, with its crown, inner surface and case margin.
+pub fn plan_with_context(
+    units: &[Unit],
+    crown: impl Fn(Fdi) -> Option<Arc<Crown>>,
+    inner: impl Fn(Fdi) -> Option<Arc<InnerSurface>>,
+    case_margin: impl Fn(Fdi) -> Option<Vec<DVec3>>,
+) -> Vec<PlanItem> {
     let mut units = units.to_vec();
     units.sort_by_key(|u| (u.tooth.arch() as u8, u.tooth.arch_index()));
     units
@@ -61,8 +79,36 @@ pub fn plan(units: &[Unit], crown: impl Fn(Fdi) -> Option<Arc<Crown>>) -> Vec<Pl
             tooth: u.tooth,
             kind: u.kind,
             crown: crown(u.tooth),
+            inner: inner(u.tooth),
+            case_margin: case_margin(u.tooth),
         })
         .collect()
+}
+
+/// Runs pre-export quality checks for a single planned unit, returning `None` when it has no crown.
+pub fn check_item(item: &PlanItem, material: &Material) -> Option<QualityReport> {
+    let crown = item.crown.as_ref()?;
+    let crown_margin = crown_margin_points(crown);
+    let input = QualityInput {
+        min_thickness_mm: material.min_wall_thickness,
+        min_connector_area_mm2: material.min_connector_area,
+        inner_surface: item.inner.as_deref().map(|s| &s.mesh),
+        restoration_margin: (!crown_margin.is_empty()).then_some(crown_margin.as_slice()),
+        case_margin: item.case_margin.as_deref(),
+        ..QualityInput::default()
+    };
+    Some(check_restoration(&crown.mesh, &input))
+}
+
+/// Runs pre-export quality checks for every ready unit in `items`.
+pub fn check_items_sync(items: &[PlanItem], material: &Material) -> BTreeMap<Fdi, QualityReport> {
+    let mut out = BTreeMap::new();
+    for item in items {
+        if let Some(report) = check_item(item, material) {
+            out.insert(item.tooth, report);
+        }
+    }
+    out
 }
 
 /// Simplification that keeps every margin vertex exactly where it is.
@@ -144,6 +190,75 @@ enum Message {
     Finished,
 }
 
+enum CheckMessage {
+    Done(u64, BTreeMap<Fdi, QualityReport>),
+    Finished(u64),
+}
+
+struct SnapshotItem {
+    tooth: Fdi,
+    crown: Arc<Crown>,
+    inner: Option<Arc<InnerSurface>>,
+    case_margin: Option<Vec<DVec3>>,
+}
+
+struct CheckedSnapshot {
+    min_wall_bits: u64,
+    min_connector_bits: u64,
+    items: Vec<SnapshotItem>,
+}
+
+impl CheckedSnapshot {
+    fn from_plan(items: &[PlanItem], material: &Material) -> Self {
+        Self {
+            min_wall_bits: material.min_wall_thickness.to_bits(),
+            min_connector_bits: material.min_connector_area.to_bits(),
+            items: items
+                .iter()
+                .filter_map(|i| {
+                    let crown = i.crown.clone()?;
+                    Some(SnapshotItem {
+                        tooth: i.tooth,
+                        crown,
+                        inner: i.inner.clone(),
+                        case_margin: i.case_margin.clone(),
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    fn matches(&self, items: &[PlanItem], material: &Material) -> bool {
+        if self.min_wall_bits != material.min_wall_thickness.to_bits()
+            || self.min_connector_bits != material.min_connector_area.to_bits()
+        {
+            return false;
+        }
+        let mut ready = items.iter().filter(|i| i.crown.is_some());
+        for snap in &self.items {
+            let Some(item) = ready.next() else {
+                return false;
+            };
+            let Some(crown) = item.crown.as_ref() else {
+                return false;
+            };
+            let inner_eq = match (&snap.inner, &item.inner) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if snap.tooth != item.tooth
+                || !Arc::ptr_eq(&snap.crown, crown)
+                || !inner_eq
+                || snap.case_margin != item.case_margin
+            {
+                return false;
+            }
+        }
+        ready.next().is_none()
+    }
+}
+
 /// The finished export: where it went and how much it wrote.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Summary {
@@ -171,6 +286,8 @@ pub struct ExportRow {
     pub kind: RestorationKind,
     /// Triangles and minimum thickness (mm) of the built crown.
     pub crown: Option<(usize, f64)>,
+    /// Pre-export quality check report for this tooth's crown, once computed.
+    pub quality: Option<QualityReport>,
     /// Outcome of the last export of this tooth: triangles and bytes written, or the error.
     pub result: Option<Result<(usize, u64), String>>,
     /// Index of the Anatomy step when it works on this tooth.
@@ -182,12 +299,14 @@ pub struct ExportRow {
 pub struct ExportCard {
     pub rows: Vec<ExportRow>,
     pub simplify: bool,
+    pub checking: bool,
+    pub has_failures: bool,
     pub busy: Option<String>,
     pub summary: Option<String>,
     pub folder: Option<PathBuf>,
 }
 
-/// The app side of the step: options, the export worker and its results.
+/// The app side of the step: options, quality checks, the export worker and its results.
 pub struct ExportStep {
     pub simplify: bool,
     rx: Option<Receiver<Message>>,
@@ -196,6 +315,10 @@ pub struct ExportStep {
     summary: Option<Summary>,
     /// Where the running export writes.
     dir: Option<PathBuf>,
+    check_rx: Option<Receiver<CheckMessage>>,
+    check_gen: u64,
+    checked_snapshot: Option<CheckedSnapshot>,
+    reports: BTreeMap<Fdi, QualityReport>,
     repaint: Option<egui::Context>,
 }
 
@@ -208,6 +331,10 @@ impl ExportStep {
             results: BTreeMap::new(),
             summary: None,
             dir: None,
+            check_rx: None,
+            check_gen: 0,
+            checked_snapshot: None,
+            reports: BTreeMap::new(),
             repaint,
         }
     }
@@ -221,6 +348,88 @@ impl ExportStep {
 
     pub fn busy(&self) -> bool {
         self.rx.is_some()
+    }
+
+    pub fn checking(&self) -> bool {
+        self.check_rx.is_some()
+    }
+
+    /// Starts background quality checks whenever the ready crowns, margins or material change.
+    pub fn ensure_checked(&mut self, items: &[PlanItem], material: &Material) {
+        if self
+            .checked_snapshot
+            .as_ref()
+            .is_some_and(|s| s.matches(items, material))
+        {
+            return;
+        }
+        let snapshot = CheckedSnapshot::from_plan(items, material);
+        self.reports.clear();
+        self.check_gen = self.check_gen.wrapping_add(1);
+        let generation = self.check_gen;
+        if snapshot.items.is_empty() {
+            self.check_rx = None;
+            self.checked_snapshot = Some(snapshot);
+            return;
+        }
+        self.checked_snapshot = Some(snapshot);
+        let items_owned: Vec<PlanItem> = items
+            .iter()
+            .filter(|i| i.crown.is_some())
+            .cloned()
+            .collect();
+        let material_owned = material.clone();
+        let (tx, rx) = channel();
+        self.check_rx = Some(rx);
+        let repaint = self.repaint.clone();
+        let done = tx.clone();
+        let poke = move || {
+            if let Some(ctx) = &repaint {
+                ctx.request_repaint();
+            }
+        };
+        let work = move || {
+            let reports = check_items_sync(&items_owned, &material_owned);
+            let _ = tx.send(CheckMessage::Done(generation, reports));
+        };
+        crate::crash::spawn_worker("quality-check", work, move |_| {
+            let _ = done.send(CheckMessage::Finished(generation));
+            poke();
+        });
+    }
+
+    /// Ensures quality reports are up to date right now (used right before export).
+    pub fn ensure_checked_sync(
+        &mut self,
+        items: &[PlanItem],
+        material: &Material,
+    ) -> &BTreeMap<Fdi, QualityReport> {
+        let current = self
+            .checked_snapshot
+            .as_ref()
+            .is_some_and(|s| s.matches(items, material))
+            && self.check_rx.is_none();
+        if !current {
+            self.reports = check_items_sync(items, material);
+            self.checked_snapshot = Some(CheckedSnapshot::from_plan(items, material));
+            self.check_rx = None;
+            self.check_gen = self.check_gen.wrapping_add(1);
+        }
+        &self.reports
+    }
+
+    /// Every ready item in `items` whose quality report contains at least one failure.
+    pub fn failing_teeth(&self, items: &[PlanItem]) -> Vec<(Fdi, RestorationKind, QualityReport)> {
+        items
+            .iter()
+            .filter(|i| i.crown.is_some())
+            .filter_map(|i| {
+                let report = self.reports.get(&i.tooth)?;
+                report
+                    .has_failures()
+                    .then(|| (i.tooth, i.kind, report.clone()))
+            })
+            .collect()
     }
 
     /// Writes every ready crown of `items` into `dir` on a worker.
@@ -272,8 +481,25 @@ impl ExportStep {
         });
     }
 
-    /// Takes the worker's messages; call once a frame. `true` on the frame the export finishes.
+    /// Takes the workers' messages; call once a frame. `true` on the frame the export finishes.
     pub fn update(&mut self) -> bool {
+        if let Some(rx) = &self.check_rx {
+            let mut check_done = false;
+            while let Ok(message) = rx.try_recv() {
+                match message {
+                    CheckMessage::Done(generation, reports) if generation == self.check_gen => {
+                        self.reports = reports;
+                    }
+                    CheckMessage::Finished(generation) if generation == self.check_gen => {
+                        check_done = true;
+                    }
+                    _ => {}
+                }
+            }
+            if check_done {
+                self.check_rx = None;
+            }
+        }
         let Some(rx) = &self.rx else {
             return false;
         };
@@ -322,6 +548,13 @@ impl ExportStep {
         items: &[PlanItem],
         anatomy_step: impl Fn(Fdi) -> Option<usize>,
     ) -> ExportCard {
+        let has_failures = items.iter().any(|i| {
+            i.crown.is_some()
+                && self
+                    .reports
+                    .get(&i.tooth)
+                    .is_some_and(QualityReport::has_failures)
+        });
         ExportCard {
             rows: items
                 .iter()
@@ -332,6 +565,10 @@ impl ExportStep {
                         .crown
                         .as_ref()
                         .map(|c| (c.mesh.triangle_count(), c.report.min_thickness)),
+                    quality: i
+                        .crown
+                        .as_ref()
+                        .and_then(|_| self.reports.get(&i.tooth).cloned()),
                     result: self.results.get(&i.tooth).map(|r| {
                         r.as_ref()
                             .map(|w| (w.triangles, w.bytes))
@@ -341,6 +578,8 @@ impl ExportStep {
                 })
                 .collect(),
             simplify: self.simplify,
+            checking: self.checking(),
+            has_failures,
             busy: self.progress.clone(),
             summary: self.summary.as_ref().map(Summary::line),
             folder: self.summary.as_ref().map(|s| s.dir.clone()),
@@ -522,5 +761,77 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(84_100), "84.1 kB");
         assert_eq!(format_bytes(1_250_000), "1.25 MB");
+    }
+
+    #[test]
+    fn quality_checks_pass_for_built_crown_and_flag_open_mesh() {
+        use dentcraft_design::{CheckKind, CheckStatus};
+
+        let die = prepared_stump(&StumpParams {
+            segments: 96,
+            ..Default::default()
+        })
+        .unwrap();
+        let inner = Arc::new(
+            inner_surface(
+                &die.mesh,
+                &die.region,
+                &die.margin,
+                die.axis,
+                &InnerSurfaceParams {
+                    grid_step: 0.1,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let (template, cervical) = crown_template(4.0, 5.5, 48, 12).unwrap();
+        let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        let crown = Arc::new(
+            build_crown(
+                &inner,
+                &template,
+                &cervical,
+                placement,
+                &CrownParams::default(),
+            )
+            .unwrap(),
+        );
+        let units = [Unit {
+            tooth: t(36),
+            kind: RestorationKind::Crown,
+        }];
+        let items = plan_with_context(
+            &units,
+            |_| Some(crown.clone()),
+            |_| Some(inner.clone()),
+            |_| Some(die.margin.clone()),
+        );
+        let mut step = ExportStep::new(None);
+        step.ensure_checked_sync(&items, &Material::zirconia());
+        let card = step.card(&items, |_| None);
+        assert!(!card.has_failures);
+        assert!(step.failing_teeth(&items).is_empty());
+        let report = card.rows[0].quality.as_ref().unwrap();
+        assert_eq!(report.status(), CheckStatus::Pass, "{report:?}");
+
+        // Remove triangles to create an open mesh: watertight check must fail and surface on card.
+        let mut broken = (*crown).clone();
+        broken.mesh.triangles.pop();
+        let broken_items = plan_with_context(
+            &units,
+            |_| Some(Arc::new(broken.clone())),
+            |_| Some(inner.clone()),
+            |_| Some(die.margin.clone()),
+        );
+        step.ensure_checked_sync(&broken_items, &Material::zirconia());
+        let card = step.card(&broken_items, |_| None);
+        assert!(card.has_failures);
+        assert_eq!(step.failing_teeth(&broken_items).len(), 1);
+        let report = card.rows[0].quality.as_ref().unwrap();
+        assert_eq!(
+            report.check(CheckKind::Watertight).unwrap().status,
+            CheckStatus::Fail
+        );
     }
 }
