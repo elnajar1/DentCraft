@@ -148,10 +148,8 @@ fn polygon_area_and_centroid(poly: &[DVec2]) -> Option<(f64, DVec2)> {
     centroid.is_finite().then_some((area2, centroid))
 }
 
-/// Exact convex 2D kernel of a simple polygon via half-plane clipping
-/// (Sutherland–Hodgman): every point strictly inside the returned convex
-/// polygon sees every edge of `poly` in strictly monotonic polar order.
-fn polygon_kernel(poly: &[DVec2]) -> Vec<DVec2> {
+/// Clips a convex 2D polygon `kernel` by every inward edge half-plane of `poly`.
+fn clip_kernel(mut kernel: Vec<DVec2>, poly: &[DVec2]) -> Vec<DVec2> {
     let Some((area2, _)) = polygon_area_and_centroid(poly) else {
         return Vec::new();
     };
@@ -160,21 +158,9 @@ fn polygon_kernel(poly: &[DVec2]) -> Vec<DVec2> {
     } else {
         poly.to_vec()
     };
-    let mut lo = DVec2::splat(f64::INFINITY);
-    let mut hi = DVec2::splat(f64::NEG_INFINITY);
-    for &p in &ccw {
-        if !p.is_finite() {
-            return Vec::new();
-        }
-        lo = lo.min(p);
-        hi = hi.max(p);
+    if ccw.iter().any(|p| !p.is_finite()) {
+        return Vec::new();
     }
-    let mut kernel = vec![
-        DVec2::new(lo.x, lo.y),
-        DVec2::new(hi.x, lo.y),
-        DVec2::new(hi.x, hi.y),
-        DVec2::new(lo.x, hi.y),
-    ];
     for i in 0..ccw.len() {
         let a = ccw[i];
         let b = ccw[(i + 1) % ccw.len()];
@@ -216,29 +202,34 @@ fn polygon_kernel(poly: &[DVec2]) -> Vec<DVec2> {
     kernel
 }
 
-/// Finds a strictly interior point of the projected boundary's star-shaped
-/// kernel, as close as safely possible to `center` (first trying the polygon
-/// area centroid if it lies in the kernel, else nudging the closest point on
-/// the kernel boundary inward toward the kernel's area centroid).
-fn star_origin(
-    mesh: &TriMesh,
-    boundary: &[u32],
-    center: DVec3,
-    x: DVec3,
-    y: DVec3,
-) -> Option<DVec3> {
-    let poly: Vec<DVec2> = boundary
-        .iter()
-        .map(|&v| {
-            let d = *mesh.positions.get(v as usize)? - center;
-            Some(DVec2::new(d.dot(x), d.dot(y)))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let kernel = polygon_kernel(&poly);
-    let (_, kernel_centroid) = polygon_area_and_centroid(&kernel)?;
-    // Closest point on the convex kernel boundary to (0, 0), then stepped
-    // strictly inside toward the kernel's area centroid so no edge lies on a
-    // polar ray.
+/// Exact convex 2D kernel of a simple polygon via half-plane clipping
+/// (Sutherland–Hodgman): every point strictly inside the returned convex
+/// polygon sees every edge of `poly` in strictly monotonic polar order.
+fn polygon_kernel(poly: &[DVec2]) -> Vec<DVec2> {
+    let mut lo = DVec2::splat(f64::INFINITY);
+    let mut hi = DVec2::splat(f64::NEG_INFINITY);
+    for &p in poly {
+        if !p.is_finite() {
+            return Vec::new();
+        }
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    if poly.len() < 3 {
+        return Vec::new();
+    }
+    let kernel = vec![
+        DVec2::new(lo.x, lo.y),
+        DVec2::new(hi.x, lo.y),
+        DVec2::new(hi.x, hi.y),
+        DVec2::new(lo.x, hi.y),
+    ];
+    clip_kernel(kernel, poly)
+}
+
+/// Strictly interior point of a convex 2D kernel closest to `(0, 0)`.
+fn kernel_point(kernel: &[DVec2]) -> Option<DVec2> {
+    let (_, kernel_centroid) = polygon_area_and_centroid(kernel)?;
     let mut best = kernel_centroid;
     let mut best_d2 = f64::INFINITY;
     for i in 0..kernel.len() {
@@ -265,6 +256,53 @@ fn star_origin(
     } else {
         best + inward * (0.5_f64.min(dist * 0.25) / dist)
     };
+    Some(shift)
+}
+
+fn project_boundary(
+    mesh: &TriMesh,
+    boundary: &[u32],
+    center: DVec3,
+    x: DVec3,
+    y: DVec3,
+) -> Option<Vec<DVec2>> {
+    boundary
+        .iter()
+        .map(|&v| {
+            let d = *mesh.positions.get(v as usize)? - center;
+            Some(DVec2::new(d.dot(x), d.dot(y)))
+        })
+        .collect()
+}
+
+/// Finds a strictly interior point of the projected boundary's star-shaped
+/// kernel, as close as safely possible to `center`.
+fn star_origin(
+    mesh: &TriMesh,
+    boundary: &[u32],
+    center: DVec3,
+    x: DVec3,
+    y: DVec3,
+) -> Option<DVec3> {
+    let poly = project_boundary(mesh, boundary, center, x, y)?;
+    let kernel = polygon_kernel(&poly);
+    let shift = kernel_point(&kernel)?;
+    Some(center + x * shift.x + y * shift.y)
+}
+
+/// Finds a strictly interior point common to the star-shaped kernels of both
+/// projected outlines, as close as safely possible to `center`.
+fn joint_star_origin(
+    inner: (&TriMesh, &[u32]),
+    outer: (&TriMesh, &[u32]),
+    center: DVec3,
+    x: DVec3,
+    y: DVec3,
+) -> Option<DVec3> {
+    let inner_poly = project_boundary(inner.0, inner.1, center, x, y)?;
+    let outer_poly = project_boundary(outer.0, outer.1, center, x, y)?;
+    let kernel = clip_kernel(polygon_kernel(&inner_poly), &outer_poly);
+    let shift = kernel_point(&kernel)?;
     Some(center + x * shift.x + y * shift.y)
 }
 
@@ -277,6 +315,49 @@ fn centroid(mesh: &TriMesh, boundary: &[u32]) -> Option<DVec3> {
         sum += *mesh.positions.get(v as usize)?;
     }
     Some(sum / boundary.len() as f64)
+}
+
+/// Area centroid of a closed 3D boundary loop projected onto `(x, y)`, with
+/// edge-length-weighted axial coordinate along `z`. Falls back to the
+/// unweighted vertex mean when the projected polygon is degenerate.
+fn outline_centroid(
+    mesh: &TriMesh,
+    boundary: &[u32],
+    x: DVec3,
+    y: DVec3,
+    z: DVec3,
+) -> Option<DVec3> {
+    let mean = centroid(mesh, boundary)?;
+    if boundary.len() < 3 {
+        return Some(mean);
+    }
+    let pts: Vec<DVec3> = boundary
+        .iter()
+        .map(|&v| mesh.positions.get(v as usize).copied())
+        .collect::<Option<Vec<_>>>()?;
+    let poly: Vec<DVec2> = pts
+        .iter()
+        .map(|&p| DVec2::new(p.dot(x), p.dot(y)))
+        .collect();
+    let (cx, cy) = match polygon_area_and_centroid(&poly) {
+        Some((_, c)) => (c.x, c.y),
+        None => (mean.dot(x), mean.dot(y)),
+    };
+    let mut z_sum = 0.0;
+    let mut perimeter = 0.0;
+    for i in 0..poly.len() {
+        let j = (i + 1) % poly.len();
+        let len = poly[i].distance(poly[j]);
+        z_sum += 0.5 * (pts[i].dot(z) + pts[j].dot(z)) * len;
+        perimeter += len;
+    }
+    let cz = if perimeter.is_finite() && perimeter >= 1e-12 {
+        let cz = z_sum / perimeter;
+        if cz.is_finite() { cz } else { mean.dot(z) }
+    } else {
+        mean.dot(z)
+    };
+    Some(x * cx + y * cy + z * cz)
 }
 
 fn frame(axis: DVec3, hint: DVec3) -> Result<(DVec3, DVec3, DVec3), DesignError> {
@@ -319,8 +400,10 @@ pub fn auto_placement(
     let Ok((x, y, _)) = frame(z, hint) else {
         return result;
     };
+    let origin = outline_centroid(&inner.mesh, &inner.boundary, x, y, z).unwrap_or(origin);
+    result.origin = origin;
     result.mesial = x;
-    let Some(center) = centroid(template, cervical) else {
+    let Some(center) = outline_centroid(template, cervical, DVec3::X, DVec3::Y, DVec3::Z) else {
         return result;
     };
     let extent = |mesh: &TriMesh, indices: &[u32], direction: DVec3| -> Option<f64> {
@@ -429,7 +512,7 @@ pub fn original_size_placement(
     let Ok((x, y, z)) = frame(axis, placement.mesial) else {
         return placement;
     };
-    let Some(center) = centroid(template, cervical) else {
+    let Some(center) = outline_centroid(template, cervical, DVec3::X, DVec3::Y, DVec3::Z) else {
         return placement;
     };
     let h = inner
@@ -973,7 +1056,7 @@ pub fn build_crown(
     let (x, y, z) = frame(placement.occlusal, placement.mesial)?;
     let axis = unit_axis(inner.axis).map_err(|_| DesignError::InvalidCrownSurface)?;
     let (px, py, pz) = frame(axis, x).or_else(|_| frame(axis, y))?;
-    let margin_center = centroid(&inner.mesh, &inner.boundary).unwrap();
+    let margin_center = outline_centroid(&inner.mesh, &inner.boundary, px, py, pz).unwrap();
     let axial_drop = (margin_center - placement.origin).dot(pz).max(0.0);
     // Keep the radial certificate below both the preparation and the seated
     // template. Raising its pole to the margin can turn a valid anatomical
@@ -990,9 +1073,9 @@ pub fn build_crown(
         return Err(DesignError::InvalidCrownSurface);
     }
     // When a scalloped or asymmetric margin is not star-shaped about its
-    // unweighted vertex mean, fall back to a point strictly inside its 2D
+    // area centroid, fall back to a point strictly inside its 2D
     // star-shaped kernel as close as safely possible to the margin centre.
-    let margin_angles = match polar.ordered(&inner.mesh, &inner.boundary) {
+    let mut margin_angles = match polar.ordered(&inner.mesh, &inner.boundary) {
         Ok(angles) => angles,
         Err(DesignError::UnsupportedCrownOutline) => {
             let shifted = star_origin(&inner.mesh, &inner.boundary, margin_center, px, py)
@@ -1002,7 +1085,7 @@ pub fn build_crown(
         }
         Err(e) => return Err(e),
     };
-    let margin: Vec<_> = margin_angles
+    let mut margin: Vec<_> = margin_angles
         .iter()
         .map(|v| inner.mesh.positions[v.1 as usize])
         .collect();
@@ -1011,8 +1094,8 @@ pub fn build_crown(
         .map(|p| p.dot(pz))
         .fold(f64::INFINITY, f64::min);
     let bvh = Bvh::build(&inner.mesh);
-    let (offset, offset_angles) = offset_margin(&margin, polar, params.margin_thickness)?;
-    let center = centroid(template, cervical).unwrap();
+    let (mut offset, mut offset_angles) = offset_margin(&margin, polar, params.margin_thickness)?;
+    let center = outline_centroid(template, cervical, DVec3::X, DVec3::Y, DVec3::Z).unwrap();
     let mut outer = template.clone();
     for p in &mut outer.positions {
         let q = (*p - center) * placement.scale;
@@ -1030,23 +1113,68 @@ pub fn build_crown(
     } else {
         cervical.to_vec()
     };
-    let outer_center = centroid(&outer, &outer_cervical).unwrap();
-    let mut outer_angles = polar.ordered(&outer, &outer_cervical)?;
+    let outer_center = outline_centroid(&outer, &outer_cervical, px, py, pz).unwrap();
+    let mut outer_angles = match polar.ordered(&outer, &outer_cervical) {
+        Ok(angles) => angles,
+        Err(DesignError::UnsupportedCrownOutline) => {
+            let shifted = joint_star_origin(
+                (&inner.mesh, &inner.boundary),
+                (&outer, &outer_cervical),
+                margin_center,
+                px,
+                py,
+            )
+            .ok_or(DesignError::UnsupportedCrownOutline)?;
+            polar.origin = shifted - pz * axial_drop;
+            margin_angles = polar.ordered(&inner.mesh, &inner.boundary)?;
+            margin = margin_angles
+                .iter()
+                .map(|v| inner.mesh.positions[v.1 as usize])
+                .collect();
+            (offset, offset_angles) = offset_margin(&margin, polar, params.margin_thickness)?;
+            polar.ordered(&outer, &outer_cervical)?
+        }
+        Err(e) => return Err(e),
+    };
     refine_cervical(&mut outer, &mut outer_angles, &offset_angles, polar);
+    let height = outer
+        .positions
+        .iter()
+        .map(|p| (*p - outer_center).dot(pz))
+        .fold(0.0, f64::max);
+    if height <= 0.0 {
+        return Err(DesignError::InvalidCrownSurface);
+    }
     let mut reference: Vec<_> = (0..outer.triangles.len())
         .map(|i| outer.triangle_cross(i))
         .collect();
     // Before adapting the cervix, certify the template about its own cervical
-    // centre. A rigid seating can put that centre below the preparation margin;
-    // testing it about the margin would misclassify valid shoulders as folds.
-    check_faces(
-        &outer,
-        &reference,
-        Polar {
-            origin: placement.origin,
-            ..polar
-        },
-    )?;
+    // centre. A rigid seating or trimmed skirt can put that centre below the
+    // preparation margin; also try axial poles inside the crown cavity before
+    // rejecting a valid anatomical surface as folded.
+    let pre_polar = Polar {
+        origin: placement.origin,
+        ..polar
+    };
+    if check_faces(&outer, &reference, pre_polar).is_err() {
+        let max_dz = (outer_center - placement.origin).dot(pz).max(0.0) + height * 0.6;
+        let mut candidates = vec![
+            outer_center,
+            placement.origin - pz * 0.5,
+            placement.origin - pz * 1.0,
+        ];
+        let mut dz = 0.5;
+        while dz < max_dz {
+            candidates.push(placement.origin + pz * dz);
+            dz += 0.5;
+        }
+        let certified = candidates
+            .into_iter()
+            .any(|origin| check_faces(&outer, &reference, Polar { origin, ..polar }).is_ok());
+        if !certified {
+            return Err(DesignError::CrownIntersection);
+        }
+    }
     let mut displacements = vec![DVec3::ZERO; outer.positions.len()];
     let mut locked = vec![false; outer.positions.len()];
     for &(angle, v) in &outer_angles {
@@ -1064,14 +1192,6 @@ pub fn build_crown(
         displacements[v as usize] = a.lerp(b, t) - outer.positions[v as usize];
         locked[v as usize] = true;
     }
-    let height = outer
-        .positions
-        .iter()
-        .map(|p| (*p - outer_center).dot(pz))
-        .fold(0.0, f64::max);
-    if height <= 0.0 {
-        return Err(DesignError::InvalidCrownSurface);
-    }
     // Falloff span per cervical vertex: at least `span_factor * |axial
     // displacement|` so the blended map `z + D_z * w(z)` stays monotone, and at
     // least `0.4 * height` for gentle caps. On a deeply scalloped margin where
@@ -1080,7 +1200,7 @@ pub fn build_crown(
     // try gentler falloff spans before falling back to vertex unfolding.
     let placed_positions = outer.positions.clone();
     let cervical_displacements = displacements;
-    let mut band_locks = blend_cervical(
+    let band_locks = blend_cervical(
         &mut outer,
         &placed_positions,
         &outer_angles,
@@ -1100,15 +1220,26 @@ pub fn build_crown(
             .collect();
         if check_faces(&outer, &fitted_ref, polar).is_err() {
             // Try shifting the radial certificate pole along the insertion axis
-            // inside the crown cavity (e.g. for steeply scalloped margins where
-            // margin_center lies far below the high cervical wall) and widening
-            // the cervical falloff span before resorting to vertex unfolding.
+            // inside the crown cavity (e.g. for steeply scalloped margins or
+            // trimmed rigid seatings where base_origin lies far below the high
+            // cervical wall) and widening the cervical falloff span before
+            // resorting to vertex unfolding.
             let base_origin = polar.origin;
             let mut best_positions = outer.positions.clone();
             let mut best_locks = band_locks.clone();
             let mut best_polar = polar;
             let mut best_bad = count_bad_radial(&outer, polar);
-            for &span_factor in &[2.0, 3.0, 4.0, 6.0] {
+            let max_above_base = (outer_center - base_origin).dot(pz).max(0.0) + height * 0.6;
+            let mut dz_values = vec![0.0];
+            let mut step = 0.5;
+            while step < max_above_base {
+                dz_values.push(step);
+                step += 0.5;
+            }
+            dz_values.push((outer_center - base_origin).dot(pz));
+            dz_values.push((placement.origin - base_origin).dot(pz));
+            dz_values.extend([-0.5, -1.0, -1.5]);
+            for &span_factor in &[2.0, 3.0, 4.0, 6.0, 8.0] {
                 let candidate_locks = if span_factor == 2.0 {
                     band_locks.clone()
                 } else {
@@ -1123,8 +1254,8 @@ pub fn build_crown(
                         span_factor,
                     )
                 };
-                for &dz in &[0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0] {
-                    if dz >= height * 0.6 {
+                for &dz in &dz_values {
+                    if dz >= max_above_base {
                         continue;
                     }
                     let cand_polar = Polar {
@@ -1146,14 +1277,16 @@ pub fn build_crown(
                     break;
                 }
             }
-            outer.positions = best_positions;
-            band_locks = best_locks;
+            outer.positions = best_positions.clone();
             polar = best_polar;
             fitted_ref = (0..outer.triangles.len())
                 .map(|i| outer.triangle_cross(i))
                 .collect();
-            if best_bad > 0 {
-                unfold_band(&mut outer, &fitted_ref, &band_locks, polar)?;
+            if best_bad > 0
+                && unfold_band(&mut outer, &fitted_ref, &best_locks, polar, 0.5).is_err()
+            {
+                outer.positions = best_positions;
+                unfold_band(&mut outer, &fitted_ref, &locked, polar, 1.0)?;
             }
         }
         reference = (0..outer.triangles.len())
@@ -1239,6 +1372,7 @@ fn unfold_band(
     reference: &[DVec3],
     locked: &[bool],
     polar: Polar,
+    max_move: f64,
 ) -> Result<(), DesignError> {
     let initial = mesh.positions.clone();
     let pole = polar.origin - polar.z * 0.01;
@@ -1299,7 +1433,7 @@ fn unfold_band(
                 for k in 0..3 {
                     let v = tri[k] as usize;
                     mesh.positions[v] += gradients[k] * (0.8 * (target - value) / norm);
-                    if mesh.positions[v].distance(initial[v]) > 0.5 {
+                    if mesh.positions[v].distance(initial[v]) > max_move {
                         return Err(DesignError::CrownIntersection);
                     }
                 }
@@ -2660,6 +2794,89 @@ mod tests {
 
         let crown = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
         verify(&crown, &inner, &die, &params);
+    }
+
+    #[test]
+    fn outline_centroid_ignores_vertex_crowding_and_handles_degenerate_loops() {
+        let mut positions = Vec::new();
+        for i in 0..40 {
+            let th = std::f64::consts::PI * i as f64 / 40.0;
+            positions.push(DVec3::new(3.5 * th.cos(), 4.5 * th.sin(), 1.0));
+        }
+        for i in 0..8 {
+            let th = std::f64::consts::PI + std::f64::consts::PI * i as f64 / 8.0;
+            positions.push(DVec3::new(3.5 * th.cos(), 4.5 * th.sin(), 1.0));
+        }
+        let boundary: Vec<u32> = (0..positions.len() as u32).collect();
+        let mesh = TriMesh::new(positions, vec![]);
+        let mean = centroid(&mesh, &boundary).unwrap();
+        assert!(mean.y > 1.5, "fixture must crowd vertex mean facially");
+        let area_c = outline_centroid(&mesh, &boundary, DVec3::X, DVec3::Y, DVec3::Z).unwrap();
+        assert!(
+            area_c.x.abs() < 0.05 && area_c.y.abs() < 0.05 && (area_c.z - 1.0).abs() < 1e-9,
+            "area centroid drifted: {area_c:?}"
+        );
+
+        // Degenerate inputs fall back safely without panicking.
+        assert!(outline_centroid(&TriMesh::default(), &[], DVec3::X, DVec3::Y, DVec3::Z).is_none());
+        let collinear = TriMesh::new(
+            vec![
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(1.0, 0.0, 0.0),
+                DVec3::new(2.0, 0.0, 0.0),
+            ],
+            vec![],
+        );
+        let c = outline_centroid(&collinear, &[0, 1, 2], DVec3::X, DVec3::Y, DVec3::Z).unwrap();
+        assert!((c - DVec3::new(1.0, 0.0, 0.0)).length() < 1e-9);
+    }
+
+    #[test]
+    fn build_crown_fits_deeply_seated_canine_and_flared_molar() {
+        let die = prepared_stump(&StumpParams {
+            segments: 96,
+            ..Default::default()
+        })
+        .unwrap();
+        let inner = intaglio(&die, 0.1);
+        let params = CrownParams::default();
+
+        // Tall canine-like cap (10.5 mm) seated rigidly on a 4 mm stump: its cervix sits far
+        // below the margin, exercising skirt trimming and the axial pole search range.
+        let (canine, canine_cervical) = crown_template(3.8, 10.5, 48, 20).unwrap();
+        let placement = original_size_placement(
+            &inner,
+            &canine,
+            &canine_cervical,
+            die.axis,
+            None,
+            params.min_occlusal,
+        );
+        assert_eq!(placement.scale, DVec3::ONE);
+        let built_canine =
+            build_crown(&inner, &canine, &canine_cervical, placement, &params).unwrap();
+        verify(&built_canine, &inner, &die, &params);
+
+        // Wide flared molar-like cap (height 7.5 mm with cervical bulge).
+        let (mut molar, molar_cervical) = crown_template(4.5, 7.5, 48, 20).unwrap();
+        for p in &mut molar.positions {
+            let t = (p.z / 7.5).clamp(0.0, 1.0);
+            let flare = 1.0 + 0.22 * (std::f64::consts::PI * (t / 0.35).clamp(0.0, 1.0)).sin();
+            p.x *= flare;
+            p.y *= flare;
+        }
+        let molar_placement = original_size_placement(
+            &inner,
+            &molar,
+            &molar_cervical,
+            die.axis,
+            None,
+            params.min_occlusal,
+        );
+        assert_eq!(molar_placement.scale, DVec3::ONE);
+        let built_molar =
+            build_crown(&inner, &molar, &molar_cervical, molar_placement, &params).unwrap();
+        verify(&built_molar, &inner, &die, &params);
     }
 
     #[test]

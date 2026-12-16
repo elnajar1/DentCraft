@@ -1360,12 +1360,23 @@ struct FitContext<'a> {
     jaw_forward: Option<DVec3>,
 }
 
+fn is_fit_retryable(e: &DesignError) -> bool {
+    matches!(
+        e,
+        DesignError::CrownIntersection
+            | DesignError::CrownThickness { .. }
+            | DesignError::UnsupportedCrownOutline
+            | DesignError::InvalidCrownSurface
+    )
+}
+
 fn fit_template(
     ctx: &FitContext<'_>,
     template: &CrownTemplate,
     preserve_dimensions: bool,
     notes: &mut Vec<String>,
 ) -> Result<Crown, DesignError> {
+    let axis = ctx.inner.axis.normalize_or_zero();
     let hint = ctx
         .jaw_forward
         .and_then(|f| template_x_hint(ctx.tooth, ctx.inner.axis, f));
@@ -1376,7 +1387,7 @@ fn fit_template(
         ctx.inner.axis,
         hint,
     );
-    let placement = if preserve_dimensions {
+    let rigid = if preserve_dimensions {
         original_size_placement(
             ctx.inner,
             &template.mesh,
@@ -1389,45 +1400,121 @@ fn fit_template(
         base
     };
     let relief = if preserve_dimensions {
-        base.origin - placement.origin
+        base.origin - rigid.origin
     } else {
         DVec3::ZERO
     };
-    let placement = adjust_placement(placement, ctx.tooth, ctx.anatomy);
-    let mut built = build_crown(
-        ctx.inner,
-        &template.mesh,
-        &template.cervical,
-        placement,
-        ctx.crown_params,
-    );
-    let mut lift = 0.0;
-    if preserve_dimensions && relief.dot(ctx.inner.axis) > 0.0 {
+    let placement = adjust_placement(rigid, ctx.tooth, ctx.anatomy);
+    let try_build = |candidate: CrownPlacement| {
+        build_crown(
+            ctx.inner,
+            &template.mesh,
+            &template.cervical,
+            candidate,
+            ctx.crown_params,
+        )
+    };
+
+    let first_err = match try_build(placement) {
+        Ok(built) => return Ok(built),
+        Err(e) if !preserve_dimensions || !is_fit_retryable(&e) => return Err(e),
+        Err(e) => e,
+    };
+
+    let mut lift_base = placement.origin;
+    if relief.dot(axis) > 0.0 {
         for fraction in [0.25, 0.5, 0.75, 1.0] {
-            if !matches!(
-                built,
-                Err(DesignError::CrownIntersection | DesignError::CrownThickness { .. })
-            ) {
-                break;
-            }
             let mut candidate = placement;
             candidate.origin += relief * fraction;
-            lift = relief.length() * fraction;
-            built = build_crown(
-                ctx.inner,
-                &template.mesh,
-                &template.cervical,
-                candidate,
-                ctx.crown_params,
-            );
+            match try_build(candidate) {
+                Ok(built) => {
+                    let lift = (candidate.origin - placement.origin).dot(axis).max(0.0);
+                    if lift > 0.01 {
+                        notes.push(format!(
+                            "Library dimensions retained; raised {lift:.2} mm to avoid a cervical fold."
+                        ));
+                    }
+                    return Ok(built);
+                }
+                Err(e) if !is_fit_retryable(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        lift_base = placement.origin + relief;
+    }
+    for extra in [0.5, 1.0, 2.0] {
+        let mut candidate = placement;
+        candidate.origin = lift_base + axis * extra;
+        match try_build(candidate) {
+            Ok(built) => {
+                let lift = (candidate.origin - placement.origin).dot(axis).max(0.0);
+                notes.push(format!(
+                    "Library dimensions retained; raised {lift:.2} mm to avoid a cervical fold."
+                ));
+                return Ok(built);
+            }
+            Err(e) if !is_fit_retryable(&e) => return Err(e),
+            Err(_) => {}
         }
     }
-    if lift > 0.01 {
-        notes.push(format!(
-            "Library dimensions retained; raised {lift:.2} mm to avoid a cervical fold."
-        ));
+
+    for deg in [-15.0_f64, 15.0, -30.0, 30.0] {
+        let mut candidate = placement;
+        candidate.origin = lift_base;
+        candidate.mesial = rotate_around(candidate.mesial, axis, deg.to_radians());
+        match try_build(candidate) {
+            Ok(built) => {
+                let lift = (candidate.origin - placement.origin).dot(axis).max(0.0);
+                if lift > 0.01 {
+                    notes.push(format!(
+                        "Library dimensions retained; raised {lift:.2} mm and turned {deg:+.0}° to fit."
+                    ));
+                } else {
+                    notes.push(format!(
+                        "Library dimensions retained; turned {deg:+.0}° to fit."
+                    ));
+                }
+                return Ok(built);
+            }
+            Err(e) if !is_fit_retryable(&e) => return Err(e),
+            Err(_) => {}
+        }
     }
-    built
+
+    if base.scale.is_finite() {
+        let expand_scale = base.scale.max(DVec3::ONE);
+        let mut scaled_candidates = Vec::new();
+        if expand_scale != DVec3::ONE && expand_scale != base.scale {
+            scaled_candidates.push(adjust_placement(
+                CrownPlacement {
+                    scale: expand_scale,
+                    ..base
+                },
+                ctx.tooth,
+                ctx.anatomy,
+            ));
+        }
+        let fitted_base = adjust_placement(base, ctx.tooth, ctx.anatomy);
+        scaled_candidates.push(fitted_base);
+        let mut raised_base = fitted_base;
+        raised_base.origin += axis;
+        scaled_candidates.push(raised_base);
+        for candidate in scaled_candidates {
+            match try_build(candidate) {
+                Ok(built) => {
+                    notes.push(
+                        "Library tooth scaled to fit the preparation; check dimensions and occlusion."
+                            .into(),
+                    );
+                    return Ok(built);
+                }
+                Err(e) if !is_fit_retryable(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+
+    Err(first_err)
 }
 
 fn build_tooth_crown(
