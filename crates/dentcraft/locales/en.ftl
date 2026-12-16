@@ -99,7 +99,9 @@ issue-missing-jaw-scan =
 
 ## Material
 
-material-zirconia = Zirconia (monolithic)
+material-zirconia = Zirconia 3Y (monolithic)
+material-zirconia-4y = Zirconia 4Y (monolithic)
+material-zirconia-5y = Zirconia 5Y (monolithic)
 material-lithium-disilicate = Lithium disilicate
 material-printed-resin = Printed resin (permanent)
 material-pmma = PMMA (provisional)
