@@ -1,0 +1,963 @@
+//! Pre-export quality checks for restorations.
+//!
+//! Pure geometric checks in `f64` (millimetres and mm²) run before exporting a restoration:
+//! watertightness, single connected component, self-intersections, minimum wall thickness by
+//! inward ray-casting, bridge connector area (when provided), and margin fit against the case
+//! margin.
+
+use dentcraft_mesh::{Bvh, TriMesh};
+use glam::DVec3;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::Crown;
+
+/// Default material minimum wall thickness in millimetres (monolithic zirconia).
+pub const DEFAULT_MIN_THICKNESS_MM: f64 = 0.5;
+/// Default material minimum connector cross-section in mm² (monolithic zirconia).
+pub const DEFAULT_MIN_CONNECTOR_AREA_MM2: f64 = 9.0;
+/// Target maximum margin fit deviation in millimetres (50 µm).
+pub const MARGIN_FIT_PASS_MM: f64 = 0.05;
+/// Clinical ceiling above which margin fit fails, in millimetres (120 µm).
+pub const MARGIN_FIT_FAIL_MM: f64 = 0.12;
+/// Cervical thickness ramp distance from the margin line, matching `CrownParams::thickness_ramp`.
+pub const CERVICAL_RAMP_MM: f64 = 1.0;
+
+/// Pass / warn / fail outcome of one quality check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+impl CheckStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "Pass",
+            Self::Warn => "Warn",
+            Self::Fail => "Fail",
+        }
+    }
+}
+
+/// Which quality check produced a [`QualityCheck`] entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    Watertight,
+    SingleComponent,
+    SelfIntersections,
+    MinThickness,
+    ConnectorArea,
+    MarginFit,
+}
+
+impl CheckKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Watertight => "Watertight",
+            Self::SingleComponent => "Single component",
+            Self::SelfIntersections => "Self-intersections",
+            Self::MinThickness => "Min thickness",
+            Self::ConnectorArea => "Connector area",
+            Self::MarginFit => "Margin fit",
+        }
+    }
+}
+
+/// Result of one pre-export quality check.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QualityCheck {
+    pub kind: CheckKind,
+    pub status: CheckStatus,
+    pub measured: f64,
+    pub limit: f64,
+    pub unit: String,
+    pub detail: String,
+}
+
+/// Complete pre-export quality report for one restoration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QualityReport {
+    pub checks: Vec<QualityCheck>,
+}
+
+impl QualityReport {
+    /// Worst status across all checks (`Pass` when empty).
+    pub fn status(&self) -> CheckStatus {
+        self.checks
+            .iter()
+            .map(|c| c.status)
+            .max()
+            .unwrap_or(CheckStatus::Pass)
+    }
+
+    pub fn has_failures(&self) -> bool {
+        self.status() == CheckStatus::Fail
+    }
+
+    pub fn has_warnings(&self) -> bool {
+        self.checks.iter().any(|c| c.status == CheckStatus::Warn)
+    }
+
+    pub fn count(&self, status: CheckStatus) -> usize {
+        self.checks.iter().filter(|c| c.status == status).count()
+    }
+
+    pub fn check(&self, kind: CheckKind) -> Option<&QualityCheck> {
+        self.checks.iter().find(|c| c.kind == kind)
+    }
+
+    /// Short one-line summary, e.g. `"All 5 checks passed"` or `"1 failed, 1 warn (5 checks)"`.
+    pub fn summary_line(&self) -> String {
+        let fails = self.count(CheckStatus::Fail);
+        let warns = self.count(CheckStatus::Warn);
+        let total = self.checks.len();
+        if fails == 0 && warns == 0 {
+            format!("All {total} checks passed")
+        } else if fails > 0 && warns > 0 {
+            format!("{fails} failed, {warns} warn ({total} checks)")
+        } else if fails > 0 {
+            format!("{fails} failed ({total} checks)")
+        } else {
+            format!("{warns} warn ({total} checks)")
+        }
+    }
+}
+
+/// Limits and optional restoration context for [`check_restoration`].
+#[derive(Clone, Debug)]
+pub struct QualityInput<'a> {
+    /// Material minimum wall thickness in millimetres.
+    pub min_thickness_mm: f64,
+    /// Material minimum connector cross-section area in mm².
+    pub min_connector_area_mm2: f64,
+    /// Margin fit target threshold in millimetres (above this warns).
+    pub margin_fit_pass_mm: f64,
+    /// Margin fit failure threshold in millimetres (above this fails).
+    pub margin_fit_fail_mm: f64,
+    /// Distance from the margin line over which the crown intentionally tapers to its ledge.
+    pub cervical_ramp_mm: f64,
+    /// Optional intaglio surface. When provided, inward rays from outer surface samples are cast
+    /// directly against this surface.
+    pub inner_surface: Option<&'a TriMesh>,
+    /// Optional restoration margin vertices (e.g. from [`crown_margin_points`]).
+    pub restoration_margin: Option<&'a [DVec3]>,
+    /// Optional case margin line to measure margin fit against.
+    pub case_margin: Option<&'a [DVec3]>,
+    /// Measured bridge connector cross-section areas in mm², when provided by bridge code.
+    pub connector_areas_mm2: &'a [f64],
+}
+
+impl Default for QualityInput<'_> {
+    fn default() -> Self {
+        Self {
+            min_thickness_mm: DEFAULT_MIN_THICKNESS_MM,
+            min_connector_area_mm2: DEFAULT_MIN_CONNECTOR_AREA_MM2,
+            margin_fit_pass_mm: MARGIN_FIT_PASS_MM,
+            margin_fit_fail_mm: MARGIN_FIT_FAIL_MM,
+            cervical_ramp_mm: CERVICAL_RAMP_MM,
+            inner_surface: None,
+            restoration_margin: None,
+            case_margin: None,
+            connector_areas_mm2: &[],
+        }
+    }
+}
+
+/// Extracts the 3D margin points of `crown` from its stored margin vertex indices.
+pub fn crown_margin_points(crown: &Crown) -> Vec<DVec3> {
+    crown
+        .margin_vertices
+        .iter()
+        .filter_map(|&v| crown.mesh.positions.get(v as usize).copied())
+        .filter(|p| p.is_finite())
+        .collect()
+}
+
+/// Runs all applicable pre-export quality checks on `mesh`.
+pub fn check_restoration(mesh: &TriMesh, input: &QualityInput<'_>) -> QualityReport {
+    let bvh = if mesh_indices_valid(mesh) {
+        Bvh::build(mesh)
+    } else {
+        Bvh::default()
+    };
+    let mut checks = Vec::with_capacity(6);
+    checks.push(check_watertight(mesh));
+    checks.push(check_single_component(mesh));
+    checks.push(check_self_intersections(mesh, &bvh));
+    let thickness_margin = input.case_margin.or(input.restoration_margin);
+    checks.push(check_min_thickness(
+        mesh,
+        &bvh,
+        input.inner_surface,
+        thickness_margin,
+        input.min_thickness_mm,
+        input.cervical_ramp_mm,
+    ));
+    if !input.connector_areas_mm2.is_empty() {
+        checks.push(check_connector_area(
+            input.connector_areas_mm2,
+            input.min_connector_area_mm2,
+        ));
+    }
+    if let Some(case_margin) = input.case_margin.filter(|m| !m.is_empty()) {
+        checks.push(check_margin_fit(
+            mesh,
+            &bvh,
+            input.restoration_margin,
+            case_margin,
+            input.margin_fit_pass_mm,
+            input.margin_fit_fail_mm,
+        ));
+    }
+    QualityReport { checks }
+}
+
+/// Checks that `mesh` is non-empty, closed (no open or non-manifold edges), consistently
+/// oriented and has positive enclosed volume.
+pub fn check_watertight(mesh: &TriMesh) -> QualityCheck {
+    if mesh.is_empty() {
+        return QualityCheck {
+            kind: CheckKind::Watertight,
+            status: CheckStatus::Fail,
+            measured: 0.0,
+            limit: 0.0,
+            unit: "edges".into(),
+            detail: "empty mesh".into(),
+        };
+    }
+    if !mesh_indices_valid(mesh) {
+        return QualityCheck {
+            kind: CheckKind::Watertight,
+            status: CheckStatus::Fail,
+            measured: 0.0,
+            limit: 0.0,
+            unit: "edges".into(),
+            detail: "invalid mesh geometry".into(),
+        };
+    }
+    let edges = mesh.edge_map();
+    if edges.is_empty() {
+        return QualityCheck {
+            kind: CheckKind::Watertight,
+            status: CheckStatus::Fail,
+            measured: 0.0,
+            limit: 0.0,
+            unit: "edges".into(),
+            detail: "no valid surface triangles".into(),
+        };
+    }
+    let open = edges.values().filter(|t| t.len() == 1).count();
+    let non_manifold = edges.values().filter(|t| t.len() > 2).count();
+    let bad = open + non_manifold;
+    if bad > 0 {
+        let detail = if open > 0 && non_manifold > 0 {
+            format!("{open} open, {non_manifold} non-manifold edges (limit 0)")
+        } else if open > 0 {
+            let s = if open == 1 { "" } else { "s" };
+            format!("{open} open edge{s} (limit 0)")
+        } else {
+            let s = if non_manifold == 1 { "" } else { "s" };
+            format!("{non_manifold} non-manifold edge{s} (limit 0)")
+        };
+        return QualityCheck {
+            kind: CheckKind::Watertight,
+            status: CheckStatus::Fail,
+            measured: bad as f64,
+            limit: 0.0,
+            unit: "edges".into(),
+            detail,
+        };
+    }
+    if !mesh.is_consistently_oriented() {
+        return QualityCheck {
+            kind: CheckKind::Watertight,
+            status: CheckStatus::Fail,
+            measured: 0.0,
+            limit: 0.0,
+            unit: "edges".into(),
+            detail: "inconsistent triangle orientation".into(),
+        };
+    }
+    let volume = mesh.signed_volume();
+    if !volume.is_finite() || volume <= 0.0 {
+        return QualityCheck {
+            kind: CheckKind::Watertight,
+            status: CheckStatus::Fail,
+            measured: 0.0,
+            limit: 0.0,
+            unit: "edges".into(),
+            detail: "inverted orientation (non-positive volume)".into(),
+        };
+    }
+    QualityCheck {
+        kind: CheckKind::Watertight,
+        status: CheckStatus::Pass,
+        measured: 0.0,
+        limit: 0.0,
+        unit: "edges".into(),
+        detail: "closed (0 open edges)".into(),
+    }
+}
+
+/// Checks that `mesh` consists of a single connected component.
+pub fn check_single_component(mesh: &TriMesh) -> QualityCheck {
+    let count = mesh.connected_components().len();
+    let status = if count == 1 {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Fail
+    };
+    let noun = if count == 1 {
+        "component"
+    } else {
+        "components"
+    };
+    QualityCheck {
+        kind: CheckKind::SingleComponent,
+        status,
+        measured: count as f64,
+        limit: 1.0,
+        unit: "components".into(),
+        detail: format!("{count} {noun} (limit 1)"),
+    }
+}
+
+/// Checks that `mesh` has no self-intersecting triangle pairs.
+pub fn check_self_intersections(mesh: &TriMesh, bvh: &Bvh) -> QualityCheck {
+    let count = bvh.self_intersecting_pairs(mesh).len();
+    let status = if count == 0 {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Fail
+    };
+    let noun = if count == 1 { "pair" } else { "pairs" };
+    QualityCheck {
+        kind: CheckKind::SelfIntersections,
+        status,
+        measured: count as f64,
+        limit: 0.0,
+        unit: "pairs".into(),
+        detail: format!("{count} intersecting {noun} (limit 0)"),
+    }
+}
+
+/// Samples points on the outer surface of `mesh` and ray-casts inward along the face normal to the
+/// inner surface (or opposite solid wall when `inner_surface` is `None`), checking the minimum
+/// thickness against `min_thickness_mm`.
+pub fn check_min_thickness(
+    mesh: &TriMesh,
+    mesh_bvh: &Bvh,
+    inner_surface: Option<&TriMesh>,
+    margin: Option<&[DVec3]>,
+    min_thickness_mm: f64,
+    cervical_ramp_mm: f64,
+) -> QualityCheck {
+    let limit = if min_thickness_mm.is_finite() {
+        min_thickness_mm.max(0.0)
+    } else {
+        DEFAULT_MIN_THICKNESS_MM
+    };
+    if mesh.is_empty() || !mesh_indices_valid(mesh) {
+        return QualityCheck {
+            kind: CheckKind::MinThickness,
+            status: CheckStatus::Fail,
+            measured: 0.0,
+            limit,
+            unit: "mm".into(),
+            detail: format!("empty or invalid mesh (min {limit:.2} mm)"),
+        };
+    }
+
+    let inner = inner_surface.filter(|m| !m.is_empty() && mesh_indices_valid(m));
+    let inner_bvh = inner.map(Bvh::build);
+    let margin_line = margin.filter(|m| m.len() >= 2 && m.iter().all(|p| p.is_finite()));
+    let ramp = if cervical_ramp_mm.is_finite() {
+        cervical_ramp_mm.max(0.0)
+    } else {
+        0.0
+    };
+
+    let diag = mesh.bounds().map_or(1.0, |b| b.diagonal()).max(1e-6);
+    let eps = (diag * 1e-6).clamp(1e-7, 1e-4);
+    let max_travel = diag * 2.0;
+
+    let (body_min, all_min) = (0..mesh.triangles.len())
+        .into_par_iter()
+        .map(|f| {
+            let tri = mesh.triangles[f];
+            if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                return (f64::INFINITY, f64::INFINITY);
+            }
+            let [a, b, c] = tri.map(|v| mesh.positions[v as usize]);
+            let cross = (b - a).cross(c - a);
+            let len = cross.length();
+            if !len.is_finite() || len < 1e-12 {
+                return (f64::INFINITY, f64::INFINITY);
+            }
+            let normal = cross / len;
+            let centroid = (a + b + c) / 3.0;
+
+            // When an explicit intaglio surface is supplied, skip triangles lying on it.
+            if let (Some(inner_mesh), Some(ibvh)) = (inner, &inner_bvh)
+                && let Some(cp) = ibvh.closest_point(inner_mesh, centroid)
+                && cp.distance < 0.01
+            {
+                let inner_n = inner_mesh
+                    .triangle_cross(cp.triangle as usize)
+                    .normalize_or_zero();
+                if inner_n.dot(normal) > 0.5 {
+                    return (f64::INFINITY, f64::INFINITY);
+                }
+            }
+
+            let samples = [
+                centroid,
+                a * 0.6 + b * 0.2 + c * 0.2,
+                a * 0.2 + b * 0.6 + c * 0.2,
+                a * 0.2 + b * 0.2 + c * 0.6,
+            ];
+            let mut local_body = f64::INFINITY;
+            let mut local_all = f64::INFINITY;
+            for p in samples {
+                let hit = if let (Some(inner_mesh), Some(ibvh)) = (inner, &inner_bvh) {
+                    ibvh.raycast(inner_mesh, p - normal * eps, -normal)
+                        .map(|h| (eps + h.t, h.point))
+                } else {
+                    raycast_opposite_wall(mesh, mesh_bvh, f, p, normal, eps, max_travel)
+                };
+                let Some((thickness, hit_point)) = hit else {
+                    continue;
+                };
+                if !thickness.is_finite() || thickness <= 0.0 {
+                    continue;
+                }
+                local_all = local_all.min(thickness);
+                let outside_ramp = match margin_line {
+                    Some(line) if ramp > 0.0 => {
+                        polyline_distance(p, line) >= ramp
+                            && polyline_distance(hit_point, line) >= ramp
+                    }
+                    _ => true,
+                };
+                if outside_ramp {
+                    local_body = local_body.min(thickness);
+                }
+            }
+            (local_body, local_all)
+        })
+        .reduce(
+            || (f64::INFINITY, f64::INFINITY),
+            |(b1, a1), (b2, a2)| (b1.min(b2), a1.min(a2)),
+        );
+
+    let measured = if body_min.is_finite() {
+        Some(body_min)
+    } else if all_min.is_finite() {
+        Some(all_min)
+    } else {
+        None
+    };
+
+    let Some(measured) = measured else {
+        return QualityCheck {
+            kind: CheckKind::MinThickness,
+            status: CheckStatus::Warn,
+            measured: 0.0,
+            limit,
+            unit: "mm".into(),
+            detail: format!("could not measure (no inward hits, min {limit:.2} mm)"),
+        };
+    };
+
+    let pass_tol = 0.002_f64.min(limit * 0.01);
+    let warn_tol = 0.02_f64.min(limit * 0.1);
+    let status = if measured >= limit - pass_tol {
+        CheckStatus::Pass
+    } else if measured >= limit - warn_tol {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Fail
+    };
+    QualityCheck {
+        kind: CheckKind::MinThickness,
+        status,
+        measured,
+        limit,
+        unit: "mm".into(),
+        detail: format!("{measured:.3} mm (min {limit:.2} mm)"),
+    }
+}
+
+/// Checks bridge connector cross-section areas (mm²) against the material minimum.
+pub fn check_connector_area(areas_mm2: &[f64], min_area_mm2: f64) -> QualityCheck {
+    let limit = if min_area_mm2.is_finite() {
+        min_area_mm2.max(0.0)
+    } else {
+        DEFAULT_MIN_CONNECTOR_AREA_MM2
+    };
+    if areas_mm2.is_empty() || areas_mm2.iter().any(|a| !a.is_finite() || *a < 0.0) {
+        return QualityCheck {
+            kind: CheckKind::ConnectorArea,
+            status: CheckStatus::Fail,
+            measured: 0.0,
+            limit,
+            unit: "mm²".into(),
+            detail: format!("invalid connector area (min {limit:.1} mm²)"),
+        };
+    }
+    let measured = areas_mm2.iter().copied().fold(f64::INFINITY, f64::min);
+    let status = if measured >= limit - 0.01 {
+        CheckStatus::Pass
+    } else if measured >= limit * 0.95 {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Fail
+    };
+    QualityCheck {
+        kind: CheckKind::ConnectorArea,
+        status,
+        measured,
+        limit,
+        unit: "mm²".into(),
+        detail: format!("{measured:.2} mm² (min {limit:.1} mm²)"),
+    }
+}
+
+/// Checks the maximum distance between the restoration's margin line and the case margin.
+///
+/// When `restoration_margin` is provided, computes the symmetric maximum point-to-polyline
+/// distance between the two closed loops. Otherwise measures the maximum distance from each
+/// `case_margin` point to the closest point on `mesh`.
+pub fn check_margin_fit(
+    mesh: &TriMesh,
+    mesh_bvh: &Bvh,
+    restoration_margin: Option<&[DVec3]>,
+    case_margin: &[DVec3],
+    pass_mm: f64,
+    fail_mm: f64,
+) -> QualityCheck {
+    let pass_limit = if pass_mm.is_finite() {
+        pass_mm.max(0.0)
+    } else {
+        MARGIN_FIT_PASS_MM
+    };
+    let fail_limit = if fail_mm.is_finite() {
+        fail_mm.max(pass_limit)
+    } else {
+        MARGIN_FIT_FAIL_MM.max(pass_limit)
+    };
+    if case_margin.is_empty() || case_margin.iter().any(|p| !p.is_finite()) {
+        return QualityCheck {
+            kind: CheckKind::MarginFit,
+            status: CheckStatus::Warn,
+            measured: 0.0,
+            limit: pass_limit,
+            unit: "mm".into(),
+            detail: "case margin missing or invalid".into(),
+        };
+    }
+
+    let measured = match restoration_margin.filter(|m| !m.is_empty()) {
+        Some(rest) if rest.iter().all(|p| p.is_finite()) => {
+            let a_to_b = rest
+                .iter()
+                .map(|&p| polyline_distance(p, case_margin))
+                .fold(0.0_f64, f64::max);
+            let b_to_a = case_margin
+                .iter()
+                .map(|&p| polyline_distance(p, rest))
+                .fold(0.0_f64, f64::max);
+            a_to_b.max(b_to_a)
+        }
+        _ => {
+            if mesh.is_empty() || !mesh_indices_valid(mesh) {
+                return QualityCheck {
+                    kind: CheckKind::MarginFit,
+                    status: CheckStatus::Fail,
+                    measured: 0.0,
+                    limit: pass_limit,
+                    unit: "mm".into(),
+                    detail: format!("empty or invalid mesh (max {pass_limit:.2} mm)"),
+                };
+            }
+            case_margin
+                .iter()
+                .filter_map(|&p| mesh_bvh.closest_point(mesh, p).map(|cp| cp.distance))
+                .fold(0.0_f64, f64::max)
+        }
+    };
+
+    let status = if measured <= pass_limit {
+        CheckStatus::Pass
+    } else if measured <= fail_limit {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Fail
+    };
+    let detail = match status {
+        CheckStatus::Pass => format!("{measured:.3} mm (max {pass_limit:.2} mm)"),
+        CheckStatus::Warn => {
+            format!("{measured:.3} mm (target {pass_limit:.2} mm, fail > {fail_limit:.2} mm)")
+        }
+        CheckStatus::Fail => format!("{measured:.3} mm (max {fail_limit:.2} mm)"),
+    };
+    QualityCheck {
+        kind: CheckKind::MarginFit,
+        status,
+        measured,
+        limit: pass_limit,
+        unit: "mm".into(),
+        detail,
+    }
+}
+
+fn raycast_opposite_wall(
+    mesh: &TriMesh,
+    bvh: &Bvh,
+    source_triangle: usize,
+    point: DVec3,
+    normal: DVec3,
+    eps: f64,
+    max_travel: f64,
+) -> Option<(f64, DVec3)> {
+    let dir = -normal;
+    let mut travel = eps;
+    for _ in 0..8 {
+        let hit = bvh.raycast(mesh, point + dir * travel, dir)?;
+        travel += hit.t;
+        if hit.triangle as usize != source_triangle {
+            let hit_cross = mesh.triangle_cross(hit.triangle as usize);
+            let hit_len = hit_cross.length();
+            if hit_len > 1e-12 {
+                let hit_n = hit_cross / hit_len;
+                // Exiting an outward-wound solid means the hit face normal aligns with the ray.
+                if hit_n.dot(dir) > 0.05 {
+                    return Some((travel, hit.point));
+                }
+            }
+        }
+        travel += eps;
+        if travel > max_travel {
+            break;
+        }
+    }
+    None
+}
+
+fn mesh_indices_valid(mesh: &TriMesh) -> bool {
+    mesh.positions.iter().all(|p| p.is_finite())
+        && mesh
+            .triangles
+            .iter()
+            .flatten()
+            .all(|&v| (v as usize) < mesh.positions.len())
+}
+
+fn polyline_distance(p: DVec3, line: &[DVec3]) -> f64 {
+    if line.len() == 1 {
+        return p.distance(line[0]);
+    }
+    line.iter()
+        .zip(line.iter().cycle().skip(1))
+        .take(line.len())
+        .map(|(&a, &b)| {
+            let edge = b - a;
+            let len2 = edge.length_squared();
+            if len2 < 1e-24 {
+                p.distance(a)
+            } else {
+                let t = ((p - a).dot(edge) / len2).clamp(0.0, 1.0);
+                p.distance(a + edge * t)
+            }
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic::crown_template;
+    use crate::{
+        CrownParams, InnerSurfaceParams, StumpParams, auto_placement, build_crown, inner_surface,
+        prepared_stump,
+    };
+    use glam::DQuat;
+
+    /// Closed axis-aligned box `[0, sx] × [0, sy] × [0, sz]`, wound outward (CCW).
+    fn box_mesh(sx: f64, sy: f64, sz: f64) -> TriMesh {
+        let positions = (0..8)
+            .map(|i| {
+                DVec3::new(
+                    if (i & 1) != 0 { sx } else { 0.0 },
+                    if ((i >> 1) & 1) != 0 { sy } else { 0.0 },
+                    if ((i >> 2) & 1) != 0 { sz } else { 0.0 },
+                )
+            })
+            .collect();
+        let quads = [
+            [0, 2, 3, 1], // -Z
+            [4, 5, 7, 6], // +Z
+            [0, 1, 5, 4], // -Y
+            [2, 6, 7, 3], // +Y
+            [0, 4, 6, 2], // -X
+            [1, 3, 7, 5], // +X
+        ];
+        let triangles = quads
+            .iter()
+            .flat_map(|[a, b, c, d]| [[*a, *b, *c], [*a, *c, *d]])
+            .collect();
+        TriMesh::new(positions, triangles)
+    }
+
+    #[test]
+    fn closed_box_passes_all_checks() {
+        let mesh = box_mesh(2.0, 2.0, 2.0);
+        let report = check_restoration(&mesh, &QualityInput::default());
+        assert_eq!(report.status(), CheckStatus::Pass, "{report:?}");
+        assert!(!report.has_failures());
+        assert_eq!(report.checks.len(), 4);
+        let thick = report.check(CheckKind::MinThickness).unwrap();
+        assert!((thick.measured - 2.0).abs() < 1e-6, "{thick:?}");
+        assert_eq!(thick.limit, DEFAULT_MIN_THICKNESS_MM);
+    }
+
+    #[test]
+    fn open_box_fails_watertight() {
+        let mut mesh = box_mesh(2.0, 2.0, 2.0);
+        // Remove the +X face (last 2 triangles).
+        mesh.triangles.truncate(10);
+        let report = check_restoration(&mesh, &QualityInput::default());
+        assert_eq!(report.status(), CheckStatus::Fail);
+        let wt = report.check(CheckKind::Watertight).unwrap();
+        assert_eq!(wt.status, CheckStatus::Fail);
+        assert_eq!(wt.measured, 4.0);
+        assert_eq!(wt.limit, 0.0);
+        assert_eq!(
+            report.check(CheckKind::SingleComponent).unwrap().status,
+            CheckStatus::Pass
+        );
+        assert_eq!(
+            report.check(CheckKind::SelfIntersections).unwrap().status,
+            CheckStatus::Pass
+        );
+        assert_eq!(
+            report.check(CheckKind::MinThickness).unwrap().status,
+            CheckStatus::Pass
+        );
+    }
+
+    #[test]
+    fn thin_plate_fails_thickness_including_tilted() {
+        let mut plate = box_mesh(10.0, 10.0, 0.2);
+        let rot = DQuat::from_axis_angle(DVec3::new(0.4, -0.7, 0.5).normalize(), 0.63);
+        for mesh in [plate.clone(), {
+            for p in &mut plate.positions {
+                *p = rot * *p + DVec3::new(3.0, -2.0, 5.0);
+            }
+            plate
+        }] {
+            let report = check_restoration(&mesh, &QualityInput::default());
+            assert_eq!(report.status(), CheckStatus::Fail);
+            assert_eq!(
+                report.check(CheckKind::Watertight).unwrap().status,
+                CheckStatus::Pass
+            );
+            let thick = report.check(CheckKind::MinThickness).unwrap();
+            assert_eq!(thick.status, CheckStatus::Fail, "{thick:?}");
+            assert!((thick.measured - 0.2).abs() < 1e-5, "{thick:?}");
+            assert_eq!(thick.limit, DEFAULT_MIN_THICKNESS_MM);
+        }
+    }
+
+    #[test]
+    fn borderline_thickness_warns() {
+        let plate = box_mesh(10.0, 10.0, 0.49);
+        let report = check_restoration(&plate, &QualityInput::default());
+        assert_eq!(
+            report.check(CheckKind::MinThickness).unwrap().status,
+            CheckStatus::Warn
+        );
+        assert!(!report.has_failures());
+        assert!(report.has_warnings());
+    }
+
+    #[test]
+    fn disjoint_boxes_fail_single_component() {
+        let mut mesh = box_mesh(2.0, 2.0, 2.0);
+        let mut other = box_mesh(2.0, 2.0, 2.0);
+        for p in &mut other.positions {
+            *p += DVec3::new(5.0, 0.0, 0.0);
+        }
+        mesh.merge(&other);
+        let report = check_restoration(&mesh, &QualityInput::default());
+        let comp = report.check(CheckKind::SingleComponent).unwrap();
+        assert_eq!(comp.status, CheckStatus::Fail);
+        assert_eq!(comp.measured, 2.0);
+        assert_eq!(comp.limit, 1.0);
+    }
+
+    #[test]
+    fn pinched_box_fails_self_intersections() {
+        let mut mesh = box_mesh(2.0, 2.0, 2.0);
+        mesh.positions[7].z = -1.0;
+        let report = check_restoration(&mesh, &QualityInput::default());
+        let si = report.check(CheckKind::SelfIntersections).unwrap();
+        assert_eq!(si.status, CheckStatus::Fail);
+        assert!(si.measured > 0.0);
+        assert_eq!(si.limit, 0.0);
+    }
+
+    #[test]
+    fn connector_area_pass_warn_and_fail() {
+        let pass = check_connector_area(&[12.0, 10.5], 9.0);
+        assert_eq!(pass.status, CheckStatus::Pass);
+        assert_eq!(pass.measured, 10.5);
+        assert_eq!(pass.limit, 9.0);
+
+        let warn = check_connector_area(&[8.7], 9.0);
+        assert_eq!(warn.status, CheckStatus::Warn);
+
+        let fail = check_connector_area(&[12.0, 6.5], 9.0);
+        assert_eq!(fail.status, CheckStatus::Fail);
+        assert_eq!(fail.measured, 6.5);
+    }
+
+    #[test]
+    fn margin_fit_pass_warn_and_fail() {
+        let mesh = box_mesh(2.0, 2.0, 2.0);
+        let bvh = Bvh::build(&mesh);
+        let square = vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(2.0, 0.0, 0.0),
+            DVec3::new(2.0, 2.0, 0.0),
+            DVec3::new(0.0, 2.0, 0.0),
+        ];
+
+        let exact = check_margin_fit(
+            &mesh,
+            &bvh,
+            Some(&square),
+            &square,
+            MARGIN_FIT_PASS_MM,
+            MARGIN_FIT_FAIL_MM,
+        );
+        assert_eq!(exact.status, CheckStatus::Pass);
+        assert!(exact.measured < 1e-12);
+
+        let shifted_warn: Vec<DVec3> = square.iter().map(|&p| p + DVec3::Z * 0.08).collect();
+        let warn = check_margin_fit(
+            &mesh,
+            &bvh,
+            Some(&shifted_warn),
+            &square,
+            MARGIN_FIT_PASS_MM,
+            MARGIN_FIT_FAIL_MM,
+        );
+        assert_eq!(warn.status, CheckStatus::Warn);
+        assert!((warn.measured - 0.08).abs() < 1e-12);
+
+        let shifted_fail: Vec<DVec3> = square.iter().map(|&p| p + DVec3::Z * 0.25).collect();
+        let fail = check_margin_fit(
+            &mesh,
+            &bvh,
+            Some(&shifted_fail),
+            &square,
+            MARGIN_FIT_PASS_MM,
+            MARGIN_FIT_FAIL_MM,
+        );
+        assert_eq!(fail.status, CheckStatus::Fail);
+        assert!((fail.measured - 0.25).abs() < 1e-12);
+
+        // Without restoration_margin, measures directly against the mesh surface.
+        let against_mesh = check_margin_fit(
+            &mesh,
+            &bvh,
+            None,
+            &square,
+            MARGIN_FIT_PASS_MM,
+            MARGIN_FIT_FAIL_MM,
+        );
+        assert_eq!(against_mesh.status, CheckStatus::Pass);
+        assert!(against_mesh.measured < 1e-12);
+    }
+
+    #[test]
+    fn built_crown_passes_quality_checks() {
+        let die = prepared_stump(&StumpParams {
+            segments: 96,
+            ..Default::default()
+        })
+        .unwrap();
+        let inner = inner_surface(
+            &die.mesh,
+            &die.region,
+            &die.margin,
+            die.axis,
+            &InnerSurfaceParams {
+                grid_step: 0.1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (template, cervical) = crown_template(4.0, 5.5, 48, 12).unwrap();
+        let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        let crown = build_crown(
+            &inner,
+            &template,
+            &cervical,
+            placement,
+            &CrownParams::default(),
+        )
+        .unwrap();
+        let crown_margin = crown_margin_points(&crown);
+        let report = check_restoration(
+            &crown.mesh,
+            &QualityInput {
+                min_thickness_mm: 0.5,
+                inner_surface: Some(&inner.mesh),
+                restoration_margin: Some(&crown_margin),
+                case_margin: Some(&die.margin),
+                ..QualityInput::default()
+            },
+        );
+        assert_eq!(report.checks.len(), 5);
+        assert_eq!(report.status(), CheckStatus::Pass, "{report:?}");
+    }
+
+    #[test]
+    fn degenerate_inputs_are_handled_safely() {
+        let empty = TriMesh::default();
+        let report = check_restoration(&empty, &QualityInput::default());
+        assert_eq!(report.status(), CheckStatus::Fail);
+        assert_eq!(
+            report.check(CheckKind::Watertight).unwrap().status,
+            CheckStatus::Fail
+        );
+        assert_eq!(
+            report.check(CheckKind::SingleComponent).unwrap().status,
+            CheckStatus::Fail
+        );
+        assert_eq!(
+            report.check(CheckKind::MinThickness).unwrap().status,
+            CheckStatus::Fail
+        );
+
+        let zero_area = TriMesh::new(
+            vec![DVec3::ZERO, DVec3::X, DVec3::X * 2.0],
+            vec![[0, 1, 2], [0, 0, 1]],
+        );
+        let report = check_restoration(&zero_area, &QualityInput::default());
+        assert_eq!(
+            report.check(CheckKind::Watertight).unwrap().status,
+            CheckStatus::Fail
+        );
+        assert_eq!(
+            report.check(CheckKind::SelfIntersections).unwrap().status,
+            CheckStatus::Pass
+        );
+    }
+}

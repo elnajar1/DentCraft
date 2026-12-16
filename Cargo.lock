@@ -657,6 +657,7 @@ dependencies = [
  "clap",
  "dentcraft-anatomy",
  "dentcraft-case",
+ "dentcraft-design",
  "dentcraft-io",
  "dentcraft-mcp",
  "dentcraft-mesh",
@@ -677,6 +678,7 @@ dependencies = [
  "dentcraft-mesh",
  "glam",
  "rayon",
+ "serde",
  "spade",
  "thiserror 2.0.21",
 ]

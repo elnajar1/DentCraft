@@ -5,6 +5,7 @@ pub mod axis;
 pub mod crown;
 pub mod error;
 pub mod inner;
+pub mod quality;
 pub mod synthetic;
 
 mod geometry;
@@ -31,6 +32,12 @@ pub use crown::{
 };
 pub use error::DesignError;
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
+pub use quality::{
+    CERVICAL_RAMP_MM, CheckKind, CheckStatus, DEFAULT_MIN_CONNECTOR_AREA_MM2,
+    DEFAULT_MIN_THICKNESS_MM, MARGIN_FIT_FAIL_MM, MARGIN_FIT_PASS_MM, QualityCheck, QualityInput,
+    QualityReport, check_connector_area, check_margin_fit, check_min_thickness, check_restoration,
+    check_self_intersections, check_single_component, check_watertight, crown_margin_points,
+};
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
 
 pub mod margin;

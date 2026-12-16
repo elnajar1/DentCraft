@@ -1,12 +1,13 @@
 //! Headless DentCraft: mesh info, mesh conversion, case plans and tooth library import.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, error::ErrorKind};
+use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use dentcraft_anatomy::{split_setup, write_library};
-use dentcraft_case::{Case, Connector, Fdi, RestorationKind, Unit};
+use dentcraft_case::{Case, Connector, Fdi, Material, RestorationKind, Unit};
+use dentcraft_design::{CheckStatus, QualityCheck, QualityInput, QualityReport, check_restoration};
 use dentcraft_io::{load_mesh, save_mesh};
 use dentcraft_mesh::TriMesh;
 use dentcraft_workflow::plan;
@@ -61,8 +62,61 @@ enum Command {
         #[command(subcommand)]
         command: LibraryCommand,
     },
+    /// Run pre-export quality checks on one or more restoration meshes (.stl, .ply or .obj).
+    Check {
+        /// One or more restoration mesh files to check.
+        #[arg(required = true)]
+        meshes: Vec<PathBuf>,
+        #[command(flatten)]
+        quality: QualityArgs,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check a restoration mesh and export it (.stl, .ply or .obj). Failures warn and ask for
+    /// confirmation (or --yes) without blocking export.
+    Export {
+        input: PathBuf,
+        output: PathBuf,
+        /// Merge vertices closer than this distance (mm) before checking and writing.
+        #[arg(long, value_name = "MM")]
+        weld: Option<f64>,
+        #[command(flatten)]
+        quality: QualityArgs,
+        /// Confirm exporting even when quality checks fail.
+        #[arg(short = 'y', long = "yes", alias = "force")]
+        yes: bool,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the DentCraft Model Context Protocol (MCP) server over stdio.
     Mcp,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+struct QualityArgs {
+    /// Material preset (zirconia, lithium_disilicate, printed_resin, pmma, wax).
+    #[arg(long)]
+    material: Option<String>,
+    /// Override minimum wall thickness in millimetres.
+    #[arg(long, value_name = "MM")]
+    min_thickness: Option<f64>,
+    /// Override minimum bridge connector cross-section area in mm².
+    #[arg(long, value_name = "MM2")]
+    min_connector_area: Option<f64>,
+    /// Optional intaglio (inner surface) mesh for outer-to-inner thickness ray-casting.
+    #[arg(long, value_name = "MESH")]
+    inner: Option<PathBuf>,
+    /// Optional .dentcraft case file providing the material and tooth margin line.
+    #[arg(long, value_name = "CASE")]
+    case: Option<PathBuf>,
+    /// Tooth FDI code in --case whose margin line is checked for margin fit.
+    #[arg(long, value_name = "FDI")]
+    tooth: Option<String>,
+    /// Measured bridge connector cross-section area in mm² (may be repeated).
+    #[arg(long = "connector-area", value_name = "MM2")]
+    connector_areas: Vec<f64>,
 }
 
 #[derive(Subcommand)]
@@ -212,6 +266,243 @@ fn plan_text(case: &Case) -> String {
     out
 }
 
+fn parse_material(text: &str) -> Result<Material, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "zirconia" | "zirconia (monolithic)" => Ok(Material::zirconia()),
+        "lithium_disilicate" | "lithium disilicate" | "emax" => Ok(Material::lithium_disilicate()),
+        "printed_resin" | "printed resin" | "printed resin (permanent)" | "resin" => {
+            Ok(Material::printed_resin())
+        }
+        "pmma" | "pmma (provisional)" => Ok(Material::pmma()),
+        "wax" | "wax / burnout resin" => Ok(Material::wax()),
+        other => Err(format!(
+            "unknown material '{other}' (expected zirconia, lithium_disilicate, printed_resin, pmma or wax)"
+        )),
+    }
+}
+
+struct ResolvedQuality {
+    min_thickness_mm: f64,
+    min_connector_area_mm2: f64,
+    inner_surface: Option<TriMesh>,
+    case_margin: Option<Vec<glam::DVec3>>,
+    connector_areas_mm2: Vec<f64>,
+}
+
+impl ResolvedQuality {
+    fn from_args(args: &QualityArgs) -> Result<Self, String> {
+        let loaded_case = match &args.case {
+            Some(path) => Some(Case::load(path).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let material = match &args.material {
+            Some(name) => parse_material(name)?,
+            None => loaded_case
+                .as_ref()
+                .map(|c| c.material.clone())
+                .unwrap_or_default(),
+        };
+        let min_thickness_mm = match args.min_thickness {
+            Some(v) if v.is_finite() && v >= 0.0 => v,
+            Some(_) => return Err("--min-thickness must be a non-negative finite number".into()),
+            None => material.min_wall_thickness,
+        };
+        let min_connector_area_mm2 = match args.min_connector_area {
+            Some(v) if v.is_finite() && v >= 0.0 => v,
+            Some(_) => {
+                return Err("--min-connector-area must be a non-negative finite number".into());
+            }
+            None => material.min_connector_area,
+        };
+        for &area in &args.connector_areas {
+            if !area.is_finite() || area < 0.0 {
+                return Err("--connector-area must be a non-negative finite number".into());
+            }
+        }
+        let inner_surface = match &args.inner {
+            Some(path) => Some(load_mesh(path).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let case_margin = match (&loaded_case, &args.tooth) {
+            (Some(case), Some(tooth_str)) => {
+                let tooth = parse_tooth(tooth_str)?;
+                let margin = case
+                    .design
+                    .teeth
+                    .get(&tooth)
+                    .and_then(|t| t.margin.clone())
+                    .ok_or_else(|| format!("tooth {tooth} has no margin in case"))?;
+                Some(margin)
+            }
+            (None, Some(_)) => return Err("--tooth requires --case".into()),
+            (Some(case), None) => {
+                let mut margins = case.design.teeth.values().filter_map(|t| t.margin.as_ref());
+                let first = margins.next().cloned();
+                if margins.next().is_none() {
+                    first
+                } else {
+                    None
+                }
+            }
+            (None, None) => None,
+        };
+        Ok(Self {
+            min_thickness_mm,
+            min_connector_area_mm2,
+            inner_surface,
+            case_margin,
+            connector_areas_mm2: args.connector_areas.clone(),
+        })
+    }
+
+    fn as_input(&self) -> QualityInput<'_> {
+        QualityInput {
+            min_thickness_mm: self.min_thickness_mm,
+            min_connector_area_mm2: self.min_connector_area_mm2,
+            inner_surface: self.inner_surface.as_ref(),
+            case_margin: self.case_margin.as_deref(),
+            connector_areas_mm2: &self.connector_areas_mm2,
+            ..QualityInput::default()
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CheckOutput {
+    mesh: String,
+    status: CheckStatus,
+    summary: String,
+    checks: Vec<QualityCheck>,
+}
+
+impl CheckOutput {
+    fn from_report(mesh: String, report: QualityReport) -> Self {
+        let status = report.status();
+        let summary = report.summary_line();
+        Self {
+            mesh,
+            status,
+            summary,
+            checks: report.checks,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ExportOutput {
+    input: String,
+    output: String,
+    exported: bool,
+    confirmed: bool,
+    vertices: usize,
+    triangles: usize,
+    quality: CheckOutput,
+}
+
+fn check_output_text(out: &CheckOutput) -> String {
+    let tag = match out.status {
+        CheckStatus::Pass => "PASS",
+        CheckStatus::Warn => "WARN",
+        CheckStatus::Fail => "FAIL",
+    };
+    let mut text = format!("{}: {tag} \u{2014} {}\n", out.mesh, out.summary);
+    for check in &out.checks {
+        let status = match check.status {
+            CheckStatus::Pass => "PASS",
+            CheckStatus::Warn => "WARN",
+            CheckStatus::Fail => "FAIL",
+        };
+        text.push_str(&format!(
+            "  [{status}] {:<20}{}\n",
+            check.kind.label(),
+            check.detail
+        ));
+    }
+    text
+}
+
+fn export_with_checks(
+    input_path: &Path,
+    output_path: &Path,
+    weld: Option<f64>,
+    quality: &ResolvedQuality,
+    json: bool,
+    confirm: impl FnOnce(&CheckOutput) -> Result<bool, String>,
+) -> Result<String, String> {
+    let mut mesh = load_mesh(input_path).map_err(|e| e.to_string())?;
+    if let Some(tolerance) = weld {
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Err("--weld must be a non-negative number of millimetres".into());
+        }
+        mesh.weld(tolerance);
+    }
+    let report = check_restoration(&mesh, &quality.as_input());
+    let has_failures = report.has_failures();
+    let check_out = CheckOutput::from_report(input_path.display().to_string(), report);
+
+    let (exported, confirmed) = if has_failures {
+        if confirm(&check_out)? {
+            save_mesh(output_path, &mesh).map_err(|e| e.to_string())?;
+            (true, true)
+        } else {
+            (false, false)
+        }
+    } else {
+        save_mesh(output_path, &mesh).map_err(|e| e.to_string())?;
+        (true, false)
+    };
+
+    if json {
+        let payload = ExportOutput {
+            input: input_path.display().to_string(),
+            output: output_path.display().to_string(),
+            exported,
+            confirmed,
+            vertices: mesh.vertex_count(),
+            triangles: mesh.triangle_count(),
+            quality: check_out,
+        };
+        let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        return Ok(text + "\n");
+    }
+
+    let mut text = check_output_text(&check_out);
+    if !exported {
+        text.push_str("export cancelled; file not written\n");
+    } else {
+        if confirmed {
+            text.push_str("warning: exported despite failed quality checks\n");
+        }
+        text.push_str(&format!(
+            "wrote {}: {} vertices, {} triangles\n",
+            output_path.display(),
+            mesh.vertex_count(),
+            mesh.triangle_count()
+        ));
+    }
+    Ok(text)
+}
+
+fn prompt_confirm_export(check_out: &CheckOutput) -> Result<bool, String> {
+    let _ = std::io::stderr().write_all(check_output_text(check_out).as_bytes());
+    if !std::io::stdin().is_terminal() {
+        return Err("quality checks failed; re-run with --yes to export anyway".into());
+    }
+    let _ = write!(
+        std::io::stderr(),
+        "Quality checks found failures. Export anyway? [y/N]: "
+    );
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| format!("failed to read confirmation: {e}"))?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 fn run(command: Command) -> Result<String, String> {
     match command {
         Command::Info { mesh, json } => {
@@ -247,6 +538,55 @@ fn run(command: Command) -> Result<String, String> {
         Command::Library {
             command: LibraryCommand::FromSetup { setup, out },
         } => library_from_setup(&load_mesh(&setup).map_err(|e| e.to_string())?, &out),
+        Command::Check {
+            meshes,
+            quality,
+            json,
+        } => {
+            let resolved = ResolvedQuality::from_args(&quality)?;
+            let input = resolved.as_input();
+            let mut outputs = Vec::with_capacity(meshes.len());
+            for path in &meshes {
+                let mesh = load_mesh(path).map_err(|e| e.to_string())?;
+                let report = check_restoration(&mesh, &input);
+                outputs.push(CheckOutput::from_report(path.display().to_string(), report));
+            }
+            if json {
+                let text = if outputs.len() == 1 {
+                    serde_json::to_string_pretty(&outputs[0])
+                } else {
+                    serde_json::to_string_pretty(&outputs)
+                }
+                .map_err(|e| e.to_string())?;
+                Ok(text + "\n")
+            } else {
+                let mut text = String::new();
+                for (i, out) in outputs.iter().enumerate() {
+                    if i > 0 {
+                        text.push('\n');
+                    }
+                    text.push_str(&check_output_text(out));
+                }
+                Ok(text)
+            }
+        }
+        Command::Export {
+            input,
+            output,
+            weld,
+            quality,
+            yes,
+            json,
+        } => {
+            let resolved = ResolvedQuality::from_args(&quality)?;
+            export_with_checks(&input, &output, weld, &resolved, json, |check_out| {
+                if yes {
+                    Ok(true)
+                } else {
+                    prompt_confirm_export(check_out)
+                }
+            })
+        }
         Command::Mcp => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .thread_stack_size(64 * 1024 * 1024)
@@ -369,5 +709,163 @@ mod tests {
         assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
         assert!(text.contains("4K Dental Models"), "{text}");
         assert!(text.contains("https://4kdental.com/DentCraft"), "{text}");
+    }
+
+    fn box_mesh(sx: f64, sy: f64, sz: f64) -> TriMesh {
+        let positions = (0..8)
+            .map(|i| {
+                DVec3::new(
+                    if (i & 1) != 0 { sx } else { 0.0 },
+                    if ((i >> 1) & 1) != 0 { sy } else { 0.0 },
+                    if ((i >> 2) & 1) != 0 { sz } else { 0.0 },
+                )
+            })
+            .collect();
+        let quads = [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ];
+        let triangles = quads
+            .iter()
+            .flat_map(|[a, b, c, d]| [[*a, *b, *c], [*a, *c, *d]])
+            .collect();
+        TriMesh::new(positions, triangles)
+    }
+
+    #[test]
+    fn check_and_export_subcommands_parse() {
+        let check = Cli::try_parse_from([
+            "dentcraft",
+            "check",
+            "crown.stl",
+            "--material",
+            "zirconia",
+            "--connector-area",
+            "10.5",
+            "--json",
+        ]);
+        assert!(matches!(
+            check.map(|c| c.command),
+            Ok(Command::Check { .. })
+        ));
+
+        let export = Cli::try_parse_from([
+            "dentcraft",
+            "export",
+            "in.stl",
+            "out.stl",
+            "--min-thickness",
+            "0.6",
+            "--yes",
+        ]);
+        assert!(matches!(
+            export.map(|c| c.command),
+            Ok(Command::Export { yes: true, .. })
+        ));
+    }
+
+    #[test]
+    fn export_writes_clean_box_and_requires_confirmation_on_failures() {
+        let dir = std::env::temp_dir().join(format!("dentcraft-cli-qc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good_in = dir.join("box.stl");
+        let good_out = dir.join("box_out.stl");
+        save_mesh(&good_in, &box_mesh(2.0, 2.0, 2.0)).unwrap();
+
+        let quality = ResolvedQuality::from_args(&QualityArgs::default()).unwrap();
+        let mut prompted = false;
+        let text = export_with_checks(&good_in, &good_out, None, &quality, false, |_| {
+            prompted = true;
+            Ok(false)
+        })
+        .unwrap();
+        assert!(!prompted, "passing mesh should not require confirmation");
+        assert!(text.contains("PASS"), "{text}");
+        assert!(good_out.exists());
+
+        // Thin plate fails thickness: declining cancels without writing; confirming warns and writes.
+        let thin_in = dir.join("thin.stl");
+        let thin_out = dir.join("thin_out.stl");
+        save_mesh(&thin_in, &box_mesh(10.0, 10.0, 0.2)).unwrap();
+
+        let declined =
+            export_with_checks(&thin_in, &thin_out, None, &quality, false, |_| Ok(false)).unwrap();
+        assert!(declined.contains("[FAIL] Min thickness"), "{declined}");
+        assert!(declined.contains("export cancelled"), "{declined}");
+        assert!(!thin_out.exists());
+
+        let confirmed =
+            export_with_checks(&thin_in, &thin_out, None, &quality, false, |_| Ok(true)).unwrap();
+        assert!(confirmed.contains("[FAIL] Min thickness"), "{confirmed}");
+        assert!(
+            confirmed.contains("warning: exported despite failed quality checks"),
+            "{confirmed}"
+        );
+        assert!(thin_out.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_subcommand_reports_watertight_connector_and_margin_fit() {
+        let dir = std::env::temp_dir().join(format!("dentcraft-cli-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut open_box = box_mesh(2.0, 2.0, 2.0);
+        open_box.triangles.truncate(10);
+        let open_path = dir.join("open.stl");
+        save_mesh(&open_path, &open_box).unwrap();
+
+        let mut case = Case::new("qc");
+        case.set_unit(Fdi::new(36).unwrap(), RestorationKind::Crown);
+        case.design
+            .teeth
+            .entry(Fdi::new(36).unwrap())
+            .or_default()
+            .margin = Some(vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(2.0, 0.0, 0.0),
+            DVec3::new(2.0, 2.0, 0.0),
+            DVec3::new(0.0, 2.0, 0.0),
+        ]);
+        let case_path = dir.join("case.dentcraft");
+        case.save(&case_path).unwrap();
+
+        let text = run(Command::Check {
+            meshes: vec![open_path.clone()],
+            quality: QualityArgs {
+                case: Some(case_path.clone()),
+                tooth: Some("36".into()),
+                connector_areas: vec![6.0],
+                ..QualityArgs::default()
+            },
+            json: false,
+        })
+        .unwrap();
+        assert!(text.contains("[FAIL] Watertight"), "{text}");
+        assert!(text.contains("[FAIL] Connector area"), "{text}");
+        assert!(text.contains("[PASS] Margin fit"), "{text}");
+
+        let json_text = run(Command::Check {
+            meshes: vec![open_path],
+            quality: QualityArgs {
+                case: Some(case_path),
+                tooth: Some("36".into()),
+                connector_areas: vec![12.0],
+                ..QualityArgs::default()
+            },
+            json: true,
+        })
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(parsed["status"], "fail");
+        assert_eq!(parsed["checks"].as_array().unwrap().len(), 6);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

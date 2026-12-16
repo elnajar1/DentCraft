@@ -215,6 +215,14 @@ pub struct DentCraftApp {
     /// Undo and redo of the case's design.
     history: History,
     confirm_discard: Option<Discard>,
+    /// Failing quality checks waiting for the user to confirm exporting anyway.
+    confirm_export: Option<
+        Vec<(
+            Fdi,
+            dentcraft_case::RestorationKind,
+            dentcraft_design::QualityReport,
+        )>,
+    >,
     /// The close of the window, once it needs asking about or has been decided.
     closing: Option<Closing>,
     /// `--exit-after`: when to close the app cleanly, without asking.
@@ -349,6 +357,7 @@ impl DentCraftApp {
             doc: Document::untitled(&case),
             history: History::default(),
             confirm_discard: None,
+            confirm_export: None,
             closing: None,
             exit_after: start.exit_after.map(|after| Instant::now() + after),
             autosave: start
@@ -851,11 +860,13 @@ impl DentCraftApp {
                 return;
             }
             StepAction::ExportStl => {
-                if let Some(dir) = rfd::FileDialog::new()
-                    .set_title("Export crowns as STL")
-                    .pick_folder()
-                {
-                    self.export.start(dir, &self.case.name, &self.export_plan());
+                let plan = self.export_plan();
+                self.export.ensure_checked_sync(&plan, &self.case.material);
+                let failures = self.export.failing_teeth(&plan);
+                if failures.is_empty() {
+                    self.pick_and_start_export(&plan);
+                } else {
+                    self.confirm_export = Some(failures);
                 }
                 return;
             }
@@ -1143,16 +1154,39 @@ impl DentCraftApp {
         self.enter_step(Some(tooth));
     }
 
-    /// Every unit of the case with its current crown.
+    /// Every unit of the case with its current crown, inner surface and case margin.
     fn export_plan(&self) -> Vec<PlanItem> {
-        export_step::plan(&self.case.units, |tooth| {
-            let base = self.anatomy.crown(&self.case, tooth)?;
-            Some(
-                self.contacts
-                    .adapted(&self.case, &self.objects, tooth, &base)
-                    .unwrap_or(base),
-            )
-        })
+        export_step::plan_with_context(
+            &self.case.units,
+            |tooth| {
+                let base = self.anatomy.crown(&self.case, tooth)?;
+                Some(
+                    self.contacts
+                        .adapted(&self.case, &self.objects, tooth, &base)
+                        .unwrap_or(base),
+                )
+            },
+            |tooth| {
+                self.inner
+                    .built(&self.case.design, &self.case.material, tooth)
+            },
+            |tooth| {
+                self.case
+                    .design
+                    .teeth
+                    .get(&tooth)
+                    .and_then(|d| d.margin.clone())
+            },
+        )
+    }
+
+    fn pick_and_start_export(&mut self, plan: &[PlanItem]) {
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Export crowns as STL")
+            .pick_folder()
+        {
+            self.export.start(dir, &self.case.name, plan);
+        }
     }
 
     /// `--step export`: once the Anatomy step has built (or failed to build) the crown, moves
@@ -1196,6 +1230,20 @@ impl DentCraftApp {
                 return;
             }
             let plan = self.export_plan();
+            let reports = self.export.ensure_checked_sync(&plan, &self.case.material);
+            for (tooth, report) in reports {
+                eprintln!("dentcraft: quality {tooth}: {}", report.summary_line());
+                for check in &report.checks {
+                    if check.status != dentcraft_design::CheckStatus::Pass {
+                        eprintln!(
+                            "dentcraft: quality {tooth} [{}] {}: {}",
+                            check.status.label(),
+                            check.kind.label(),
+                            check.detail
+                        );
+                    }
+                }
+            }
             self.export.start(dir, &self.case.name, &plan);
         }
     }
@@ -1282,6 +1330,7 @@ impl DentCraftApp {
         self.anatomy.reset();
         self.contacts.reset();
         self.export.reset();
+        self.confirm_export = None;
         self.tooth = None;
         self.auto_design = None;
         self.case_setup = case.units.is_empty();
@@ -1528,6 +1577,94 @@ impl DentCraftApp {
                 None => {}
             },
             Some(false) => self.confirm_discard = None,
+            None => {}
+        }
+    }
+
+    fn confirm_export_modal(&mut self, ctx: &egui::Context) {
+        let Some(failures) = &self.confirm_export else {
+            return;
+        };
+        let p = self.palette();
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("confirm_export_warnings"))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(RADIUS_LG))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(
+                    RichText::new("Quality checks found issues")
+                        .heading()
+                        .color(p.text),
+                );
+                ui.label(
+                    RichText::new(
+                        "One or more restorations failed pre-export quality checks. \
+                         Review the issues below or continue to export anyway.",
+                    )
+                    .color(p.text_dim),
+                );
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(p.danger.gamma_multiply(0.08))
+                    .stroke(Stroke::new(1.0, p.danger.gamma_multiply(0.45)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for (tooth, kind, report) in failures {
+                                    ui.label(
+                                        RichText::new(format!("{tooth} {}", kind.label()))
+                                            .size(SIZE_SMALL)
+                                            .strong()
+                                            .color(p.text),
+                                    );
+                                    for check in &report.checks {
+                                        if check.status == dentcraft_design::CheckStatus::Fail {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "  \u{2022} {}: {}",
+                                                    check.kind.label(),
+                                                    check.detail
+                                                ))
+                                                .size(SIZE_SMALL)
+                                                .color(p.danger),
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if small_button(ui, "Export anyway\u{2026}", true, true).clicked() {
+                        choice = Some(true);
+                    }
+                    if small_button(ui, "Cancel", true, false).clicked() {
+                        choice = Some(false);
+                    }
+                });
+            });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(false);
+        }
+        match choice {
+            Some(true) => {
+                self.confirm_export = None;
+                let plan = self.export_plan();
+                self.pick_and_start_export(&plan);
+            }
+            Some(false) => self.confirm_export = None,
             None => {}
         }
     }
@@ -2876,6 +3013,14 @@ impl DentCraftApp {
         });
         self.pending_finish_step();
         self.tick_auto_design();
+        if self
+            .session
+            .current()
+            .is_some_and(|s| s.id == StepId::Finish)
+        {
+            let plan = self.export_plan();
+            self.export.ensure_checked(&plan, &self.case.material);
+        }
         self.pending_export_run();
         if self.export.update()
             && let Some(s) = self.export.summary()
@@ -3113,6 +3258,7 @@ impl DentCraftApp {
             || self.contacts.busy()
             || self.pending_finish.is_some()
             || self.pending_export.is_some()
+            || self.export.checking()
             || self.export.busy()
             || self.viewport.camera.is_animating();
         // The settled frame logs the contacts report, so a screenshot run quotes it.
@@ -3446,6 +3592,7 @@ impl eframe::App for DentCraftApp {
         self.case_setup_modal(&ctx);
         self.about_modal(&ctx);
         self.confirm_discard_modal(&ctx);
+        self.confirm_export_modal(&ctx);
         self.confirm_close_modal(&ctx);
         self.recovery_modal(&ctx);
         self.autosave(&ctx);
