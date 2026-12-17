@@ -6,7 +6,11 @@
 //! directions with a guarded radial retry and rejects every step that folds.
 //! Unsupported geometry, folded faces and unmet clearance return errors.
 
-use std::{collections::HashSet, f64::consts::TAU};
+use std::{
+    collections::HashSet,
+    f64::consts::TAU,
+    time::{Duration, Instant},
+};
 
 use dentcraft_mesh::{Bvh, TriMesh};
 use glam::{DVec2, DVec3};
@@ -107,6 +111,58 @@ pub struct CrownReport {
     pub thickened_area: f64,
     /// Maximum vertex displacement during thickness correction, excluding placement.
     pub max_thickening: f64,
+}
+
+/// Wall-clock budget for a single [`build_crown`] call. Generous in debug builds
+/// where `cargo test` runs many unoptimised geometry tests in parallel on the shared
+/// rayon pool; deterministic iteration, stagnation, sample and displacement bounds
+/// still apply in all builds.
+const BUILD_TIME_BUDGET: Duration = if cfg!(debug_assertions) {
+    Duration::from_secs(300)
+} else {
+    Duration::from_secs(15)
+};
+const MAX_UNFOLD_ITERS: usize = 4096;
+const MAX_THICKEN_ITERS: usize = 160;
+const MAX_THICKEN_STALLED_ITERS: usize = 16;
+const MAX_THICKEN_TINY_STEP_ITERS: usize = 4;
+/// Upper bound on barycentric subdivisions per triangle edge (0.1 mm spacing -> 12 mm edge).
+/// Prevents runaway vertex displacement from causing quadratic sample blow-up.
+const MAX_SAMPLES_PER_EDGE: usize = 120;
+/// Maximum cumulative vertex displacement during thickness correction (mm).
+const MAX_TOTAL_THICKENING_MM: f64 = 8.0;
+
+#[derive(Clone, Copy, Debug)]
+struct BuildBudget {
+    deadline: Instant,
+    max_unfold_iters: usize,
+    max_thicken_iters: usize,
+    max_stalled_iters: usize,
+    max_tiny_step_iters: usize,
+    max_samples_per_edge: usize,
+    max_total_thickening: f64,
+}
+
+impl BuildBudget {
+    fn default_now() -> Self {
+        Self::with_duration(BUILD_TIME_BUDGET)
+    }
+
+    fn with_duration(duration: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + duration,
+            max_unfold_iters: MAX_UNFOLD_ITERS,
+            max_thicken_iters: MAX_THICKEN_ITERS,
+            max_stalled_iters: MAX_THICKEN_STALLED_ITERS,
+            max_tiny_step_iters: MAX_THICKEN_TINY_STEP_ITERS,
+            max_samples_per_edge: MAX_SAMPLES_PER_EDGE,
+            max_total_thickening: MAX_TOTAL_THICKENING_MM,
+        }
+    }
+
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
 }
 
 fn smoothstep(t: f64) -> f64 {
@@ -648,10 +704,20 @@ type AngleLoop = Vec<(f64, u32)>;
 /// clearance, instead of a thin crown. Returns the loop, which has one vertex
 /// per kept margin edge (one per margin vertex when nothing inverts), and its
 /// angle-sorted vertex indices.
+#[cfg(test)]
 fn offset_margin(
     margin: &[DVec3],
     polar: Polar,
     thickness: f64,
+) -> Result<(Vec<DVec3>, AngleLoop), DesignError> {
+    offset_margin_with_budget(margin, polar, thickness, &BuildBudget::default_now())
+}
+
+fn offset_margin_with_budget(
+    margin: &[DVec3],
+    polar: Polar,
+    thickness: f64,
+    budget: &BuildBudget,
 ) -> Result<(Vec<DVec3>, AngleLoop), DesignError> {
     let flat = |p: DVec3| {
         let d = p - polar.origin;
@@ -688,7 +754,14 @@ fn offset_margin(
             .then(|| start_a + direction_a * ((start_b - start_a).perp_dot(direction_b) / cross))
     };
     let mut kept: Vec<usize> = (0..n).collect();
-    let offset2d = loop {
+    let max_drops = n.saturating_sub(2);
+    let mut offset2d = None;
+    for _ in 0..=max_drops {
+        if budget.expired() {
+            return Err(DesignError::CrownBuildBudget {
+                stage: "margin offset",
+            });
+        }
         let m = kept.len();
         if m < 3 {
             return Err(reject());
@@ -707,12 +780,19 @@ fn offset_margin(
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap();
+        if !along.is_finite() {
+            return Err(reject());
+        }
         if along > 0.0 {
-            break corners;
+            offset2d = Some(corners);
+            break;
         }
         kept.remove(worst);
         // The joined run must stay a bend smaller than the ledge.
         let m = kept.len();
+        if m < 3 {
+            return Err(reject());
+        }
         let k = worst % m;
         let (a, b) = (kept[(k + m - 1) % m], kept[k]);
         let run: f64 = (1..(b + n - a) % n)
@@ -721,7 +801,8 @@ fn offset_margin(
         if run > 2.0 * thickness {
             return Err(reject());
         }
-    };
+    }
+    let offset2d = offset2d.ok_or_else(reject)?;
     // The 3D loop keeps the axial coordinate of the margin vertex it offsets
     // (the mean over a joined run); only the perpendicular component moves.
     let m = kept.len();
@@ -948,6 +1029,24 @@ pub fn build_crown(
     placement: CrownPlacement,
     params: &CrownParams,
 ) -> Result<Crown, DesignError> {
+    build_crown_with_budget(
+        inner,
+        template,
+        cervical,
+        placement,
+        params,
+        &BuildBudget::default_now(),
+    )
+}
+
+fn build_crown_with_budget(
+    inner: &InnerSurface,
+    template: &TriMesh,
+    cervical: &[u32],
+    placement: CrownPlacement,
+    params: &CrownParams,
+    budget: &BuildBudget,
+) -> Result<Crown, DesignError> {
     validate_surface(template, cervical)?;
     let inner_edges = validate_surface(&inner.mesh, &inner.boundary)?;
     if [
@@ -1011,7 +1110,8 @@ pub fn build_crown(
         .map(|p| p.dot(pz))
         .fold(f64::INFINITY, f64::min);
     let bvh = Bvh::build(&inner.mesh);
-    let (offset, offset_angles) = offset_margin(&margin, polar, params.margin_thickness)?;
+    let (offset, offset_angles) =
+        offset_margin_with_budget(&margin, polar, params.margin_thickness, budget)?;
     let center = centroid(template, cervical).unwrap();
     let mut outer = template.clone();
     for p in &mut outer.positions {
@@ -1153,7 +1253,7 @@ pub fn build_crown(
                 .map(|i| outer.triangle_cross(i))
                 .collect();
             if best_bad > 0 {
-                unfold_band(&mut outer, &fitted_ref, &band_locks, polar)?;
+                unfold_band(&mut outer, &fitted_ref, &band_locks, polar, budget)?;
             }
         }
         reference = (0..outer.triangles.len())
@@ -1163,7 +1263,7 @@ pub fn build_crown(
     }
     check_faces(&outer, &reference, polar)?;
     let before = outer.clone();
-    let report = thicken(
+    let report = thicken_with_budget(
         &mut outer,
         &locked,
         inner,
@@ -1171,6 +1271,7 @@ pub fn build_crown(
         &margin,
         (polar, &reference),
         params,
+        budget,
     )?;
     check_faces(&outer, &reference, polar)?;
     let outer_edges = validate_surface(
@@ -1239,6 +1340,7 @@ fn unfold_band(
     reference: &[DVec3],
     locked: &[bool],
     polar: Polar,
+    budget: &BuildBudget,
 ) -> Result<(), DesignError> {
     let initial = mesh.positions.clone();
     let pole = polar.origin - polar.z * 0.01;
@@ -1256,8 +1358,33 @@ fn unfold_band(
                 && normal.dot((a + b + c) / 3.0 - pole) > 0.0
         })
         .collect();
-    for _ in 0..4096 {
-        for (f, &normal) in reference.iter().enumerate() {
+    // Faces with all three vertices locked never move: certify them once and
+    // restrict unfolding iterations to triangles with at least one free vertex.
+    let mut free_faces = Vec::with_capacity(reference.len());
+    for (f, &n) in reference.iter().enumerate() {
+        if mesh.triangles[f].iter().all(|&v| locked[v as usize]) {
+            let cross = mesh.triangle_cross(f);
+            let [a, b, c] = mesh.triangle(f);
+            if !cross.is_finite()
+                || cross.length_squared() < 1e-24
+                || (valid_ref[f] && cross.dot(n) <= 0.0)
+                || cross.dot((a + b + c) / 3.0 - pole) <= 0.0
+            {
+                return Err(DesignError::CrownIntersection);
+            }
+        } else {
+            free_faces.push(f);
+        }
+    }
+    for _ in 0..budget.max_unfold_iters {
+        if budget.expired() {
+            return Err(DesignError::CrownBuildBudget {
+                stage: "cervical unfolding",
+            });
+        }
+        let mut max_step = 0.0_f64;
+        for &f in &free_faces {
+            let normal = reference[f];
             for radial in [false, true] {
                 if !radial && !valid_ref[f] {
                     continue;
@@ -1293,19 +1420,26 @@ fn unfold_band(
                     gradients[k] = gradient;
                 }
                 let norm: f64 = gradients.iter().map(|g| g.length_squared()).sum();
-                if norm < 1e-24 {
+                if !norm.is_finite() || norm < 1e-24 {
                     return Err(DesignError::CrownIntersection);
                 }
                 for k in 0..3 {
                     let v = tri[k] as usize;
-                    mesh.positions[v] += gradients[k] * (0.8 * (target - value) / norm);
-                    if mesh.positions[v].distance(initial[v]) > 0.5 {
+                    let delta = gradients[k] * (0.8 * (target - value) / norm);
+                    if !delta.is_finite() {
+                        return Err(DesignError::CrownIntersection);
+                    }
+                    max_step = max_step.max(delta.length());
+                    mesh.positions[v] += delta;
+                    let moved = mesh.positions[v].distance(initial[v]);
+                    if !moved.is_finite() || moved > 0.5 {
                         return Err(DesignError::CrownIntersection);
                     }
                 }
             }
         }
-        let all_ok = reference.iter().enumerate().all(|(f, &n)| {
+        let all_ok = free_faces.iter().all(|&f| {
+            let n = reference[f];
             let cross = mesh.triangle_cross(f);
             let [a, b, c] = mesh.triangle(f);
             cross.is_finite()
@@ -1316,8 +1450,13 @@ fn unfold_band(
         if all_ok {
             return Ok(());
         }
+        if max_step <= 1e-15 {
+            return Err(DesignError::CrownIntersection);
+        }
     }
-    Err(DesignError::CrownIntersection)
+    Err(DesignError::CrownBuildBudget {
+        stage: "cervical unfolding",
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1417,6 +1556,7 @@ fn face_samples(p: [DVec3; 3]) -> impl Iterator<Item = [f64; 3]> {
     }))
 }
 
+#[cfg(test)]
 fn thicken(
     outer: &mut TriMesh,
     locked: &[bool],
@@ -1426,12 +1566,50 @@ fn thicken(
     geometry: (Polar, &[DVec3]),
     params: &CrownParams,
 ) -> Result<CrownReport, DesignError> {
+    thicken_with_budget(
+        outer,
+        locked,
+        inner,
+        bvh,
+        margin,
+        geometry,
+        params,
+        &BuildBudget::default_now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn thicken_with_budget(
+    outer: &mut TriMesh,
+    locked: &[bool],
+    inner: &InnerSurface,
+    bvh: &Bvh,
+    margin: &[DVec3],
+    geometry: (Polar, &[DVec3]),
+    params: &CrownParams,
+    budget: &BuildBudget,
+) -> Result<CrownReport, DesignError> {
     let (polar, reference) = geometry;
     let initial = outer.positions.clone();
     let mut result = Err(DesignError::CrownIntersection);
     // Normal directions help thin blades; radial rays remain the robust
-    // alternative on concave/scalloped caps. Both attempts obey the same guard.
+    // alternative on concave/scalloped caps. Split the remaining wall-clock
+    // budget so a slow normal-direction pass cannot starve the radial retry.
     for radial_only in [false, true] {
+        let now = Instant::now();
+        if now >= budget.deadline {
+            return Err(DesignError::CrownBuildBudget {
+                stage: "thickness correction",
+            });
+        }
+        let pass_budget = BuildBudget {
+            deadline: if !radial_only {
+                now + budget.deadline.saturating_duration_since(now) / 2
+            } else {
+                budget.deadline
+            },
+            ..*budget
+        };
         outer.positions.clone_from(&initial);
         result = thicken_pass(
             outer,
@@ -1441,6 +1619,7 @@ fn thicken(
             margin,
             (polar, reference, radial_only),
             params,
+            &pass_budget,
         );
         if result.is_ok() {
             break;
@@ -1449,6 +1628,7 @@ fn thicken(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn thicken_pass(
     outer: &mut TriMesh,
     locked: &[bool],
@@ -1457,8 +1637,15 @@ fn thicken_pass(
     margin: &[DVec3],
     geometry: (Polar, &[DVec3], bool),
     params: &CrownParams,
+    budget: &BuildBudget,
 ) -> Result<CrownReport, DesignError> {
     let (polar, reference, radial_only) = geometry;
+    let start_positions = outer.positions.clone();
+    let (margin_lo, margin_hi) = margin.iter().fold(
+        (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+        |(lo, hi), &p| (lo.min(p), hi.max(p)),
+    );
+    let ramp_sq = params.thickness_ramp * params.thickness_ramp;
     let adjacency = outer.vertex_adjacency();
     let initial_normals = outer.vertex_normals();
     // Use the initial normals at grazing rays (thin incisors), blending to
@@ -1485,7 +1672,15 @@ fn thicken_pass(
     // closest contact and inside status depend only on position, not normals.
     let mut vertex_queries = vec![None; outer.positions.len()];
     let mut worst = f64::INFINITY;
-    for _ in 0..160 {
+    let mut best_worst = f64::INFINITY;
+    let mut stalled_iters = 0usize;
+    let mut tiny_step_iters = 0usize;
+    for _ in 0..budget.max_thicken_iters {
+        if budget.expired() {
+            return Err(DesignError::CrownBuildBudget {
+                stage: "thickness correction",
+            });
+        }
         let normals = outer.vertex_normals();
         vertex_queries
             .par_iter_mut()
@@ -1504,11 +1699,24 @@ fn thicken_pass(
             .triangles
             .par_iter()
             .enumerate()
-            .map(|(f, tri)| {
+            .map(|(f, tri)| -> Result<([f64; 3], f64, f64), DesignError> {
                 if !active[f] {
-                    return ([0.0; 3], cached[f].0, cached[f].1);
+                    return Ok(([0.0; 3], cached[f].0, cached[f].1));
+                }
+                if budget.expired() {
+                    return Err(DesignError::CrownBuildBudget {
+                        stage: "thickness correction",
+                    });
                 }
                 let p = tri.map(|v| outer.positions[v as usize]);
+                let edge = (0..3)
+                    .map(|i| p[i].distance(p[(i + 1) % 3]))
+                    .fold(0.0, f64::max);
+                if !edge.is_finite() || (edge / 0.1).ceil() > budget.max_samples_per_edge as f64 {
+                    return Err(DesignError::CrownBuildBudget {
+                        stage: "thickness correction",
+                    });
+                }
                 let n = tri.map(|v| normals[v as usize]);
                 let mut moves = [0.0_f64; 3];
                 let mut deficit: f64 = 0.0;
@@ -1534,7 +1742,15 @@ fn thicken_pass(
                         (hit, inside)
                     };
                     let distance = if inside { -hit.distance } else { hit.distance };
-                    let required = params.required_thickness(hit.point, normal, polar.z, margin);
+                    let outside = (margin_lo - hit.point)
+                        .max(hit.point - margin_hi)
+                        .max(DVec3::ZERO);
+                    let required = if outside.length_squared() >= ramp_sq {
+                        let facing = smoothstep((normal.dot(polar.z) * 2.0).clamp(0.0, 1.0));
+                        params.min_wall + (params.min_occlusal - params.min_wall) * facing
+                    } else {
+                        params.required_thickness(hit.point, normal, polar.z, margin)
+                    };
                     minimum = minimum.min(distance);
                     let missing = required - distance;
                     deficit = deficit.max(missing);
@@ -1575,9 +1791,9 @@ fn thicken_pass(
                         moves[i] = moves[i].max(step);
                     }
                 }
-                (moves, deficit, minimum)
+                Ok((moves, deficit, minimum))
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         for (cache, correction) in cached.iter_mut().zip(&corrections) {
             *cache = (correction.1, correction.2);
         }
@@ -1591,6 +1807,15 @@ fn thicken_pass(
                 thickened_area: 0.0,
                 max_thickening: 0.0,
             });
+        }
+        if worst < best_worst - 1e-5 {
+            best_worst = worst;
+            stalled_iters = 0;
+        } else {
+            stalled_iters += 1;
+            if stalled_iters >= budget.max_stalled_iters {
+                return Err(DesignError::CrownThickness { deficit: worst });
+            }
         }
         let mut moves = vec![0.0_f64; outer.positions.len()];
         for (tri, correction) in outer.triangles.iter().zip(corrections) {
@@ -1620,6 +1845,11 @@ fn thicken_pass(
         let mut steps = smooth;
         let mut accepted = false;
         for _ in 0..32 {
+            if budget.expired() {
+                return Err(DesignError::CrownBuildBudget {
+                    stage: "thickness correction",
+                });
+            }
             for i in 0..previous.len() {
                 outer.positions[i] = if steps[i] == 0.0 {
                     previous[i] // Retain even signed-zero bits outside the correction support.
@@ -1650,6 +1880,26 @@ fn thicken_pass(
         }
         if !accepted {
             return Err(DesignError::CrownIntersection);
+        }
+        let max_total = outer
+            .positions
+            .iter()
+            .zip(&start_positions)
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0_f64, f64::max);
+        if !max_total.is_finite() || max_total > budget.max_total_thickening {
+            return Err(DesignError::CrownBuildBudget {
+                stage: "thickness correction",
+            });
+        }
+        let max_applied_step = steps.iter().copied().fold(0.0_f64, f64::max);
+        if max_applied_step < 1e-6 {
+            tiny_step_iters += 1;
+            if tiny_step_iters >= budget.max_tiny_step_iters {
+                return Err(DesignError::CrownThickness { deficit: worst });
+            }
+        } else {
+            tiny_step_iters = 0;
         }
     }
     Err(DesignError::CrownThickness { deficit: worst })
@@ -1700,7 +1950,10 @@ fn check_crossings(
 fn stitch(mesh: &mut TriMesh, inner: &[(f64, u32)], outer: &[(f64, u32)], offset: u32) {
     let (mut i, mut j) = (0, 0);
     // Both loops sorted from the same angular origin. Unwrap the final edge.
-    while i < inner.len() || j < outer.len() {
+    for _ in 0..inner.len() + outer.len() {
+        if i >= inner.len() && j >= outer.len() {
+            break;
+        }
         let a = inner[i % inner.len()].1;
         let b = outer[j % outer.len()].1 + offset;
         let next_i = if i < inner.len() {
@@ -1713,7 +1966,7 @@ fn stitch(mesh: &mut TriMesh, inner: &[(f64, u32)], outer: &[(f64, u32)], offset
         } else {
             f64::INFINITY
         };
-        if next_i <= next_j {
+        if i < inner.len() && (j >= outer.len() || next_i <= next_j) {
             let c = inner[(i + 1) % inner.len()].1;
             mesh.triangles.push([a, c, b]);
             i += 1;
@@ -2660,6 +2913,192 @@ mod tests {
 
         let crown = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
         verify(&crown, &inner, &die, &params);
+    }
+
+    #[test]
+    fn build_crown_respects_time_and_sample_budgets() {
+        let inner = small_inner();
+        let (template, cervical) = crown_template(4.0, 5.0, 16, 4).unwrap();
+        let placement = auto_placement(&inner, &template, &cervical, DVec3::Z, None);
+        let params = CrownParams::default();
+
+        let expired = BuildBudget::with_duration(Duration::ZERO);
+        let err =
+            build_crown_with_budget(&inner, &template, &cervical, placement, &params, &expired)
+                .unwrap_err();
+        assert!(
+            matches!(err, DesignError::CrownBuildBudget { .. }),
+            "expected CrownBuildBudget, got {err:?}"
+        );
+
+        let tight_samples = BuildBudget {
+            max_samples_per_edge: 4,
+            ..BuildBudget::default_now()
+        };
+        let err = build_crown_with_budget(
+            &inner,
+            &template,
+            &cervical,
+            placement,
+            &params,
+            &tight_samples,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            DesignError::CrownBuildBudget {
+                stage: "thickness correction"
+            }
+        );
+    }
+
+    #[test]
+    fn runaway_thickness_correction_returns_within_bound() {
+        // Synthetic case that triggers non-converging thickness marching: an
+        // unreachable wall thickness right above the locked cervical ring
+        // pushes free vertices outward every iteration without closing the
+        // deficit near the boundary. Without displacement/sample bounds this
+        // stretches cervical triangles and causes quadratic sample blow-up.
+        let mut inner = small_inner();
+        for p in &mut inner.mesh.positions {
+            *p *= 0.25;
+        }
+        let (template, cervical) = crown_template(1.0, 1.2, 16, 4).unwrap();
+        let placement = auto_placement(&inner, &template, &cervical, DVec3::Z, None);
+        let impossible = CrownParams {
+            margin_thickness: 0.08,
+            min_wall: 25.0,
+            min_occlusal: 25.0,
+            thickness_ramp: 0.05,
+        };
+        // Public build_crown must terminate on the default bounds instead of spinning.
+        let err = build_crown(&inner, &template, &cervical, placement, &impossible).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DesignError::CrownBuildBudget {
+                    stage: "thickness correction"
+                } | DesignError::CrownThickness { .. }
+                    | DesignError::CrownIntersection
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // Tight displacement and iteration bounds return their specific errors deterministically.
+        let tight_disp = BuildBudget {
+            max_total_thickening: 0.5,
+            ..BuildBudget::default_now()
+        };
+        let err = build_crown_with_budget(
+            &inner,
+            &template,
+            &cervical,
+            placement,
+            &impossible,
+            &tight_disp,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            DesignError::CrownBuildBudget {
+                stage: "thickness correction"
+            }
+        );
+
+        let tight_iters = BuildBudget {
+            max_thicken_iters: 2,
+            ..BuildBudget::default_now()
+        };
+        let err = build_crown_with_budget(
+            &inner,
+            &template,
+            &cervical,
+            placement,
+            &impossible,
+            &tight_iters,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DesignError::CrownThickness { .. }),
+            "expected CrownThickness, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn unfold_band_stops_on_degenerate_and_budget_limits() {
+        let polar = Polar {
+            origin: DVec3::ZERO,
+            x: DVec3::X,
+            y: DVec3::Y,
+            z: DVec3::Z,
+        };
+        // A zero-area triangle has value == target == 0.0 on the radial test,
+        // so no vertex moves; must exit immediately rather than spinning.
+        let mut degenerate = TriMesh::new(
+            vec![
+                DVec3::new(1.0, 0.0, 1.0),
+                DVec3::new(1.0, 0.0, 1.0),
+                DVec3::new(0.0, 1.0, 1.0),
+            ],
+            vec![[0, 1, 2]],
+        );
+        let err = unfold_band(
+            &mut degenerate,
+            &[DVec3::ZERO],
+            &[true, true, false],
+            polar,
+            &BuildBudget::default_now(),
+        )
+        .unwrap_err();
+        assert_eq!(err, DesignError::CrownIntersection);
+
+        // Two oppositely wound triangles sharing one free vertex oscillate
+        // forever inside the 0.5 mm move radius unless stopped by the budget.
+        let mut opposing = TriMesh::new(
+            vec![
+                DVec3::new(0.0, 0.0, 1.0),
+                DVec3::new(1.0, 0.0, 1.0),
+                DVec3::new(0.0, 1.0, 1.0),
+                DVec3::new(0.2, 0.5, 1.0),
+            ],
+            vec![[0, 2, 3], [0, 3, 2]],
+        );
+        let opposing_ref = vec![DVec3::Z, DVec3::Z];
+        let opposing_locked = vec![true, true, true, false];
+        let tight = BuildBudget {
+            max_unfold_iters: 8,
+            ..BuildBudget::default_now()
+        };
+        let err = unfold_band(
+            &mut opposing,
+            &opposing_ref,
+            &opposing_locked,
+            polar,
+            &tight,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            DesignError::CrownBuildBudget {
+                stage: "cervical unfolding"
+            }
+        );
+
+        let expired = BuildBudget::with_duration(Duration::ZERO);
+        let err = unfold_band(
+            &mut opposing,
+            &opposing_ref,
+            &opposing_locked,
+            polar,
+            &expired,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            DesignError::CrownBuildBudget {
+                stage: "cervical unfolding"
+            }
+        );
     }
 
     #[test]
