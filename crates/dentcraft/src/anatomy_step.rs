@@ -595,6 +595,11 @@ impl AnatomyStep {
         self.library.label()
     }
 
+    /// Loaded user tooth library, if one was configured.
+    pub fn tooth_library(&self) -> Option<Arc<ToothLibrary>> {
+        self.library.library.clone()
+    }
+
     /// Whether a tooth's first crown was built since the last call, so the view can take it in.
     pub fn take_new_crown(&mut self) -> bool {
         std::mem::take(&mut self.new_crown)

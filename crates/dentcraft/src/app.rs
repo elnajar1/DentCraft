@@ -850,12 +850,56 @@ impl DentCraftApp {
                 self.export.simplify = on;
                 return;
             }
+            StepAction::SetAxisZ(on) => {
+                self.export.axis_z = on;
+                return;
+            }
             StepAction::ExportStl => {
                 if let Some(dir) = rfd::FileDialog::new()
                     .set_title("Export crowns as STL")
                     .pick_folder()
                 {
-                    self.export.start(dir, &self.case.name, &self.export_plan());
+                    self.export.start(dir, &self.case, &self.export_plan());
+                }
+                return;
+            }
+            StepAction::ExportZip => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export case as ZIP")
+                    .add_filter("ZIP archive", &["zip"])
+                    .set_file_name(export_step::zip_file_name(&self.case.name))
+                    .save_file()
+                {
+                    let path = export_step::with_zip_extension(path);
+                    self.export
+                        .start_zip(path, self.case.clone(), &self.export_plan());
+                }
+                return;
+            }
+            StepAction::ExportMultiZip => {
+                if let Some(case_files) = rfd::FileDialog::new()
+                    .set_title("Select ready cases to include in ZIP")
+                    .add_filter("DentCraft case", &[document::EXTENSION])
+                    .pick_files()
+                    && !case_files.is_empty()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("Save multi-case ZIP")
+                        .add_filter("ZIP archive", &["zip"])
+                        .set_file_name("dentcraft_cases.zip")
+                        .save_file()
+                {
+                    let path = export_step::with_zip_extension(path);
+                    let plan = self.export_plan();
+                    let open_ready = plan
+                        .iter()
+                        .any(|i| i.crown.is_some())
+                        .then(|| (self.case.clone(), plan));
+                    self.export.start_multi_zip(
+                        path,
+                        open_ready,
+                        case_files,
+                        self.anatomy.tooth_library(),
+                    );
                 }
                 return;
             }
@@ -1196,7 +1240,7 @@ impl DentCraftApp {
                 return;
             }
             let plan = self.export_plan();
-            self.export.start(dir, &self.case.name, &plan);
+            self.export.start(dir, &self.case, &plan);
         }
     }
 
