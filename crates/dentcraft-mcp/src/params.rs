@@ -244,6 +244,11 @@ pub struct MarginOutput {
     pub centroid_mm: [f64; 3],
     pub axis: Option<[f64; 3]>,
     pub points_mm: Vec<[f64; 3]>,
+    /// True when automatic detection succeeded only via a fallback pass (tapered wall
+    /// or stump-top recentering); the margin may sit above the finish line and should
+    /// be checked by a technician.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fallback_pass: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
