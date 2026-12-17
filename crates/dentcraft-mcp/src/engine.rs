@@ -31,7 +31,7 @@ use crate::state::{LoadedScan, OpenCaseState, ThicknessOverrides};
 /// Holds the active case session, if one has been opened.
 #[derive(Default)]
 pub struct Engine {
-    pub open: Option<OpenCaseState>,
+    pub(crate) open: Option<OpenCaseState>,
 }
 
 impl Engine {
@@ -78,10 +78,13 @@ impl Engine {
             }
         }
 
-        let library_path = args
-            .tooth_library
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("DENTCRAFT_TOOTH_LIBRARY").map(PathBuf::from));
+        let library_path = match args.tooth_library.as_deref() {
+            Some("") => None,
+            Some(dir) => Some(PathBuf::from(dir)),
+            None => std::env::var_os("DENTCRAFT_TOOTH_LIBRARY")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+        };
         let library = match &library_path {
             Some(dir) => match ToothLibrary::load(dir) {
                 Ok(lib) => Some(lib),
@@ -189,8 +192,8 @@ impl Engine {
             .get_mut(&role)
             .ok_or_else(|| format!("no {} scan loaded for tooth {tooth}", scan_role_name(role)))?;
         let tracer = scan.tracer()?;
-        let margin = tracer.propose(seed, axis).map_err(|e| e.to_string())?;
-        let output = margin_output(tooth, "detect", &margin, Some(axis));
+        let (margin, pass) = tracer.propose_pass(seed, axis).map_err(|e| e.to_string())?;
+        let output = margin_output(tooth, "detect", &margin, Some(axis), pass > 0);
 
         state.case.design.teeth.entry(tooth).or_default().margin = Some(margin.points.clone());
         let entry = state.teeth.entry(tooth).or_default();
@@ -208,6 +211,48 @@ impl Engine {
                 .insertion_axis = None;
         }
         Ok(output)
+    }
+
+    /// Automatically picks the occlusal-most finite vertex on the tooth's arch scan along
+    /// the estimated occlusal axis and runs [`Self::detect_margin`].
+    pub fn auto_detect_margin(&mut self, tooth: u8) -> Result<MarginOutput, String> {
+        let (seed_mm, axis) = {
+            let state = self.require_case()?;
+            let fdi = parse_fdi(tooth)?;
+            ensure_unit_exists(&state.case, fdi)?;
+            let role = arch_role(fdi);
+            let axis = estimate_occlusal_axis(state, role, fdi)?;
+            let scan = state.scans.get(&role).ok_or_else(|| {
+                format!("no {} scan loaded for tooth {fdi}", scan_role_name(role))
+            })?;
+            if scan.mesh.triangle_count() == 0 {
+                return Err(format!(
+                    "{} scan '{}' contains no triangles",
+                    scan_role_name(role),
+                    scan.path.display()
+                ));
+            }
+            let top = scan
+                .mesh
+                .positions
+                .iter()
+                .copied()
+                .filter(|p| p.is_finite())
+                .max_by(|a, b| a.dot(axis).total_cmp(&b.dot(axis)))
+                .ok_or_else(|| {
+                    format!(
+                        "{} scan '{}' has no finite vertices",
+                        scan_role_name(role),
+                        scan.path.display()
+                    )
+                })?;
+            (top.to_array(), axis.to_array())
+        };
+        self.detect_margin(DetectMarginArgs {
+            tooth,
+            seed_mm,
+            axis: Some(axis),
+        })
     }
 
     pub fn set_margin_points(&mut self, args: SetMarginPointsArgs) -> Result<MarginOutput, String> {
@@ -258,7 +303,7 @@ impl Engine {
         } else {
             tracer.follow(&points).map_err(|e| e.to_string())?
         };
-        let output = margin_output(tooth, mode, &margin, None);
+        let output = margin_output(tooth, mode, &margin, None, false);
 
         state.case.design.teeth.entry(tooth).or_default().margin = Some(margin.points.clone());
         let entry = state.teeth.entry(tooth).or_default();
@@ -1483,7 +1528,13 @@ fn build_tooth_crown(
     Ok((built, "parametric"))
 }
 
-fn margin_output(tooth: Fdi, mode: &str, margin: &Margin, axis: Option<DVec3>) -> MarginOutput {
+fn margin_output(
+    tooth: Fdi,
+    mode: &str,
+    margin: &Margin,
+    axis: Option<DVec3>,
+    fallback_pass: bool,
+) -> MarginOutput {
     let n = margin.points.len();
     let perimeter_mm = if n >= 2 {
         margin
@@ -1510,6 +1561,7 @@ fn margin_output(tooth: Fdi, mode: &str, margin: &Margin, axis: Option<DVec3>) -
         centroid_mm: centroid.to_array(),
         axis: axis.map(|a| a.to_array()),
         points_mm: margin.points.iter().map(|p| p.to_array()).collect(),
+        fallback_pass,
     }
 }
 
@@ -1760,16 +1812,17 @@ mod tests {
             vertices: vec![],
             points: vec![],
         };
-        let out_empty = margin_output(t36, "detect", &empty, None);
+        let out_empty = margin_output(t36, "detect", &empty, None, false);
         assert_eq!(out_empty.point_count, 0);
         assert_eq!(out_empty.perimeter_mm, 0.0);
         assert_eq!(out_empty.centroid_mm, [0.0, 0.0, 0.0]);
+        assert!(!out_empty.fallback_pass);
 
         let single = Margin {
             vertices: vec![0],
             points: vec![DVec3::new(1.0, 2.0, 3.0)],
         };
-        let out_single = margin_output(t36, "trace", &single, None);
+        let out_single = margin_output(t36, "trace", &single, None, false);
         assert_eq!(out_single.point_count, 1);
         assert_eq!(out_single.perimeter_mm, 0.0);
         assert_eq!(out_single.centroid_mm, [1.0, 2.0, 3.0]);
@@ -1778,11 +1831,12 @@ mod tests {
             vertices: vec![0, 0, 0],
             points: vec![DVec3::new(4.0, 5.0, 6.0); 3],
         };
-        let out_dup = margin_output(t36, "follow", &dup, Some(DVec3::Z));
+        let out_dup = margin_output(t36, "follow", &dup, Some(DVec3::Z), true);
         assert_eq!(out_dup.point_count, 3);
         assert_eq!(out_dup.perimeter_mm, 0.0);
         assert_eq!(out_dup.centroid_mm, [4.0, 5.0, 6.0]);
         assert_eq!(out_dup.axis, Some([0.0, 0.0, 1.0]));
+        assert!(out_dup.fallback_pass);
 
         let square = Margin {
             vertices: vec![0, 1, 2, 3],
@@ -1793,7 +1847,7 @@ mod tests {
                 DVec3::new(0.0, 2.0, 0.0),
             ],
         };
-        let out_sq = margin_output(t36, "follow", &square, None);
+        let out_sq = margin_output(t36, "follow", &square, None, false);
         assert!((out_sq.perimeter_mm - 8.0).abs() < 1e-9);
         assert_eq!(out_sq.centroid_mm, [1.0, 1.0, 0.0]);
     }
