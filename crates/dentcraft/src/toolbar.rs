@@ -18,6 +18,7 @@ use crate::contacts_step::CONTACTS;
 use crate::inner_step::INNER;
 use crate::margin_step::MARGIN;
 use crate::orient_step::ORIENT;
+use crate::sculpt_step::SCULPT;
 use crate::theme::{RADIUS_LG, RADIUS_MD, RADIUS_SM, SIZE_BODY, SIZE_HEADING, SIZE_SMALL};
 use crate::tools::MEASURE;
 use crate::widgets::{self, Icon, paint_icon};
@@ -100,6 +101,8 @@ pub enum Command {
     Anatomy,
     /// Open the Occlusion & contacts step, or leave its tool.
     Contacts,
+    /// Open the Sculpt step, or leave its tool.
+    Sculpt,
     /// Open the Finish & export step.
     Export,
 }
@@ -404,6 +407,15 @@ impl ToolbarView<'_> {
                 "Adapt the crown to its neighbours and the antagonist",
                 "The case has no Occlusion & contacts step",
             ),
+            (
+                Command::Sculpt,
+                Icon::Sculpt,
+                "Sculpt",
+                StepId::Sculpt,
+                SCULPT,
+                "Refine the crown shape with freeform sculpt brushes",
+                "The case has no Sculpt step",
+            ),
         ];
         for (cmd, icon, label, id, tool, tip, missing) in tools {
             let on = self.active_tool == Some(tool);
@@ -510,7 +522,8 @@ fn step_icon(id: StepId) -> Icon {
         StepId::Margin => Icon::Margin,
         StepId::InsertionAxis => Icon::Axis,
         StepId::InnerSurface => Icon::Inner,
-        StepId::Anatomy | StepId::PonticBase | StepId::Sculpt => Icon::Anatomy,
+        StepId::Anatomy | StepId::PonticBase => Icon::Anatomy,
+        StepId::Sculpt => Icon::Sculpt,
         StepId::Occlusion | StepId::Connectors => Icon::Contacts,
         StepId::Thickness => Icon::Inner,
         StepId::Finish => Icon::Export,

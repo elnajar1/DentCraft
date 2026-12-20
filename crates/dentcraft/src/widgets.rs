@@ -113,6 +113,8 @@ pub enum Icon {
     Anatomy,
     /// Two crowns side by side with a contact mark between them, for the contacts step.
     Contacts,
+    /// A crown with a sculpting brush tip, for the sculpt step.
+    Sculpt,
     /// Arrow rising out of a tray, for writing files out.
     Export,
     /// Arrow curving back to the left.

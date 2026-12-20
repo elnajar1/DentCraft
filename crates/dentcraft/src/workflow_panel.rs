@@ -16,6 +16,7 @@ use crate::contacts_step::{
 use crate::export_step::{ExportCard, format_bytes};
 use crate::i18n::tr;
 use crate::inner_step::InnerParam;
+use crate::sculpt_step::{RADIUS_RANGE, STRENGTH_RANGE, SculptCard, SculptMode};
 use crate::theme::{Palette, RADIUS_SM, SIZE_SMALL};
 use crate::widgets::{self, Icon, paint_icon, small_button};
 
@@ -90,6 +91,26 @@ pub enum StepAction {
     /// Adapt the current tooth's crown to its neighbours and antagonist.
     AdaptContacts,
     MapReference(crate::contacts_step::MapReference),
+    /// Select the active sculpt brush or mask-painting mode.
+    SetSculptMode(SculptMode),
+    /// Set the sculpt brush radius in millimetres.
+    SetSculptRadius(f64),
+    /// Set the sculpt brush strength.
+    SetSculptStrength(f64),
+    /// Select the sculpt brush falloff curve.
+    SetSculptFalloff(dentcraft_design::FalloffCurve),
+    /// Toggle whether painted mask regions are protected from sculpt brushes.
+    SetSculptProtect(bool),
+    /// Clear the painted protection mask on the current tooth.
+    ClearSculptMask,
+    /// Invert the painted protection mask on the current tooth's free outer surface.
+    InvertSculptMask,
+    /// Undo the last sculpt stroke on the current tooth.
+    SculptUndo,
+    /// Redo the last undone sculpt stroke on the current tooth.
+    SculptRedo,
+    /// Restore the current tooth's unsculpted crown (as one undoable step).
+    ResetSculpt,
     /// Simplify the crowns before writing them (or not).
     SetSimplify(bool),
     /// Pick a folder and write every ready crown into it as STL.
@@ -262,6 +283,8 @@ pub struct WorkflowView<'a> {
     pub anatomy: Option<AnatomyCard>,
     /// The Occlusion & contacts step's card, when that step is active.
     pub contacts: Option<ContactsCard>,
+    /// The Sculpt step's card, when that step is active.
+    pub sculpt: Option<SculptCard>,
     /// The Finish & export step's card, when that step is active.
     pub export: Option<ExportCard>,
     /// Live stage label when one-click "Design with defaults" is running (`GEd`).
@@ -409,6 +432,7 @@ fn has_tooth_tools(id: StepId) -> bool {
             | StepId::InnerSurface
             | StepId::Anatomy
             | StepId::Occlusion
+            | StepId::Sculpt
     )
 }
 
@@ -597,6 +621,14 @@ fn active_card(
             .iter()
             .position(|s| s.id == StepId::Anatomy && s.teeth.contains(&card.tooth));
         if let Some(a) = contacts_section(ui, card, anatomy_step, p) {
+            action = Some(a);
+        }
+    } else if let Some(card) = view.sculpt.as_ref().filter(|_| id == StepId::Sculpt) {
+        let anatomy_step = session
+            .steps()
+            .iter()
+            .position(|s| s.id == StepId::Anatomy && s.teeth.contains(&card.tooth));
+        if let Some(a) = sculpt_section(ui, card, anatomy_step, p) {
             action = Some(a);
         }
     } else if let Some(card) = view.export.as_ref().filter(|_| id == StepId::Finish) {
@@ -1358,6 +1390,244 @@ fn contacts_section(
     action
 }
 
+/// The Sculpt step's card: brush selector, size/strength sliders, falloff curve preview,
+/// painted-area protection toggle and per-stroke undo/redo/reset controls.
+fn sculpt_section(
+    ui: &mut Ui,
+    card: &SculptCard,
+    anatomy_step: Option<usize>,
+    p: &Palette,
+) -> Option<StepAction> {
+    let mut action = None;
+    egui::Frame::new()
+        .fill(p.panel)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Tooth {}", card.tooth))
+                        .strong()
+                        .color(p.text),
+                );
+                if let Some(busy) = card.busy {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(busy).size(SIZE_SMALL).color(p.text_dim));
+                        ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                    });
+                } else if card.stroke_count > 0 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let s = if card.stroke_count == 1 { "" } else { "s" };
+                        ui.label(
+                            RichText::new(format!("{} stroke{s}", card.stroke_count))
+                                .size(SIZE_SMALL)
+                                .color(p.text_dim),
+                        );
+                    });
+                }
+            });
+            if !card.has_crown {
+                ui.label(
+                    RichText::new("This tooth has no crown yet.")
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
+                if let Some(index) = anatomy_step
+                    && small_button(ui, "Anatomy step", true, true).clicked()
+                {
+                    action = Some(StepAction::Tooth(index, card.tooth));
+                }
+                return;
+            }
+
+            ui.label(RichText::new("Brush").size(SIZE_SMALL).color(p.text_dim));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for mode in SculptMode::ALL {
+                    let selected = card.mode == mode;
+                    if small_button(ui, mode.label(), true, selected)
+                        .on_hover_text(mode.tooltip())
+                        .clicked()
+                    {
+                        action = Some(StepAction::SetSculptMode(mode));
+                    }
+                }
+            });
+
+            ui.spacing_mut().slider_width = (ui.available_width() - 138.0).max(60.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Size").size(SIZE_SMALL).color(p.text_dim));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut v = card.radius_mm;
+                    let r = ui
+                        .add(
+                            egui::Slider::new(&mut v, RADIUS_RANGE)
+                                .step_by(0.1)
+                                .fixed_decimals(1)
+                                .suffix(" mm"),
+                        )
+                        .on_hover_text("Brush radius in millimetres ([ smaller, ] larger)");
+                    if r.changed() {
+                        action = Some(StepAction::SetSculptRadius(v));
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Strength").size(SIZE_SMALL).color(p.text_dim));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut v = card.strength;
+                    let r = ui
+                        .add(
+                            egui::Slider::new(&mut v, STRENGTH_RANGE)
+                                .step_by(0.01)
+                                .fixed_decimals(2),
+                        )
+                        .on_hover_text(
+                            "Brush strength (mm per stamp for Add/Remove/Crease; blend factor for Smooth/Flatten/Grab)",
+                        );
+                    if r.changed() {
+                        action = Some(StepAction::SetSculptStrength(v));
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Falloff").size(SIZE_SMALL).color(p.text_dim));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("sculpt_falloff")
+                        .selected_text(card.falloff.label())
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for curve in dentcraft_design::FalloffCurve::ALL {
+                                if ui
+                                    .selectable_label(curve == card.falloff, curve.label())
+                                    .clicked()
+                                {
+                                    action = Some(StepAction::SetSculptFalloff(curve));
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Radial falloff curve from brush centre to edge");
+                });
+            });
+            falloff_preview(ui, card.falloff, p);
+
+            ui.separator();
+            let mut protect = card.protect_selected;
+            if ui
+                .checkbox(&mut protect, "Protect selected area")
+                .on_hover_text(
+                    "Mask painted regions from sculpt brushes (margin band and inner surface are always fixed)",
+                )
+                .changed()
+            {
+                action = Some(StepAction::SetSculptProtect(protect));
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if small_button(ui, "Clear mask", card.masked_vertices > 0, false)
+                    .on_hover_text("Remove the painted protection mask")
+                    .clicked()
+                {
+                    action = Some(StepAction::ClearSculptMask);
+                }
+                if small_button(ui, "Invert mask", true, false)
+                    .on_hover_text("Swap protected and editable regions on the outer crown")
+                    .clicked()
+                {
+                    action = Some(StepAction::InvertSculptMask);
+                }
+            });
+            if card.masked_vertices > 0 {
+                let state = if card.protect_selected {
+                    "masked"
+                } else {
+                    "unprotected"
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{} vertices painted ({state})",
+                        group_thousands(card.masked_vertices)
+                    ))
+                    .size(SIZE_SMALL)
+                    .color(p.text_dim),
+                );
+            }
+            ui.label(
+                RichText::new(
+                    "Margin band and inner surface are always fixed. Drag on the crown to sculpt; hold Shift to invert Add/Mask.",
+                )
+                .size(SIZE_SMALL)
+                .color(p.text_dim),
+            );
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let undo_tip = card
+                    .undo_label
+                    .as_deref()
+                    .map_or_else(|| "Undo stroke (Ctrl+Z)".to_owned(), |l| format!("Undo {l} (Ctrl+Z)"));
+                if small_button(ui, "Undo", card.can_undo, false)
+                    .on_hover_text(undo_tip)
+                    .clicked()
+                {
+                    action = Some(StepAction::SculptUndo);
+                }
+                let redo_tip = card
+                    .redo_label
+                    .as_deref()
+                    .map_or_else(|| "Redo stroke (Ctrl+Y)".to_owned(), |l| format!("Redo {l} (Ctrl+Y)"));
+                if small_button(ui, "Redo", card.can_redo, false)
+                    .on_hover_text(redo_tip)
+                    .clicked()
+                {
+                    action = Some(StepAction::SculptRedo);
+                }
+                if small_button(ui, "Reset", card.can_reset, false)
+                    .on_hover_text("Restore the unsculpted crown")
+                    .clicked()
+                {
+                    action = Some(StepAction::ResetSculpt);
+                }
+            });
+        });
+    action
+}
+
+/// Compact profile preview of the active brush falloff curve from centre (0) to radius (R).
+fn falloff_preview(ui: &mut Ui, curve: dentcraft_design::FalloffCurve, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(RADIUS_SM),
+        p.panel_header,
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    );
+    let inner = Rect::from_min_max(rect.min + vec2(8.0, 5.0), rect.max - vec2(8.0, 5.0));
+    let samples = 32;
+    let pts: Vec<egui::Pos2> = (0..=samples)
+        .map(|i| {
+            let u = i as f32 / samples as f32;
+            // Symmetric cross-section from -R to +R so the bell shape reads at a glance.
+            let t = (u * 2.0 - 1.0).abs() as f64;
+            let y = curve.evaluate(t) as f32;
+            egui::pos2(
+                inner.left() + inner.width() * u,
+                inner.bottom() - inner.height() * y,
+            )
+        })
+        .collect();
+    let stroke = Stroke::new(1.75, p.accent);
+    for seg in pts.windows(2) {
+        painter.line_segment([seg[0], seg[1]], stroke);
+    }
+}
+
 /// The Finish & export step's card: every unit's crown, the options and the export.
 fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAction> {
     let mut action = None;
@@ -1707,6 +1977,7 @@ mod tests {
                             inner: None,
                             anatomy: None,
                             contacts: None,
+                            sculpt: None,
                             export: None,
                             auto_design: None,
                             can_auto_design: false,

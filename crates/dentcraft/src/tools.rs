@@ -77,6 +77,17 @@ pub trait Tool {
     fn drag(&mut self, _handle: usize, _pointer: &Pointer) {}
     /// The drag of `handle` ended.
     fn drag_end(&mut self, _handle: usize, _pointer: &Pointer) {}
+    /// A primary drag started off any handle: return `true` to claim it as a surface stroke
+    /// (suppressing camera orbit). `shift` is whether the Shift modifier is held.
+    fn stroke_start(&mut self, _pointer: &Pointer, _shift: bool) -> bool {
+        false
+    }
+    /// The pointer moved while a surface stroke is active.
+    fn stroke_move(&mut self, _pointer: &Pointer, _shift: bool) {}
+    /// The active surface stroke ended (mouse button released).
+    fn stroke_end(&mut self, _pointer: &Pointer, _shift: bool) {}
+    /// Updates the current Shift modifier state (e.g. for live brush preview tinting and clicks).
+    fn set_shift(&mut self, _shift: bool) {}
     /// Escape: drop work in progress and return true, or return false to be deactivated.
     fn cancel(&mut self) -> bool {
         false
@@ -107,22 +118,25 @@ pub trait Tool {
     }
 }
 
-/// The dispatcher: holds the active tool and the handle being dragged.
+/// The dispatcher: holds the active tool, the handle being dragged and any active surface stroke.
 #[derive(Default)]
 pub struct Tools {
     active: Option<Box<dyn Tool>>,
     dragging: Option<usize>,
+    stroking: bool,
 }
 
 impl Tools {
     pub fn activate(&mut self, tool: Box<dyn Tool>) {
         self.active = Some(tool);
         self.dragging = None;
+        self.stroking = false;
     }
 
     pub fn deactivate(&mut self) {
         self.active = None;
         self.dragging = None;
+        self.stroking = false;
     }
 
     /// Name of the active tool.
@@ -133,6 +147,11 @@ impl Tools {
     /// Handle being dragged.
     pub fn dragging(&self) -> Option<usize> {
         self.dragging
+    }
+
+    /// Whether a surface stroke is in progress.
+    pub fn stroking(&self) -> bool {
+        self.stroking
     }
 
     pub fn picks_surface(&self) -> bool {
@@ -177,9 +196,41 @@ impl Tools {
         }
     }
 
+    pub fn stroke_start(&mut self, pointer: &Pointer, shift: bool) -> bool {
+        let Some(t) = &mut self.active else {
+            return false;
+        };
+        let claimed = t.stroke_start(pointer, shift);
+        self.stroking = claimed;
+        claimed
+    }
+
+    pub fn stroke_move(&mut self, pointer: &Pointer, shift: bool) {
+        if self.stroking
+            && let Some(t) = &mut self.active
+        {
+            t.stroke_move(pointer, shift);
+        }
+    }
+
+    pub fn stroke_end(&mut self, pointer: &Pointer, shift: bool) {
+        if std::mem::take(&mut self.stroking)
+            && let Some(t) = &mut self.active
+        {
+            t.stroke_end(pointer, shift);
+        }
+    }
+
+    pub fn set_shift(&mut self, shift: bool) {
+        if let Some(t) = &mut self.active {
+            t.set_shift(shift);
+        }
+    }
+
     /// Escape: the tool drops its work in progress, or is deactivated when it has none.
     pub fn escape(&mut self) {
         self.dragging = None;
+        self.stroking = false;
         if let Some(t) = &mut self.active
             && !t.cancel()
         {

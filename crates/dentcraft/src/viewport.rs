@@ -240,9 +240,12 @@ impl Viewport {
         let size = Vec2::new(rect.width(), rect.height());
         let px = |p: Pos2| Vec2::new(p.x, p.y);
         let additive = select_objects && ui.input(|i| i.modifiers.ctrl);
+        let shift = ui.input(|i| i.modifiers.shift);
+        tools.set_shift(shift);
         let selecting = select_objects && (additive || !tools.picks_surface());
 
-        // A primary drag that starts on a tool handle moves the handle instead of orbiting.
+        // A primary drag that starts on a tool handle moves the handle instead of orbiting;
+        // otherwise a tool may claim the drag as a surface stroke (e.g. sculpting).
         let handles = tools.handles();
         let handle_at = |camera: &Camera, p: Pos2| {
             tools::pick_handle(camera, min, size, &handles, px(p), HANDLE_RADIUS)
@@ -250,19 +253,25 @@ impl Viewport {
         if !additive
             && response.drag_started_by(PointerButton::Primary)
             && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-            && let Some(handle) = handle_at(&self.camera, origin)
         {
             let pixel = px(origin);
             let hit = tools::surface_hit(objects, &self.camera, pixel, min, size);
             let ray = Some(ray_at(&self.camera, pixel, min, size));
-            tools.drag_start(handle, &Pointer { pixel, hit, ray });
+            let pointer = Pointer { pixel, hit, ray };
+            if let Some(handle) = handle_at(&self.camera, origin) {
+                tools.drag_start(handle, &pointer);
+            } else {
+                tools.stroke_start(&pointer, shift);
+            }
         }
         let handle_drag = tools.dragging().is_some();
+        let stroke_drag = tools.stroking();
+        let tool_drag = handle_drag || stroke_drag;
 
         let delta = response.drag_delta();
         let drag = Vec2::new(delta.x, delta.y);
         let mut moved = false;
-        if response.dragged_by(PointerButton::Primary) && !handle_drag && drag != Vec2::ZERO {
+        if response.dragged_by(PointerButton::Primary) && !tool_drag && drag != Vec2::ZERO {
             self.camera.orbit(drag);
             self.preset = None;
             moved = true;
@@ -302,9 +311,9 @@ impl Viewport {
         }
 
         // Surface picking: only when the pointer or the view changed, and not while orbiting or
-        // panning. A dragged handle follows the surface under the pointer.
-        let orbiting = response.dragged() && !handle_drag;
-        let pointer = if handle_drag {
+        // panning. A dragged handle or stroke follows the pointer.
+        let orbiting = response.dragged() && !tool_drag;
+        let pointer = if tool_drag {
             response.interact_pointer_pos()
         } else {
             response.hover_pos().filter(|_| !orbiting)
@@ -319,10 +328,11 @@ impl Viewport {
                 hit: self.hit,
                 ray: Some(ray_at(&self.camera, px(p), min, size)),
             });
-            match (&now, handle_drag) {
-                (Some(p), true) => tools.drag(p),
-                (_, false) => tools.hover(now.as_ref()),
-                (None, true) => {}
+            match (&now, handle_drag, stroke_drag) {
+                (Some(p), true, _) => tools.drag(p),
+                (Some(p), false, true) => tools.stroke_move(p, shift),
+                (_, false, false) => tools.hover(now.as_ref()),
+                (None, _, _) => {}
             }
         }
         if handle_drag && !response.dragged() {
@@ -331,7 +341,16 @@ impl Viewport {
                 hit: self.hit,
                 ray: None,
             });
-        } else if !handle_drag
+        } else if stroke_drag && !response.dragged() {
+            tools.stroke_end(
+                &Pointer {
+                    pixel: pointer.map_or(Vec2::ZERO, px),
+                    hit: self.hit,
+                    ray: pointer.map(|p| ray_at(&self.camera, px(p), min, size)),
+                },
+                shift,
+            );
+        } else if !tool_drag
             && !selecting
             && response.clicked_by(PointerButton::Primary)
             && let Some(p) = response.interact_pointer_pos()
@@ -343,7 +362,7 @@ impl Viewport {
         }
 
         let context = response.clicked_by(PointerButton::Secondary);
-        if !handle_drag
+        if !tool_drag
             && select_objects
             && (context || (selecting && response.clicked_by(PointerButton::Primary)))
             && let Some(pixel) = response.interact_pointer_pos()
@@ -356,9 +375,11 @@ impl Viewport {
             });
         }
 
-        // Cursor: a hand over handles, a crosshair while a tool picks surfaces.
+        // Cursor: a hand over handles, a crosshair while a tool strokes or picks surfaces.
         if tools.dragging().is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if tools.stroking() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         } else if let Some(p) = response.hover_pos().filter(|_| !orbiting) {
             if handle_at(&self.camera, p).is_some() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
@@ -642,5 +663,124 @@ mod selection_tests {
             interaction(true, false, PointerButton::Secondary, true, false),
             (0, 0)
         );
+    }
+
+    struct StrokeTool {
+        claim: bool,
+        starts: Rc<Cell<usize>>,
+        moves: Rc<Cell<usize>>,
+        ends: Rc<Cell<usize>>,
+        last_shift: Rc<Cell<bool>>,
+    }
+
+    impl crate::tools::Tool for StrokeTool {
+        fn name(&self) -> &'static str {
+            "test stroke"
+        }
+        fn stroke_start(&mut self, _: &Pointer, shift: bool) -> bool {
+            self.last_shift.set(shift);
+            if self.claim {
+                self.starts.set(self.starts.get() + 1);
+            }
+            self.claim
+        }
+        fn stroke_move(&mut self, _: &Pointer, shift: bool) {
+            self.last_shift.set(shift);
+            self.moves.set(self.moves.get() + 1);
+        }
+        fn stroke_end(&mut self, _: &Pointer, shift: bool) {
+            self.last_shift.set(shift);
+            self.ends.set(self.ends.get() + 1);
+        }
+    }
+
+    #[test]
+    fn claimed_surface_stroke_suppresses_orbit_and_passes_shift() {
+        for (claim, shift) in [(true, true), (false, false)] {
+            let ctx = egui::Context::default();
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 600.0));
+            let start = rect.center();
+            let mid = start + egui::vec2(30.0, 0.0);
+            let end = start + egui::vec2(60.0, 0.0);
+            let modifiers = egui::Modifiers {
+                shift,
+                ..Default::default()
+            };
+            let starts = Rc::new(Cell::new(0));
+            let moves = Rc::new(Cell::new(0));
+            let ends = Rc::new(Cell::new(0));
+            let last_shift = Rc::new(Cell::new(false));
+            let mut tools = Tools::default();
+            tools.activate(Box::new(StrokeTool {
+                claim,
+                starts: starts.clone(),
+                moves: moves.clone(),
+                ends: ends.clone(),
+                last_shift: last_shift.clone(),
+            }));
+            let mut view = Viewport::new(false, ViewPreset::Occlusal);
+            let initial_rot = view.camera.rotation;
+            for events in [
+                vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::PointerMoved(start),
+                ],
+                vec![egui::Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                }],
+                vec![egui::Event::PointerMoved(mid)],
+                vec![egui::Event::PointerMoved(end)],
+                vec![egui::Event::PointerButton {
+                    pos: end,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                }],
+            ] {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        view.show(
+                            ui,
+                            rect,
+                            Scene {
+                                select_objects: false,
+                                objects: &[],
+                                bounds: None,
+                                options: RenderOptions::default(),
+                                parts: vec![],
+                                lines: vec![],
+                            },
+                            &mut tools,
+                        );
+                    },
+                );
+                output.textures_delta.clear();
+            }
+            if claim {
+                assert_eq!(starts.get(), 1);
+                assert!(moves.get() >= 1);
+                assert_eq!(ends.get(), 1);
+                assert!(last_shift.get());
+                assert_eq!(
+                    view.camera.rotation, initial_rot,
+                    "claimed stroke must not orbit the camera"
+                );
+            } else {
+                assert_eq!(starts.get(), 0);
+                assert_eq!(ends.get(), 0);
+                assert_ne!(
+                    view.camera.rotation, initial_rot,
+                    "unclaimed drag must still orbit"
+                );
+            }
+        }
     }
 }

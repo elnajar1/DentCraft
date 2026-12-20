@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Sculpt</title>
+  <path d="M12 34Q12 22 24 22Q30 22 34 25Q40 22 46 25Q52 28 50 40Q47 52 38 54Q30 56 22 54Q13 50 12 34Z" fill="#b8c3cf" stroke="#34465b" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M14 33Q20 24 31 26Q40 28 48 33Q42 40 31 40Q20 40 14 33Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M31 40Q42 40 48 33Q49 46 38 53Q32 55 31 54Z" fill="#8e9faf"/>
+  <path d="M12 34Q12 22 24 22Q30 22 34 25Q40 22 46 25Q52 28 50 40Q47 52 38 54Q30 56 22 54Q13 50 12 34Z" fill="none" stroke="#34465b" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M48 8L56 16L36 36L28 28Z" fill="#328bd3" stroke="#34465b" stroke-width="2.4" stroke-linejoin="round"/>
+  <path d="M44 12L52 20L36 36L32 32Z" fill="#236ead"/>
+  <path d="M48 8L56 16L36 36L28 28Z" fill="none" stroke="#34465b" stroke-width="2.4" stroke-linejoin="round"/>
+  <path d="M28 28L36 36L24 41Z" fill="#b9ddf8" stroke="#34465b" stroke-width="2.4" stroke-linejoin="round"/>
+</svg>

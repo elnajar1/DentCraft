@@ -35,6 +35,7 @@ use crate::objects::{self, ObjectState, SceneObject};
 use crate::objects_panel;
 use crate::orient_step::{self, ORIENT, OrientStep};
 use crate::recovery::{self, Autosave};
+use crate::sculpt_step::{self, SCULPT, SculptMode, SculptStep};
 use crate::selection::{self, Object as SelectedObject, Selection};
 use crate::step_parameters;
 use crate::theme::{self, Palette, RADIUS_LG, SIZE_SMALL, ThemeKind};
@@ -256,6 +257,8 @@ pub struct DentCraftApp {
     parts: Vec<DesignPart>,
     /// The Occlusion & contacts step's jobs, adapted crowns and distance map.
     contacts: ContactsStep,
+    /// The Sculpt step's brush settings, masks, sculpted crowns and per-stroke undo stacks.
+    sculpt: SculptStep,
     /// `--step inner` or `--step anatomy`: the start went through the Insertion axis step and
     /// moves on to this step once the tooth has an axis.
     pending_inner: Option<StepId>,
@@ -379,6 +382,7 @@ impl DentCraftApp {
             design_objects: DesignObjects::default(),
             parts: Vec::new(),
             contacts: ContactsStep::new(Some(cc.egui_ctx.clone())),
+            sculpt: SculptStep::new(),
             pending_inner: None,
             export: ExportStep::new(Some(cc.egui_ctx.clone())),
             pending_finish: None,
@@ -583,14 +587,27 @@ impl DentCraftApp {
         self.replan();
     }
 
+    /// The tooth's crown before Sculpt: Contacts-adapted when current, else Anatomy.
+    fn upstream_crown(&self, tooth: Fdi) -> Option<Arc<dentcraft_design::Crown>> {
+        let base = self.anatomy.crown(&self.case, tooth)?;
+        Some(
+            self.contacts
+                .adapted(&self.case, &self.objects, tooth, &base)
+                .unwrap_or(base),
+        )
+    }
+
+    /// The tooth's final crown: sculpted when current, else Contacts-adapted or Anatomy.
+    fn final_crown(&self, tooth: Fdi) -> Option<Arc<dentcraft_design::Crown>> {
+        let upstream = self.upstream_crown(tooth)?;
+        Some(self.sculpt.crown(tooth, &upstream).unwrap_or(upstream))
+    }
+
     /// The box around the current tooth: its margin grown a little, and its crown if built.
     fn tooth_bounds(&self) -> Option<Aabb> {
         let tooth = self.tooth?;
         let margin = self.case.design.teeth.get(&tooth)?.margin.as_ref()?;
-        let crown = self
-            .anatomy
-            .crown(&self.case, tooth)
-            .and_then(|c| c.mesh.bounds());
+        let crown = self.final_crown(tooth).and_then(|c| c.mesh.bounds());
         tooth_view::frame_bounds(margin, crown)
     }
 
@@ -626,6 +643,7 @@ impl DentCraftApp {
                         | StepId::InnerSurface
                         | StepId::Anatomy
                         | StepId::Occlusion
+                        | StepId::Sculpt
                 )
             })
             .map(|s| s.teeth.clone());
@@ -842,6 +860,56 @@ impl DentCraftApp {
                 self.contacts.request_adapt();
                 return;
             }
+            StepAction::SetSculptMode(mode) => {
+                self.sculpt.set_mode(mode);
+                return;
+            }
+            StepAction::SetSculptRadius(radius) => {
+                self.sculpt.set_radius(radius);
+                return;
+            }
+            StepAction::SetSculptStrength(strength) => {
+                self.sculpt.set_strength(strength);
+                return;
+            }
+            StepAction::SetSculptFalloff(falloff) => {
+                self.sculpt.set_falloff(falloff);
+                return;
+            }
+            StepAction::SetSculptProtect(on) => {
+                self.sculpt.set_protect_selected(on);
+                return;
+            }
+            StepAction::ClearSculptMask => {
+                if let Some(tooth) = self.tooth {
+                    self.sculpt.clear_mask(tooth);
+                }
+                return;
+            }
+            StepAction::InvertSculptMask => {
+                if let Some(tooth) = self.tooth {
+                    self.sculpt.invert_mask(tooth);
+                }
+                return;
+            }
+            StepAction::SculptUndo => {
+                if let Some(tooth) = self.tooth {
+                    self.sculpt.undo(tooth);
+                }
+                return;
+            }
+            StepAction::SculptRedo => {
+                if let Some(tooth) = self.tooth {
+                    self.sculpt.redo(tooth);
+                }
+                return;
+            }
+            StepAction::ResetSculpt => {
+                if let Some(tooth) = self.tooth {
+                    self.sculpt.reset_tooth(tooth);
+                }
+                return;
+            }
             StepAction::ToggleSection => {
                 self.inner.toggle_section();
                 return;
@@ -904,8 +972,12 @@ impl DentCraftApp {
                 .filter(|t| s.teeth.contains(t))
                 .or_else(|| s.teeth.first().copied())
         });
-        self.frame_crown = step
-            .is_some_and(|s| matches!(s.id, StepId::Anatomy | StepId::Occlusion | StepId::Finish));
+        self.frame_crown = step.is_some_and(|s| {
+            matches!(
+                s.id,
+                StepId::Anatomy | StepId::Occlusion | StepId::Sculpt | StepId::Finish
+            )
+        });
         if step.is_some_and(|s| s.id == StepId::Margin) && self.tooth.is_some() {
             if self.tools.active_name() != Some(MARGIN) {
                 self.tools.activate(self.margin.tool());
@@ -930,9 +1002,13 @@ impl DentCraftApp {
             if self.tools.active_name() != Some(CONTACTS) {
                 self.tools.activate(self.contacts.tool());
             }
+        } else if step.is_some_and(|s| s.id == StepId::Sculpt) && self.tooth.is_some() {
+            if self.tools.active_name() != Some(SCULPT) {
+                self.tools.activate(self.sculpt.tool());
+            }
         } else if matches!(
             self.tools.active_name(),
-            Some(MARGIN | ORIENT | AXIS | INNER | ANATOMY | CONTACTS)
+            Some(MARGIN | ORIENT | AXIS | INNER | ANATOMY | CONTACTS | SCULPT)
         ) {
             self.tools.deactivate();
         }
@@ -1145,14 +1221,7 @@ impl DentCraftApp {
 
     /// Every unit of the case with its current crown.
     fn export_plan(&self) -> Vec<PlanItem> {
-        export_step::plan(&self.case.units, |tooth| {
-            let base = self.anatomy.crown(&self.case, tooth)?;
-            Some(
-                self.contacts
-                    .adapted(&self.case, &self.objects, tooth, &base)
-                    .unwrap_or(base),
-            )
-        })
+        export_step::plan(&self.case.units, |tooth| self.final_crown(tooth))
     }
 
     /// `--step export`: once the Anatomy step has built (or failed to build) the crown, moves
@@ -1281,6 +1350,7 @@ impl DentCraftApp {
         self.inner.reset();
         self.anatomy.reset();
         self.contacts.reset();
+        self.sculpt.reset();
         self.export.reset();
         self.tooth = None;
         self.auto_design = None;
@@ -1290,17 +1360,29 @@ impl DentCraftApp {
 
     fn undo(&mut self) {
         // While a margin is traced by hand, Undo takes back its last point.
-        let tracing = self
-            .session
-            .current()
-            .is_some_and(|s| s.id == StepId::Margin);
-        if tracing && self.margin.undo_point() {
+        let step = self.session.current().map(|s| s.id);
+        if step == Some(StepId::Margin) && self.margin.undo_point() {
+            return;
+        }
+        if step == Some(StepId::Sculpt)
+            && let Some(tooth) = self.tooth
+            && self.sculpt.undo(tooth)
+        {
             return;
         }
         self.history.undo(&mut self.case.design);
     }
 
     fn redo(&mut self) {
+        if self
+            .session
+            .current()
+            .is_some_and(|s| s.id == StepId::Sculpt)
+            && let Some(tooth) = self.tooth
+            && self.sculpt.redo(tooth)
+        {
+            return;
+        }
         self.history.redo(&mut self.case.design);
     }
 
@@ -1724,6 +1806,50 @@ impl DentCraftApp {
                 self.apply_step_action(StepAction::NudgeMargin(-margin_step::MARGIN_NUDGE_MM));
             }
         }
+        if self
+            .session
+            .current()
+            .is_some_and(|s| s.id == StepId::Sculpt)
+        {
+            use dentcraft_design::BrushKind;
+            let (mode, size_delta) = ctx.input(|i| {
+                let plain = !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt;
+                if !plain {
+                    return (None, 0.0);
+                }
+                let mode = if i.key_pressed(Key::A) {
+                    Some(SculptMode::Brush(BrushKind::Add))
+                } else if i.key_pressed(Key::R) {
+                    Some(SculptMode::Brush(BrushKind::Remove))
+                } else if i.key_pressed(Key::S) {
+                    Some(SculptMode::Brush(BrushKind::Smooth))
+                } else if i.key_pressed(Key::L) {
+                    Some(SculptMode::Brush(BrushKind::Flatten))
+                } else if i.key_pressed(Key::G) {
+                    Some(SculptMode::Brush(BrushKind::Grab))
+                } else if i.key_pressed(Key::C) {
+                    Some(SculptMode::Brush(BrushKind::Crease))
+                } else if i.key_pressed(Key::M) {
+                    Some(SculptMode::Mask)
+                } else {
+                    None
+                };
+                let size_delta = if i.key_pressed(Key::OpenBracket) {
+                    -sculpt_step::RADIUS_STEP_MM
+                } else if i.key_pressed(Key::CloseBracket) {
+                    sculpt_step::RADIUS_STEP_MM
+                } else {
+                    0.0
+                };
+                (mode, size_delta)
+            });
+            if let Some(mode) = mode {
+                self.sculpt.set_mode(mode);
+            }
+            if size_delta != 0.0 {
+                self.sculpt.adjust_radius(size_delta);
+            }
+        }
     }
 
     /// Row 1: logo, app name, undo and redo, case name, view preset and theme toggle.
@@ -1740,16 +1866,21 @@ impl DentCraftApp {
             ui.label(RichText::new("DentCraft").size(13.0).strong().color(p.text));
             ui.add_space(8.0);
             // Quick-access buttons next to the app name, as in SolidCraft.
-            let undo = self
-                .history
-                .undo_label()
+            let sculpt_tooth = self
+                .session
+                .current()
+                .filter(|s| s.id == StepId::Sculpt)
+                .and(self.tooth);
+            let undo = sculpt_tooth
+                .and_then(|t| self.sculpt.undo_label(t))
+                .or_else(|| self.history.undo_label().map(str::to_owned))
                 .map(|l| format!("Undo {l}  (Ctrl+Z)"));
             if history_button(ui, Icon::Undo, undo, "Nothing to undo").clicked() {
                 self.undo();
             }
-            let redo = self
-                .history
-                .redo_label()
+            let redo = sculpt_tooth
+                .and_then(|t| self.sculpt.redo_label(t))
+                .or_else(|| self.history.redo_label().map(str::to_owned))
                 .map(|l| format!("Redo {l}  (Ctrl+Y)"));
             if history_button(ui, Icon::Redo, redo, "Nothing to redo").clicked() {
                 self.redo();
@@ -1871,12 +2002,7 @@ impl DentCraftApp {
                     geometry: PartGeometry::Mesh(self.design_objects.inner_mesh(tooth, &s)),
                 });
             }
-            let crown = self.anatomy.crown(&self.case, tooth).map(|base| {
-                self.contacts
-                    .adapted(&self.case, &self.objects, tooth, &base)
-                    .unwrap_or(base)
-            });
-            if let Some(c) = crown {
+            if let Some(c) = self.final_crown(tooth) {
                 parts.push(DesignPart {
                     kind: PartKind::Crown,
                     tooth,
@@ -1896,8 +2022,8 @@ impl DentCraftApp {
         let kinds: &[PartKind] = match self.tools.active_name() {
             Some(MARGIN) => &[PartKind::Margin],
             Some(INNER) => &[PartKind::Inner],
-            // The Anatomy and Occlusion steps hide the tooth's inner surface.
-            Some(ANATOMY) | Some(CONTACTS) => &[PartKind::Inner, PartKind::Crown],
+            // The Anatomy, Occlusion and Sculpt steps hide the tooth's inner surface.
+            Some(ANATOMY) | Some(CONTACTS) | Some(SCULPT) => &[PartKind::Inner, PartKind::Crown],
             _ => &[],
         };
         kinds.iter().map(|&k| (k, tooth)).collect()
@@ -2033,6 +2159,20 @@ impl DentCraftApp {
                     .steps()
                     .iter()
                     .position(|s| s.id == StepId::Occlusion)
+                {
+                    let teeth = &self.session.steps()[index].teeth;
+                    let tooth = self.tooth.filter(|t| teeth.contains(t)).unwrap_or(teeth[0]);
+                    self.apply_step_action(StepAction::Tooth(index, tooth));
+                }
+            }
+            Command::Sculpt => {
+                if self.tools.active_name() == Some(SCULPT) {
+                    self.tools.deactivate();
+                } else if let Some(index) = self
+                    .session
+                    .steps()
+                    .iter()
+                    .position(|s| s.id == StepId::Sculpt)
                 {
                     let teeth = &self.session.steps()[index].teeth;
                     let tooth = self.tooth.filter(|t| teeth.contains(t)).unwrap_or(teeth[0]);
@@ -2588,6 +2728,14 @@ impl DentCraftApp {
                         .or(self.anatomy.busy().then_some("Building crown\u{2026}")),
                 )
             }),
+            sculpt: self.tooth.map(|t| {
+                let inner = self.inner.card(&self.case.design, &self.case.material, t);
+                let has_crown = self.upstream_crown(t).is_some();
+                let busy = inner
+                    .busy
+                    .or(self.anatomy.busy().then_some("Building crown\u{2026}"));
+                self.sculpt.card(t, has_crown, busy)
+            }),
             export,
             auto_design: self.auto_design.as_ref().map(|r| r.label()),
             can_auto_design,
@@ -2726,7 +2874,7 @@ impl DentCraftApp {
             let kind = match self.tools.active_name() {
                 Some(MARGIN) => PartKind::Margin,
                 Some(INNER) => PartKind::Inner,
-                Some(ANATOMY) | Some(CONTACTS) => PartKind::Crown,
+                Some(ANATOMY) | Some(CONTACTS) | Some(SCULPT) => PartKind::Crown,
                 _ => return None,
             };
             Some((kind, tooth))
@@ -2831,7 +2979,7 @@ impl DentCraftApp {
             .filter(|s| {
                 matches!(
                     s.id,
-                    StepId::InnerSurface | StepId::Anatomy | StepId::Occlusion
+                    StepId::InnerSurface | StepId::Anatomy | StepId::Occlusion | StepId::Sculpt
                 )
             })
             .and(self.tooth);
@@ -2846,7 +2994,7 @@ impl DentCraftApp {
         let tooth = self
             .session
             .current()
-            .filter(|s| matches!(s.id, StepId::Anatomy | StepId::Occlusion))
+            .filter(|s| matches!(s.id, StepId::Anatomy | StepId::Occlusion | StepId::Sculpt))
             .and(self.tooth);
         self.anatomy.update(anatomy_step::StepFrame {
             case: &self.case,
@@ -2874,6 +3022,15 @@ impl DentCraftApp {
             prep: tooth.and_then(|t| self.inner.prep(t)),
             jaw,
         });
+        let sculpt_tooth = self
+            .session
+            .current()
+            .filter(|s| s.id == StepId::Sculpt)
+            .and(self.tooth);
+        let sculpt_upstream = sculpt_tooth.and_then(|t| self.upstream_crown(t));
+        let sculpt_inner = sculpt_tooth.and_then(|t| self.inner.surface(t));
+        self.sculpt
+            .update(sculpt_tooth, sculpt_upstream, sculpt_inner.as_deref());
         self.pending_finish_step();
         self.tick_auto_design();
         self.pending_export_run();
@@ -2920,10 +3077,9 @@ impl DentCraftApp {
             self.frame_crown = true;
         }
         if self.frame_crown {
-            let on_anatomy = self
-                .session
-                .current()
-                .is_some_and(|s| matches!(s.id, StepId::Anatomy | StepId::Occlusion));
+            let on_anatomy = self.session.current().is_some_and(|s| {
+                matches!(s.id, StepId::Anatomy | StepId::Occlusion | StepId::Sculpt)
+            });
             let crowns: Vec<Aabb> = self
                 .case
                 .units

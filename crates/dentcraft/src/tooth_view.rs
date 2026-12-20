@@ -19,6 +19,7 @@ pub fn is_tooth_step(step: StepId) -> bool {
             | StepId::InnerSurface
             | StepId::Anatomy
             | StepId::Occlusion
+            | StepId::Sculpt
     )
 }
 

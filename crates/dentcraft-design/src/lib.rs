@@ -5,6 +5,7 @@ pub mod axis;
 pub mod crown;
 pub mod error;
 pub mod inner;
+pub mod sculpt;
 pub mod synthetic;
 
 mod geometry;
@@ -31,6 +32,11 @@ pub use crown::{
 };
 pub use error::DesignError;
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
+pub use sculpt::{
+    BrushKind, BrushParams, DEFAULT_MARGIN_BAND_MM, FalloffCurve, SculptMask, SculptReport,
+    StrokeSample, apply_stroke, apply_stroke_with_adjacency, crown_fixed_mask, resample_stroke,
+    sculpted_mesh,
+};
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
 
 pub mod margin;
