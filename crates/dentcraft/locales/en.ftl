@@ -6,6 +6,13 @@
 
 ## App bar
 
+file-menu = File
+file-menu-tip = Case file and design report actions
+file-new = New case
+file-open = Open case…
+file-save = Save
+file-import = Import scans…
+file-save-report = Save design report…
 language-tip = Interface language
 help-menu = Help
 help-menu-tip = About DentCraft and updates

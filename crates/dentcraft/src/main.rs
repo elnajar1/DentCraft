@@ -24,6 +24,7 @@ mod objects;
 mod objects_panel;
 mod orient_step;
 mod recovery;
+mod report;
 mod selection;
 mod step_parameters;
 mod theme;

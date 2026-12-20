@@ -1,14 +1,18 @@
 //! Headless DentCraft: mesh info, mesh conversion, case plans and tooth library import.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, error::ErrorKind};
 use dentcraft_anatomy::{split_setup, write_library};
-use dentcraft_case::{Case, Connector, Fdi, RestorationKind, Unit};
+use dentcraft_case::{
+    Case, Connector, DesignReport, Fdi, MeshStats, QualityReport, ReportOptions, RestorationKind,
+    Unit, UnitReportExtras, mesh_quality_checks, unit_export_file_name,
+};
 use dentcraft_io::{load_mesh, save_mesh};
-use dentcraft_mesh::TriMesh;
+use dentcraft_mesh::{Bvh, TriMesh};
 use dentcraft_workflow::plan;
 use serde::Serialize;
 
@@ -60,6 +64,21 @@ enum Command {
     Library {
         #[command(subcommand)]
         command: LibraryCommand,
+    },
+    /// Write report.json and self-contained report.html for a .dentcraft case.
+    Report {
+        /// Path to the .dentcraft case file.
+        case: PathBuf,
+        /// Directory to write report.json and report.html (defaults to the case's folder).
+        #[arg(short, long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// Directory containing exported unit meshes for mesh stats and quality checks
+        /// (defaults to --out, then the case's folder).
+        #[arg(long, value_name = "DIR")]
+        export_dir: Option<PathBuf>,
+        /// Optional patient name to include in the report (omitted unless specified).
+        #[arg(long, value_name = "NAME")]
+        patient: Option<String>,
     },
     /// Run the DentCraft Model Context Protocol (MCP) server over stdio.
     Mcp,
@@ -212,6 +231,149 @@ fn plan_text(case: &Case) -> String {
     out
 }
 
+fn mesh_stats_for_report(
+    mesh: &TriMesh,
+    file: Option<String>,
+    file_bytes: Option<u64>,
+) -> MeshStats {
+    let bounds = mesh.bounds();
+    let closed = mesh.is_closed();
+    MeshStats {
+        file,
+        triangles: mesh.triangle_count(),
+        vertices: mesh.vertex_count(),
+        bounds_min_mm: bounds.map(|b| b.min.to_array()),
+        bounds_max_mm: bounds.map(|b| b.max.to_array()),
+        size_mm: bounds.map(|b| b.size().to_array()),
+        surface_area_mm2: mesh.surface_area(),
+        volume_mm3: closed.then(|| mesh.signed_volume()),
+        closed,
+        components: mesh.connected_components().len(),
+        boundary_loops: mesh.boundary_loops().len(),
+        non_manifold_edges: mesh.non_manifold_edge_count(),
+        consistently_oriented: mesh.is_consistently_oriented(),
+        file_bytes,
+    }
+}
+
+fn find_unit_mesh(
+    dirs: &[PathBuf],
+    case_name: &str,
+    fallback_case_id: Option<&str>,
+    tooth: Fdi,
+    kind: RestorationKind,
+) -> Option<PathBuf> {
+    let mut candidates = vec![unit_export_file_name(case_name, tooth, kind)];
+    if let Some(fb) = fallback_case_id {
+        let alt = unit_export_file_name(fb, tooth, kind);
+        if !candidates.contains(&alt) {
+            candidates.push(alt);
+        }
+    }
+    candidates.push(format!("{tooth}_{}.stl", kind.label().to_lowercase()));
+    candidates.push(format!("{tooth}.stl"));
+    for dir in dirs {
+        for name in &candidates {
+            let path = dir.join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn generate_report(
+    case_path: &Path,
+    out: Option<PathBuf>,
+    export_dir: Option<PathBuf>,
+    patient: Option<String>,
+) -> Result<String, String> {
+    let case = Case::load(case_path).map_err(|e| e.to_string())?;
+    let case_dir = case_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let out_dir = out.unwrap_or_else(|| case_dir.clone());
+    let mut search_dirs = Vec::new();
+    if let Some(dir) = export_dir {
+        search_dirs.push(dir);
+    } else {
+        search_dirs.push(out_dir.clone());
+        if case_dir != out_dir {
+            search_dirs.push(case_dir);
+        }
+    }
+
+    let fallback_case_id = case_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty());
+
+    let mut unit_extras = BTreeMap::new();
+    for unit in &case.units {
+        if let Some(mesh_path) = find_unit_mesh(
+            &search_dirs,
+            &case.name,
+            fallback_case_id.as_deref(),
+            unit.tooth,
+            unit.kind,
+        ) {
+            let mesh = load_mesh(&mesh_path).map_err(|e| {
+                format!(
+                    "failed to load exported mesh {} for tooth {}: {e}",
+                    mesh_path.display(),
+                    unit.tooth
+                )
+            })?;
+            let file = mesh_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned());
+            let file_bytes = std::fs::metadata(&mesh_path).ok().map(|m| m.len());
+            let stats = mesh_stats_for_report(&mesh, file, file_bytes);
+            let margin_dev = case
+                .design
+                .teeth
+                .get(&unit.tooth)
+                .and_then(|t| t.margin.as_deref())
+                .filter(|m| !m.is_empty() && !mesh.is_empty())
+                .and_then(|margin| {
+                    let bvh = Bvh::build(&mesh);
+                    let mut max_d = 0.0_f64;
+                    for &pt in margin {
+                        let hit = bvh.closest_point(&mesh, pt)?;
+                        max_d = max_d.max(hit.distance);
+                    }
+                    Some(max_d)
+                });
+            let quality = QualityReport::from_checks(mesh_quality_checks(&stats, margin_dev));
+            unit_extras.insert(
+                unit.tooth,
+                UnitReportExtras {
+                    library: None,
+                    mesh: Some(stats),
+                    quality_checks: Some(quality),
+                },
+            );
+        }
+    }
+
+    let options = ReportOptions {
+        fallback_case_id,
+        patient_name: patient,
+        unit_extras,
+        ..Default::default()
+    };
+    let report = DesignReport::from_case(&case, &options);
+    let (json_path, html_path) = report.write_to_dir(&out_dir).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "wrote {}\nwrote {}\n",
+        json_path.display(),
+        html_path.display()
+    ))
+}
+
 fn run(command: Command) -> Result<String, String> {
     match command {
         Command::Info { mesh, json } => {
@@ -247,6 +409,12 @@ fn run(command: Command) -> Result<String, String> {
         Command::Library {
             command: LibraryCommand::FromSetup { setup, out },
         } => library_from_setup(&load_mesh(&setup).map_err(|e| e.to_string())?, &out),
+        Command::Report {
+            case,
+            out,
+            export_dir,
+            patient,
+        } => generate_report(&case, out, export_dir, patient),
         Command::Mcp => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .thread_stack_size(64 * 1024 * 1024)
@@ -358,6 +526,105 @@ mod tests {
     fn mcp_is_a_subcommand() {
         let cli = Cli::try_parse_from(["dentcraft", "mcp"]);
         assert!(matches!(cli.map(|c| c.command), Ok(Command::Mcp)));
+    }
+
+    #[test]
+    fn report_is_a_subcommand() {
+        let cli = Cli::try_parse_from([
+            "dentcraft",
+            "report",
+            "case.dentcraft",
+            "--out",
+            "export",
+            "--export-dir",
+            "meshes",
+            "--patient",
+            "Jane",
+        ]);
+        assert!(matches!(
+            cli.map(|c| c.command),
+            Ok(Command::Report {
+                out: Some(_),
+                export_dir: Some(_),
+                patient: Some(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn report_command_writes_json_and_html_with_exported_mesh_stats() {
+        let dir = std::env::temp_dir().join(format!("dentcraft-cli-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut case = Case::new("CLI-Case-36");
+        let tooth = Fdi::new(36).unwrap();
+        case.material = dentcraft_case::Material::zirconia();
+        case.set_unit(tooth, RestorationKind::Crown);
+        let d = case.design.teeth.entry(tooth).or_default();
+        d.margin = Some(vec![DVec3::ZERO, DVec3::X, DVec3::Y]);
+        d.insertion_axis = Some(DVec3::Z);
+        d.inner_surface.cement_gap = Some(0.06);
+        d.inner_surface.seal_width = Some(0.75);
+        d.anatomy.cusp_height = 0.9;
+        d.anatomy.rotation_deg = -3.0;
+        d.anatomy.offset = [0.2, 0.0, -0.1];
+        d.contacts.proximal_contact = -0.04;
+        d.contacts.occlusal_clearance = 0.02;
+
+        let case_path = dir.join("case.dentcraft");
+        case.save(&case_path).unwrap();
+
+        let stl_name = unit_export_file_name(&case.name, tooth, RestorationKind::Crown);
+        save_mesh(&dir.join(&stl_name), &tetrahedron()).unwrap();
+
+        let output = run(Command::Report {
+            case: case_path,
+            out: None,
+            export_dir: None,
+            patient: None,
+        })
+        .unwrap();
+        assert!(output.contains("report.json"), "{output}");
+        assert!(output.contains("report.html"), "{output}");
+
+        let json_text = std::fs::read_to_string(dir.join("report.json")).unwrap();
+        let html_text = std::fs::read_to_string(dir.join("report.html")).unwrap();
+        let parsed = DesignReport::from_json(&json_text).unwrap();
+        assert_eq!(parsed.case_id, "CLI-Case-36");
+        assert_eq!(parsed.patient_name, None);
+        assert_eq!(parsed.units.len(), 1);
+        let u = &parsed.units[0];
+        assert_eq!(u.tooth, tooth);
+        assert_eq!(u.kind, RestorationKind::Crown);
+        assert_eq!(u.parameters.inner_surface.cement_gap_mm, 0.06);
+        assert_eq!(u.parameters.inner_surface.seal_width_mm, 0.75);
+        assert_eq!(u.parameters.anatomy.cusp_height_scale, 0.9);
+        assert_eq!(u.parameters.anatomy.rotation_deg, -3.0);
+        assert_eq!(u.parameters.anatomy.offset_mm, [0.2, 0.0, -0.1]);
+        assert_eq!(u.parameters.contacts.proximal_contact_mm, -0.04);
+        assert_eq!(u.parameters.contacts.occlusal_clearance_mm, 0.02);
+
+        let mesh = u.mesh.as_ref().expect("exported mesh stats populated");
+        assert_eq!(mesh.file.as_deref(), Some(stl_name.as_str()));
+        assert_eq!(mesh.triangles, 4);
+        assert!(mesh.closed);
+        assert!((mesh.volume_mm3.unwrap() - 1.0 / 6.0).abs() < 1e-5);
+        assert_eq!(mesh.size_mm, Some([1.0, 1.0, 1.0]));
+
+        let quality = u
+            .quality_checks
+            .as_ref()
+            .expect("mesh quality checks populated");
+        assert_eq!(quality.status, dentcraft_case::QualityStatus::Pass);
+
+        assert!(html_text.contains("CLI-Case-36"));
+        assert!(html_text.contains("<style>"));
+        assert!(!html_text.contains("http://"));
+        assert!(!html_text.contains("https://"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

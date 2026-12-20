@@ -14,32 +14,9 @@ use eframe::egui;
 /// Largest distance simplification may move the crown's surface, in millimetres.
 pub const MAX_ERROR_MM: f64 = 0.002;
 
-/// A case name made safe for a file name: letters and digits (any script), `-` and `_` stay;
-/// runs of anything else become one `_`. An empty result becomes "case".
-pub fn sanitize(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
-        if c.is_alphanumeric() || c == '-' || c == '_' {
-            out.push(c);
-        } else if !out.ends_with('_') {
-            out.push('_');
-        }
-    }
-    let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        "case".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// `<case name>_<FDI>_<kind>.stl`, e.g. "Smith_J_36_crown.stl".
 pub fn file_name(case_name: &str, tooth: Fdi, kind: RestorationKind) -> String {
-    format!(
-        "{}_{tooth}_{}.stl",
-        sanitize(case_name),
-        kind.label().to_lowercase()
-    )
+    dentcraft_case::unit_export_file_name(case_name, tooth, kind)
 }
 
 /// One unit of the case in the export list.
@@ -316,6 +293,11 @@ impl ExportStep {
         self.summary.as_ref()
     }
 
+    /// The last successfully written STL of `tooth`, when present.
+    pub fn written(&self, tooth: Fdi) -> Option<&Written> {
+        self.results.get(&tooth).and_then(|r| r.as_ref().ok())
+    }
+
     /// The card for `items`; `anatomy_step(tooth)` is the Anatomy step's index for the tooth.
     pub fn card(
         &self,
@@ -351,6 +333,7 @@ impl ExportStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dentcraft_case::sanitize_case_filename as sanitize;
     use dentcraft_design::synthetic::crown_template;
     use dentcraft_design::{
         CrownParams, InnerSurfaceParams, StumpParams, auto_placement, build_crown, inner_surface,
