@@ -21,6 +21,7 @@ use crate::axis_step::{self, AXIS, AxisStep};
 use crate::brand::{self, BrandAsset};
 use crate::browser::{self, SECTIONS_KEY, Section, Sections};
 use crate::chart::{self, ChartEdit};
+use crate::color_maps::{self, ColorMaps, HoverReadout, ToothInput};
 use crate::contacts_step::{self, CONTACTS, ContactsStep};
 use crate::crash;
 use crate::design_objects::{self, DesignObjects, DesignPart, PartGeometry, PartKind};
@@ -256,6 +257,10 @@ pub struct DentCraftApp {
     parts: Vec<DesignPart>,
     /// The Occlusion & contacts step's jobs, adapted crowns and distance map.
     contacts: ContactsStep,
+    /// Toggleable viewport colour maps (wall thickness, proximal contacts, occlusal clearance).
+    color_maps: ColorMaps,
+    /// Last colour-map readout under the pointer when hovering a coloured crown.
+    map_hover: Option<HoverReadout>,
     /// `--step inner` or `--step anatomy`: the start went through the Insertion axis step and
     /// moves on to this step once the tooth has an axis.
     pending_inner: Option<StepId>,
@@ -379,6 +384,8 @@ impl DentCraftApp {
             design_objects: DesignObjects::default(),
             parts: Vec::new(),
             contacts: ContactsStep::new(Some(cc.egui_ctx.clone())),
+            color_maps: ColorMaps::new(Some(cc.egui_ctx.clone())),
+            map_hover: None,
             pending_inner: None,
             export: ExportStep::new(Some(cc.egui_ctx.clone())),
             pending_finish: None,
@@ -1281,6 +1288,8 @@ impl DentCraftApp {
         self.inner.reset();
         self.anatomy.reset();
         self.contacts.reset();
+        self.color_maps.reset();
+        self.map_hover = None;
         self.export.reset();
         self.tooth = None;
         self.auto_design = None;
@@ -1818,6 +1827,7 @@ impl DentCraftApp {
     /// The toolbar and the view cluster floating over the viewport `rect`.
     fn toolbar(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         let has_jaw_scan = self.has_jaw_scan();
+        let maps_available = self.can_show_color_maps();
         let command = ToolbarView {
             workspace_menu: &mut self.workspace_menu,
             session: &self.session,
@@ -1829,6 +1839,8 @@ impl DentCraftApp {
             lower_visible: objects::role_visible(&self.objects, ScanRole::Lower),
             active_tool: self.tools.active_name(),
             expert: self.expert_mode,
+            active_map: self.color_maps.active(),
+            maps_available,
         }
         .show(ui, rect);
         if let Some(command) = command {
@@ -2056,7 +2068,71 @@ impl DentCraftApp {
                     self.tools.activate(Box::<Measure>::default());
                 }
             }
+            Command::ToggleColorMap(kind) => self.color_maps.toggle(kind),
+            Command::ClearColorMap => self.color_maps.set_active(None),
         }
+    }
+
+    fn has_any_crown(&self) -> bool {
+        self.case
+            .units
+            .iter()
+            .any(|u| self.anatomy.crown(&self.case, u.tooth).is_some())
+    }
+
+    fn can_show_color_maps(&self) -> bool {
+        color_maps::can_toggle(&self.session, self.has_any_crown())
+    }
+
+    fn update_color_maps(&mut self, allowed: bool) {
+        let min_wall_mm = self.case.material.min_wall_thickness;
+        let inputs: Vec<ToothInput> = if allowed && self.color_maps.active().is_some() {
+            self.case
+                .units
+                .iter()
+                .filter_map(|unit| {
+                    let tooth = unit.tooth;
+                    let (base, mesial) = self.anatomy.placed(&self.case, tooth)?;
+                    let crown = self
+                        .contacts
+                        .adapted(&self.case, &self.objects, tooth, &base)
+                        .unwrap_or(base);
+                    let inner = self
+                        .inner
+                        .built(&self.case.design, &self.case.material, tooth);
+                    let prep_region = self
+                        .inner
+                        .built_prep(&self.case.design, tooth)
+                        .map(|p| p.region.clone())
+                        .unwrap_or_default();
+                    let tooth_design = self.case.design.teeth.get(&tooth);
+                    let margin = tooth_design
+                        .and_then(|t| t.margin.clone())
+                        .unwrap_or_default();
+                    let axis = tooth_design
+                        .and_then(|t| t.insertion_axis)
+                        .unwrap_or(DVec3::ZERO);
+                    let jaw = margin_step::arch_scan(&self.objects, tooth);
+                    let antagonist =
+                        contacts_step::antagonist_scan(&self.objects, tooth).map(|o| o.id);
+                    Some(ToothInput {
+                        tooth,
+                        crown,
+                        inner,
+                        prep_region,
+                        mesial,
+                        margin,
+                        axis,
+                        jaw,
+                        antagonist,
+                        min_wall_mm,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.color_maps.update(allowed, inputs, &self.objects);
     }
 
     /// Compact Help menu in the app bar: About DentCraft and Check for updates.
@@ -2668,17 +2744,31 @@ impl DentCraftApp {
         let p = self.palette();
         let small = |t: String| RichText::new(t).size(SIZE_SMALL).color(p.text_dim);
         ui.horizontal_centered(|ui| {
-            match self.viewport.hover {
-                Some(v) => ui.label(
-                    small(format!(
-                        "x {:>8.3}   y {:>8.3}   z {:>8.3}  mm",
-                        v.x, v.y, v.z
-                    ))
-                    .monospace()
-                    .color(p.text),
-                ),
-                None => ui.label(small("Hover a scan to measure its position".to_owned())),
-            };
+            if let Some(readout) = &self.map_hover {
+                let color = if readout.below_min() {
+                    p.danger
+                } else {
+                    p.text
+                };
+                ui.label(
+                    RichText::new(readout.status_text())
+                        .size(SIZE_SMALL)
+                        .strong()
+                        .color(color),
+                );
+            } else {
+                match self.viewport.hover {
+                    Some(v) => ui.label(
+                        small(format!(
+                            "x {:>8.3}   y {:>8.3}   z {:>8.3}  mm",
+                            v.x, v.y, v.z
+                        ))
+                        .monospace()
+                        .color(p.text),
+                    ),
+                    None => ui.label(small("Hover a scan to measure its position".to_owned())),
+                };
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ms = frame.info().cpu_usage.unwrap_or(0.0) * 1000.0;
                 ui.label(small(format!("frame {ms:.1} ms")));
@@ -2749,12 +2839,31 @@ impl DentCraftApp {
             )
             .collect();
         self.selection.retain(|item| visible_ids.contains(&item));
-        let (parts, mut lines) = self.design_objects.draw(
+        let maps_allowed = self.can_show_color_maps();
+        let map_active = maps_allowed && self.color_maps.active().is_some();
+        let tool_crown = if map_active {
+            self.tooth.and_then(|t| self.color_maps.mesh(t))
+        } else {
+            None
+        };
+        self.anatomy.set_color_override(tool_crown.clone());
+        self.contacts.set_color_override(tool_crown);
+        let (mut parts, mut lines) = self.design_objects.draw(
             &self.parts,
             &self.palette(),
             &self.tool_parts(),
             hidden_arch,
         );
+        if map_active {
+            for (item, data) in &mut parts {
+                if let Some(tooth) = PartKind::Crown.tooth_of(item.mesh)
+                    && let Some(colored) = self.color_maps.mesh(tooth)
+                {
+                    item.vertex_colors = true;
+                    *data = colored;
+                }
+            }
+        }
         for item in &self.selection.items {
             if let Some(bounds) =
                 selection::bounds(*item, &self.objects, &self.parts, &self.design_objects)
@@ -2874,6 +2983,28 @@ impl DentCraftApp {
             prep: tooth.and_then(|t| self.inner.prep(t)),
             jaw,
         });
+        self.update_color_maps(maps_allowed);
+        let clip = self.tools.clip_plane(&self.viewport.camera);
+        self.map_hover = if map_active
+            && let (Some(pixel), Some(ray)) = (self.viewport.hover_pixel, self.viewport.hover_ray)
+        {
+            let tool_tooth = self
+                .tooth
+                .filter(|_| matches!(self.tools.active_name(), Some(ANATOMY | CONTACTS)));
+            self.color_maps.hover_readout(
+                pixel,
+                ray,
+                clip,
+                |t| {
+                    tool_tooth == Some(t)
+                        || (self.design_objects.shown(PartKind::Crown, t)
+                            && hidden_arch != Some(t.arch()))
+                },
+                self.case.material.min_wall_thickness,
+            )
+        } else {
+            None
+        };
         self.pending_finish_step();
         self.tick_auto_design();
         self.pending_export_run();
@@ -2992,6 +3123,20 @@ impl DentCraftApp {
         }
         self.toolbar(ui, rect);
         self.workflow_panel(ui, rect);
+        if let Some(readout) = &self.map_hover {
+            color_maps::paint_hover_readout(ui, rect, readout, self.color_maps.crown_count() > 1);
+        }
+        if map_active
+            && color_maps::show_legend(
+                ui,
+                rect,
+                self.expert_mode,
+                &self.color_maps,
+                self.case.material.min_wall_thickness,
+            )
+        {
+            self.color_maps.set_active(None);
+        }
         let selection_actions = self.selection_actions();
         if self.expert_mode
             && let Some(command) = toolbar::expert_strip(
@@ -3111,6 +3256,7 @@ impl DentCraftApp {
             || self.inner.busy()
             || self.anatomy.busy()
             || self.contacts.busy()
+            || self.color_maps.busy()
             || self.pending_finish.is_some()
             || self.pending_export.is_some()
             || self.export.busy()

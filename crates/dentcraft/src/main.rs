@@ -8,6 +8,7 @@ mod axis_step;
 mod brand;
 mod browser;
 mod chart;
+mod color_maps;
 mod contacts_step;
 mod crash;
 mod design_objects;

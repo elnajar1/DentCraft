@@ -404,6 +404,8 @@ pub struct InnerStep {
     repaint: Option<egui::Context>,
     /// The latest surface computed for each tooth and what it was computed from.
     built: BTreeMap<Fdi, (Key, Arc<InnerSurface>)>,
+    /// The preparation region inside the margin for each built tooth, kept for colour maps.
+    preps: BTreeMap<Fdi, Arc<Prep>>,
 }
 
 impl InnerStep {
@@ -424,7 +426,18 @@ impl InnerStep {
             error: None,
             repaint,
             built: BTreeMap::new(),
+            preps: BTreeMap::new(),
         }
+    }
+
+    /// The preparation region of `tooth`, while its stored margin still matches what it was
+    /// built on. Kept for every built tooth so colour maps work at any step after Anatomy.
+    pub(crate) fn built_prep(&self, design: &Design, tooth: Fdi) -> Option<Arc<Prep>> {
+        let margin = design.teeth.get(&tooth)?.margin.as_ref()?;
+        self.preps
+            .get(&tooth)
+            .filter(|p| p.margin == *margin)
+            .cloned()
     }
 
     /// The latest inner surface computed for `tooth`, while its margin, axis and parameters in
@@ -548,7 +561,8 @@ impl InnerStep {
             self.running = false;
             match message {
                 Ok(o) => {
-                    self.prep = Some(o.prep);
+                    self.prep = Some(o.prep.clone());
+                    self.preps.insert(o.key.tooth, o.prep);
                     self.built
                         .insert(o.key.tooth, (o.key.clone(), o.surface.clone()));
                     if Some(&o.key) == self.wanted.as_ref() {

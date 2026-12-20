@@ -6,6 +6,7 @@ pub mod crown;
 pub mod error;
 pub mod inner;
 pub mod synthetic;
+pub mod thickness;
 
 mod geometry;
 mod margin_overhang;
@@ -32,6 +33,7 @@ pub use crown::{
 pub use error::DesignError;
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
+pub use thickness::{crown_thickness_map, wall_thickness_map};
 
 pub mod margin;
 pub mod orient;

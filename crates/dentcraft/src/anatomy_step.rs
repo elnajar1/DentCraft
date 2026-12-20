@@ -433,6 +433,7 @@ fn fit(
 /// The viewport tool of the Anatomy step: draws the crown.
 pub struct AnatomyTool {
     mesh: Rc<RefCell<Option<Arc<MeshData>>>>,
+    color_override: Rc<RefCell<Option<Arc<MeshData>>>>,
 }
 
 impl Tool for AnatomyTool {
@@ -445,20 +446,20 @@ impl Tool for AnatomyTool {
     }
 
     fn meshes(&self, palette: &Palette) -> Vec<(DrawItem, Arc<MeshData>)> {
+        let colored = self.color_override.borrow().clone();
+        let (vertex_colors, mesh) = match colored {
+            Some(m) => (true, Some(m)),
+            None => (false, self.mesh.borrow().clone()),
+        };
         let item = DrawItem {
             mesh: MESH,
             color: rgb(palette.crown),
             opacity: 1.0,
             visible: true,
-            vertex_colors: false,
+            vertex_colors,
             clip: false,
         };
-        self.mesh
-            .borrow()
-            .clone()
-            .map(|m| (item, m))
-            .into_iter()
-            .collect()
+        mesh.map(|m| (item, m)).into_iter().collect()
     }
 }
 
@@ -542,6 +543,7 @@ fn template_for(
 /// The app side of the Anatomy step: worker jobs, the shown crown and its report.
 pub struct AnatomyStep {
     mesh: Rc<RefCell<Option<Arc<MeshData>>>>,
+    color_override: Rc<RefCell<Option<Arc<MeshData>>>>,
     wanted: Option<Key>,
     shown: Option<Key>,
     /// The last job for this key failed: do not retry it.
@@ -571,6 +573,7 @@ impl AnatomyStep {
         let (tx, rx) = channel();
         Self {
             mesh: Rc::default(),
+            color_override: Rc::default(),
             wanted: None,
             shown: None,
             failed: None,
@@ -621,7 +624,13 @@ impl AnatomyStep {
     pub fn tool(&self) -> Box<dyn Tool> {
         Box::new(AnatomyTool {
             mesh: self.mesh.clone(),
+            color_override: self.color_override.clone(),
         })
+    }
+
+    /// Replaces the drawn crown with a colour-mapped version while a viewport colour map is on.
+    pub fn set_color_override(&mut self, mesh: Option<Arc<MeshData>>) {
+        *self.color_override.borrow_mut() = mesh;
     }
 
     /// A job is running or the shown crown is out of date.

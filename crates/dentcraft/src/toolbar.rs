@@ -14,6 +14,7 @@ use eframe::egui::{
 
 use crate::anatomy_step::ANATOMY;
 use crate::axis_step::AXIS;
+use crate::color_maps::ColorMapKind;
 use crate::contacts_step::CONTACTS;
 use crate::inner_step::INNER;
 use crate::margin_step::MARGIN;
@@ -102,6 +103,10 @@ pub enum Command {
     Contacts,
     /// Open the Finish & export step.
     Export,
+    /// Toggle a viewport colour map (clicking the active map turns it off).
+    ToggleColorMap(ColorMapKind),
+    /// Turn off any active viewport colour map.
+    ClearColorMap,
 }
 
 /// Label of the command that completes the active step.
@@ -128,10 +133,11 @@ pub enum Slot {
     Mode,
     DesignMenu,
     ToolsMenu,
+    MapsMenu,
 }
 
 /// The toolbar's slots in order: width, and whether a divider comes before it.
-const SLOTS: [(Slot, f32, bool); 9] = [
+const SLOTS: [(Slot, f32, bool); 10] = [
     (Slot::Workspace, SWITCHER_WIDTH, false),
     (Slot::New, BUTTON, true),
     (Slot::Open, BUTTON, false),
@@ -141,6 +147,7 @@ const SLOTS: [(Slot, f32, bool); 9] = [
     (Slot::Mode, MENU_BUTTON_WIDTH, true),
     (Slot::DesignMenu, MENU_BUTTON_WIDTH, false),
     (Slot::ToolsMenu, MENU_BUTTON_WIDTH, false),
+    (Slot::MapsMenu, MENU_BUTTON_WIDTH, false),
 ];
 
 /// The toolbar panel in the top-left corner of `viewport`, and the rectangle of each slot.
@@ -201,6 +208,10 @@ pub struct ToolbarView<'a> {
     /// Name of the active viewport tool.
     pub active_tool: Option<&'static str>,
     pub expert: bool,
+    /// Active viewport colour map, if any.
+    pub active_map: Option<ColorMapKind>,
+    /// Whether viewport colour maps can be toggled (Anatomy onward, with at least one crown).
+    pub maps_available: bool,
 }
 
 impl ToolbarView<'_> {
@@ -270,7 +281,7 @@ impl ToolbarView<'_> {
                 }
                 Slot::Mode => {
                     let label = if self.expert { "Wizard" } else { "Expert" };
-                    if menu_button(ui, rect, label)
+                    if menu_button(ui, rect, label, false)
                         .on_hover_text("Switch Wizard / Expert mode. In Expert mode, click objects to select; Ctrl-click adds or removes objects without drawing with the active tool.")
                         .clicked()
                     {
@@ -278,7 +289,7 @@ impl ToolbarView<'_> {
                     }
                 }
                 Slot::DesignMenu => {
-                    let response = menu_button(ui, rect, "Design")
+                    let response = menu_button(ui, rect, "Design", false)
                         .on_hover_text("Workflow steps and design tools");
                     egui::Popup::menu(&response)
                         .align(RectAlign::BOTTOM_START)
@@ -286,12 +297,27 @@ impl ToolbarView<'_> {
                         .show(|ui| self.design_menu(ui, &mut command));
                 }
                 Slot::ToolsMenu => {
-                    let response = menu_button(ui, rect, "Tools")
-                        .on_hover_text("Measuring, framing and scan visibility");
+                    let response = menu_button(ui, rect, "Tools", false)
+                        .on_hover_text("Measuring, framing, colour maps and scan visibility");
                     egui::Popup::menu(&response)
                         .align(RectAlign::BOTTOM_START)
                         .gap(4.0)
                         .show(|ui| self.tools_menu(ui, &mut command));
+                }
+                Slot::MapsMenu => {
+                    let response = menu_button(
+                        ui,
+                        rect,
+                        "Maps",
+                        self.maps_available && self.active_map.is_some(),
+                    )
+                    .on_hover_text(
+                        "Viewport colour maps: wall thickness, proximal contacts and occlusal clearance",
+                    );
+                    egui::Popup::menu(&response)
+                        .align(RectAlign::BOTTOM_START)
+                        .gap(4.0)
+                        .show(|ui| self.maps_menu(ui, &mut command));
                 }
             }
         }
@@ -469,6 +495,30 @@ impl ToolbarView<'_> {
             .clicked()
             {
                 *command = Some(Command::ShowRole(role, !on));
+            }
+        }
+        ui.separator();
+        self.maps_menu(ui, command);
+    }
+
+    fn maps_menu(&self, ui: &mut Ui, command: &mut Option<Command>) {
+        for kind in ColorMapKind::ALL {
+            let on = self.maps_available && self.active_map == Some(kind);
+            if menu_item(ui, kind.icon(), kind.label(), "", self.maps_available, on)
+                .on_hover_text(kind.description())
+                .on_disabled_hover_text("Available from the Anatomy step once a crown is built")
+                .clicked()
+            {
+                *command = Some(Command::ToggleColorMap(kind));
+            }
+        }
+        if self.maps_available && self.active_map.is_some() {
+            ui.separator();
+            if menu_item(ui, Icon::Close, "Hide colour map", "", true, false)
+                .on_hover_text("Turn off the active colour map")
+                .clicked()
+            {
+                *command = Some(Command::ClearColorMap);
             }
         }
     }
@@ -706,7 +756,7 @@ fn tool_button(ui: &mut Ui, rect: Rect, icon: Icon, enabled: bool, selected: boo
 }
 
 /// Text button with a dropdown arrow at `rect`, which opens a menu.
-fn menu_button(ui: &mut Ui, rect: Rect, label: &str) -> Response {
+fn menu_button(ui: &mut Ui, rect: Rect, label: &str, active: bool) -> Response {
     let p = widgets::palette(ui);
     let response = ui.interact(
         rect,
@@ -714,7 +764,7 @@ fn menu_button(ui: &mut Ui, rect: Rect, label: &str) -> Response {
         Sense::click(),
     );
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
-    let (fill, ink) = widgets::button_colors(&p, &response, true, open);
+    let (fill, ink) = widgets::button_colors(&p, &response, true, open || active);
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(RADIUS_SM), fill);
     let galley = painter.layout_no_wrap(label.to_owned(), FontId::proportional(SIZE_BODY), ink);
@@ -1097,6 +1147,8 @@ mod tests {
                     lower_visible: None,
                     active_tool: None,
                     expert: false,
+                    active_map: None,
+                    maps_available: false,
                 }
                 .show(ui, viewport);
                 picked = picked.or(command);

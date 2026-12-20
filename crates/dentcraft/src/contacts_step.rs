@@ -604,6 +604,7 @@ fn run(job: Job) -> Result<Outcome, String> {
 /// The viewport tool of the step: draws the crown coloured by distance.
 pub struct ContactsTool {
     mesh: Rc<RefCell<Option<Arc<MeshData>>>>,
+    color_override: Rc<RefCell<Option<Arc<MeshData>>>>,
 }
 
 impl Tool for ContactsTool {
@@ -624,12 +625,12 @@ impl Tool for ContactsTool {
             vertex_colors: true,
             clip: false,
         };
-        self.mesh
+        let mesh = self
+            .color_override
             .borrow()
             .clone()
-            .map(|m| (item, m))
-            .into_iter()
-            .collect()
+            .or_else(|| self.mesh.borrow().clone());
+        mesh.map(|m| (item, m)).into_iter().collect()
     }
 }
 
@@ -652,6 +653,7 @@ pub struct ContactsStep {
     pub reference: MapReference,
     map_available: bool,
     mesh: Rc<RefCell<Option<Arc<MeshData>>>>,
+    color_override: Rc<RefCell<Option<Arc<MeshData>>>>,
     wanted: Option<Shown>,
     shown: Option<Shown>,
     failed: Option<Shown>,
@@ -676,7 +678,7 @@ pub struct ContactsStep {
 }
 
 /// The loaded scan of the jaw opposite `tooth`'s.
-fn antagonist_scan(objects: &[SceneObject], tooth: Fdi) -> Option<&SceneObject> {
+pub(crate) fn antagonist_scan(objects: &[SceneObject], tooth: Fdi) -> Option<&SceneObject> {
     let role = match tooth.arch() {
         Arch::Upper => ScanRole::Lower,
         Arch::Lower => ScanRole::Upper,
@@ -691,6 +693,7 @@ impl ContactsStep {
         let (tx, rx) = channel();
         Self {
             mesh: Rc::default(),
+            color_override: Rc::default(),
             reference: MapReference::All,
             map_available: false,
             wanted: None,
@@ -719,7 +722,13 @@ impl ContactsStep {
     pub fn tool(&self) -> Box<dyn Tool> {
         Box::new(ContactsTool {
             mesh: self.mesh.clone(),
+            color_override: self.color_override.clone(),
         })
+    }
+
+    /// Replaces the drawn crown with a viewport colour map when the user toggles one.
+    pub fn set_color_override(&mut self, mesh: Option<Arc<MeshData>>) {
+        *self.color_override.borrow_mut() = mesh;
     }
 
     /// A job is running or the shown map is out of date.
