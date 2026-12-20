@@ -364,8 +364,20 @@ fn run(key: Key, stamp: Stamp, source: &LibrarySource) -> Result<Outcome, String
 const FIT_RETRY_BUDGET: std::time::Duration = if cfg!(debug_assertions) {
     std::time::Duration::from_secs(300)
 } else {
-    std::time::Duration::from_secs(20)
+    std::time::Duration::from_secs(60)
 };
+
+/// Whether a rigid-seating build failure should be retried with an axial lift.
+fn retries_with_lift(err: &DesignError) -> bool {
+    matches!(
+        err,
+        DesignError::CrownIntersection
+            | DesignError::CrownThickness { .. }
+            | DesignError::CrownBuildBudget {
+                stage: "thickness correction" | "cervical unfolding",
+            }
+    )
+}
 
 /// Places `template` on the key's inner surface and builds the crown, with the tooth's mesial
 /// direction as placed.
@@ -414,10 +426,8 @@ fn fit(
     // translation, in four bounded attempts; never resize the library anatomy.
     if preserve_dimensions && relief.dot(inner.axis) > 0.0 {
         for fraction in [0.25, 0.5, 0.75, 1.0] {
-            if !matches!(
-                built,
-                Err(DesignError::CrownIntersection | DesignError::CrownThickness { .. })
-            ) || fit_started.elapsed() >= FIT_RETRY_BUDGET
+            if !built.as_ref().is_err_and(retries_with_lift)
+                || fit_started.elapsed() >= FIT_RETRY_BUDGET
             {
                 break;
             }
@@ -1094,5 +1104,143 @@ mod tests {
         let broken = LibrarySource::load(Some(&dir));
         let err = template_for(&broken, t(11), &params).err().unwrap();
         assert!(err.contains("could not be loaded"), "{err}");
+    }
+
+    #[test]
+    fn lift_retry_covers_folds_and_thickness_budget_stops() {
+        assert!(retries_with_lift(&DesignError::CrownIntersection));
+        assert!(retries_with_lift(&DesignError::CrownThickness {
+            deficit: 0.25
+        }));
+        assert!(retries_with_lift(&DesignError::CrownBuildBudget {
+            stage: "thickness correction",
+        }));
+        assert!(retries_with_lift(&DesignError::CrownBuildBudget {
+            stage: "cervical unfolding",
+        }));
+        assert!(!retries_with_lift(&DesignError::InvalidCrownSurface));
+        assert!(!retries_with_lift(&DesignError::UnsupportedCrownOutline));
+        assert!(!retries_with_lift(&DesignError::CrownBuildBudget {
+            stage: "margin offset",
+        }));
+    }
+
+    #[test]
+    fn library_cervical_fold_clears_with_axial_lift_and_keeps_library_crown() {
+        // Scalloped die paired with a tall, cervically flared library cap: deep
+        // rigid seating folds the cervical band over the high margin, while an
+        // axial lift clears the fold and retains the library crown with a note.
+        let mut die = dentcraft_design::prepared_stump(&dentcraft_design::StumpParams {
+            base_radius: 3.4,
+            top_radius: 2.8,
+            height: 2.5,
+            margin_height: 5.0,
+            plate_half_width: 7.0,
+            segments: 96,
+            wall_steps: 12,
+            ..Default::default()
+        })
+        .unwrap();
+        let scallop = |p: &mut DVec3| {
+            let r = (p.x * p.x + p.y * p.y).sqrt();
+            if r > 1e-12 {
+                let scale = (r / 3.4).min(1.0);
+                p.z += 2.8 * (p.x / r) * scale;
+            }
+            if r > 3.4 + 1e-6 {
+                p.z -= (r - 3.4) * 0.5;
+            }
+        };
+        die.mesh.positions.iter_mut().for_each(scallop);
+        die.margin.iter_mut().for_each(scallop);
+        let inner = Arc::new(
+            dentcraft_design::inner_surface(
+                &die.mesh,
+                &die.region,
+                &die.margin,
+                die.axis,
+                &dentcraft_design::InnerSurfaceParams {
+                    grid_step: 0.1,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+
+        let (mut mesh, _) = dentcraft_design::synthetic::crown_template(3.4, 13.8, 64, 48).unwrap();
+        for p in &mut mesh.positions {
+            let flare = if p.z <= 0.46 {
+                1.0 + 0.65 * (p.z / 0.46).clamp(0.0, 1.0)
+            } else {
+                let u = ((p.z - 0.46) / 4.04).clamp(0.0, 1.0);
+                1.0 + 0.65 * (1.0 - u * u * (3.0 - 2.0 * u))
+            };
+            p.x *= flare;
+            p.y *= flare;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-anatomy-step-lift-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tooth35.stl"),
+            dentcraft_io::write_stl_binary(&mesh),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("library.json"),
+            r#"{ "teeth": [ { "file": "tooth35.stl", "serves": [35], "occlusal": [0, 0, 1],
+                "facial": [0, 1, 0], "cervical": [0, 3.4, 0] } ] }"#,
+        )
+        .unwrap();
+        let lib = LibrarySource::load(Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lib.error, None);
+
+        let tooth = t(35);
+        let template = template_for(&lib, tooth, &ShapeParams::default()).unwrap();
+        let deep = dentcraft_design::original_size_placement(
+            &inner,
+            &template.mesh,
+            &template.cervical,
+            inner.axis,
+            None,
+            1.0,
+        );
+        let unlifted = build_crown(
+            &inner,
+            &template.mesh,
+            &template.cervical,
+            deep,
+            &BuildParams::new(1.0, 0.6),
+        );
+        assert!(
+            unlifted.as_ref().is_err_and(retries_with_lift),
+            "fixture must fail at unlifted deep seating with a retryable fold/budget error, got {unlifted:?}"
+        );
+
+        let key = Key {
+            tooth,
+            surface: inner,
+            anatomy: AnatomyDesign::default(),
+            forward: None,
+            min_occlusal: 1.0,
+            min_wall: 0.6,
+        };
+        let stamp = Stamp::of(&Case::new("lift-test"), tooth);
+        let outcome = run(key, stamp, &lib).unwrap();
+        let note = outcome
+            .note
+            .as_deref()
+            .expect("expected a lift note when deep seating folded");
+        assert!(
+            note.contains("Raised") && note.contains("cervical fold"),
+            "expected lift note, got: {note}"
+        );
+        assert!(
+            !note.contains("parametric"),
+            "should keep the library crown via lift rather than falling back: {note}"
+        );
     }
 }

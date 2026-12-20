@@ -113,14 +113,14 @@ pub struct CrownReport {
     pub max_thickening: f64,
 }
 
-/// Wall-clock budget for a single [`build_crown`] call. Generous in debug builds
-/// where `cargo test` runs many unoptimised geometry tests in parallel on the shared
-/// rayon pool; deterministic iteration, stagnation, sample and displacement bounds
-/// still apply in all builds.
+/// Last-resort wall-clock backstop for a single [`build_crown`] call, set well
+/// above worst-case normal builds so results do not depend on machine speed;
+/// deterministic iteration, stagnation, sample and displacement bounds do the
+/// primary bounding in all builds.
 const BUILD_TIME_BUDGET: Duration = if cfg!(debug_assertions) {
     Duration::from_secs(300)
 } else {
-    Duration::from_secs(15)
+    Duration::from_secs(60)
 };
 const MAX_UNFOLD_ITERS: usize = 4096;
 const MAX_THICKEN_ITERS: usize = 160;
@@ -1454,9 +1454,7 @@ fn unfold_band(
             return Err(DesignError::CrownIntersection);
         }
     }
-    Err(DesignError::CrownBuildBudget {
-        stage: "cervical unfolding",
-    })
+    Err(DesignError::CrownIntersection)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1593,23 +1591,15 @@ fn thicken_with_budget(
     let initial = outer.positions.clone();
     let mut result = Err(DesignError::CrownIntersection);
     // Normal directions help thin blades; radial rays remain the robust
-    // alternative on concave/scalloped caps. Split the remaining wall-clock
-    // budget so a slow normal-direction pass cannot starve the radial retry.
+    // alternative on concave/scalloped caps. Keep the full time backstop for
+    // both passes and never fall through to the radial pass after a timeout,
+    // so slower machines cannot pick a different pass's geometry.
     for radial_only in [false, true] {
-        let now = Instant::now();
-        if now >= budget.deadline {
+        if budget.expired() {
             return Err(DesignError::CrownBuildBudget {
                 stage: "thickness correction",
             });
         }
-        let pass_budget = BuildBudget {
-            deadline: if !radial_only {
-                now + budget.deadline.saturating_duration_since(now) / 2
-            } else {
-                budget.deadline
-            },
-            ..*budget
-        };
         outer.positions.clone_from(&initial);
         result = thicken_pass(
             outer,
@@ -1619,9 +1609,9 @@ fn thicken_with_budget(
             margin,
             (polar, reference, radial_only),
             params,
-            &pass_budget,
+            budget,
         );
-        if result.is_ok() {
+        if result.is_ok() || budget.expired() {
             break;
         }
     }
@@ -2917,6 +2907,12 @@ mod tests {
 
     #[test]
     fn build_crown_respects_time_and_sample_budgets() {
+        const {
+            assert!(
+                BUILD_TIME_BUDGET.as_secs() >= 60,
+                "wall-clock backstop must stay well above normal builds"
+            );
+        }
         let inner = small_inner();
         let (template, cervical) = crown_template(4.0, 5.0, 16, 4).unwrap();
         let placement = auto_placement(&inner, &template, &cervical, DVec3::Z, None);
@@ -2950,38 +2946,169 @@ mod tests {
                 stage: "thickness correction"
             }
         );
+
+        // An expired time budget in thicken_with_budget stops immediately without
+        // mutating the cap or falling through to the radial-only pass.
+        let mut cap = template.clone();
+        let before = cap.positions.clone();
+        let locked = vec![false; cap.positions.len()];
+        let reference: Vec<_> = (0..cap.triangles.len())
+            .map(|i| cap.triangle_cross(i))
+            .collect();
+        let bvh = Bvh::build(&inner.mesh);
+        let margin: Vec<_> = inner
+            .boundary
+            .iter()
+            .map(|&v| inner.mesh.positions[v as usize])
+            .collect();
+        let polar = Polar {
+            origin: centroid(&inner.mesh, &inner.boundary).unwrap(),
+            x: DVec3::X,
+            y: DVec3::Y,
+            z: DVec3::Z,
+        };
+        let err = thicken_with_budget(
+            &mut cap,
+            &locked,
+            &inner,
+            &bvh,
+            &margin,
+            (polar, &reference),
+            &params,
+            &expired,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            DesignError::CrownBuildBudget {
+                stage: "thickness correction"
+            }
+        );
+        assert_eq!(cap.positions, before);
     }
 
     #[test]
     fn runaway_thickness_correction_returns_within_bound() {
         // Synthetic case that triggers non-converging thickness marching: an
-        // unreachable wall thickness right above the locked cervical ring
-        // pushes free vertices outward every iteration without closing the
-        // deficit near the boundary. Without displacement/sample bounds this
-        // stretches cervical triangles and causes quadratic sample blow-up.
+        // unreachable 25 mm thickness pushes free vertices outward every
+        // iteration. Without displacement/sample bounds, 160 iterations march
+        // ~48 mm and cause quadratic barycentric sample blow-up; with the
+        // default bounds, public `build_crown` stops deterministically at the
+        // 8 mm thickening cap.
         let mut inner = small_inner();
         for p in &mut inner.mesh.positions {
             *p *= 0.25;
         }
         let (template, cervical) = crown_template(1.0, 1.2, 16, 4).unwrap();
         let placement = auto_placement(&inner, &template, &cervical, DVec3::Z, None);
-        let impossible = CrownParams {
+        let runaway = CrownParams {
+            margin_thickness: 0.08,
+            min_wall: 25.0,
+            min_occlusal: 25.0,
+            thickness_ramp: 1.0,
+        };
+        // Public build_crown with default limits must hit the convergence
+        // budget cap rather than running all 160 iterations into CrownThickness.
+        let err = build_crown(&inner, &template, &cervical, placement, &runaway).unwrap_err();
+        assert_eq!(
+            err,
+            DesignError::CrownBuildBudget {
+                stage: "thickness correction"
+            }
+        );
+
+        // With a tiny ramp right above the locked cervical ring, the worst
+        // deficit stalls next to the margin; verify the stall guard stops
+        // thickening well before the 8 mm cap (and far below 160 * 0.3 = 48 mm).
+        let stalled = CrownParams {
             margin_thickness: 0.08,
             min_wall: 25.0,
             min_occlusal: 25.0,
             thickness_ramp: 0.05,
         };
-        // Public build_crown must terminate on the default bounds instead of spinning.
-        let err = build_crown(&inner, &template, &cervical, placement, &impossible).unwrap_err();
+        let bvh = Bvh::build(&inner.mesh);
+        let polar = Polar {
+            origin: centroid(&inner.mesh, &inner.boundary).unwrap(),
+            x: DVec3::X,
+            y: DVec3::Y,
+            z: DVec3::Z,
+        };
+        let margin_angles = polar.ordered(&inner.mesh, &inner.boundary).unwrap();
+        let margin: Vec<_> = margin_angles
+            .iter()
+            .map(|v| inner.mesh.positions[v.1 as usize])
+            .collect();
+        let (offset, offset_angles) =
+            offset_margin(&margin, polar, stalled.margin_thickness).unwrap();
+        let center = centroid(&template, &cervical).unwrap();
+        let mut cap = template.clone();
+        for p in &mut cap.positions {
+            let q = (*p - center) * placement.scale;
+            *p = placement.origin + DVec3::X * q.x + DVec3::Y * q.y + DVec3::Z * q.z;
+        }
+        let mut outer_angles = polar.ordered(&cap, &cervical).unwrap();
+        refine_cervical(&mut cap, &mut outer_angles, &offset_angles, polar);
+        let mut locked = vec![false; cap.positions.len()];
+        let mut disp = vec![DVec3::ZERO; cap.positions.len()];
+        for &(angle, v) in &outer_angles {
+            let (a, b) = bracket(&offset_angles, angle);
+            let (pa, pb) = (
+                offset[offset_angles[a].1 as usize],
+                offset[offset_angles[b].1 as usize],
+            );
+            let t = angular_fraction(polar, pa, pb, angle);
+            disp[v as usize] = pa.lerp(pb, t) - cap.positions[v as usize];
+            locked[v as usize] = true;
+        }
+        let placed = cap.positions.clone();
+        let height = cap
+            .positions
+            .iter()
+            .map(|p| (*p - placement.origin).dot(polar.z))
+            .fold(0.0, f64::max);
+        let _ = blend_cervical(
+            &mut cap,
+            &placed,
+            &outer_angles,
+            &disp,
+            &locked,
+            height,
+            polar,
+            2.0,
+        );
+        let reference: Vec<_> = (0..cap.triangles.len())
+            .map(|i| cap.triangle_cross(i))
+            .collect();
+        let before = cap.positions.clone();
+        let err = thicken(
+            &mut cap,
+            &locked,
+            &inner,
+            &bvh,
+            &margin,
+            (polar, &reference),
+            &stalled,
+        )
+        .unwrap_err();
+        let max_disp = cap
+            .positions
+            .iter()
+            .zip(&before)
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0_f64, f64::max);
         assert!(
             matches!(
                 err,
-                DesignError::CrownBuildBudget {
-                    stage: "thickness correction"
-                } | DesignError::CrownThickness { .. }
-                    | DesignError::CrownIntersection
+                DesignError::CrownThickness { .. }
+                    | DesignError::CrownBuildBudget {
+                        stage: "thickness correction"
+                    }
             ),
-            "unexpected error: {err:?}"
+            "unexpected error on stalled fixture: {err:?}"
+        );
+        assert!(
+            max_disp <= MAX_TOTAL_THICKENING_MM + 0.35,
+            "thickness correction exceeded displacement bound: {max_disp:.3} mm"
         );
 
         // Tight displacement and iteration bounds return their specific errors deterministically.
@@ -2994,7 +3121,7 @@ mod tests {
             &template,
             &cervical,
             placement,
-            &impossible,
+            &runaway,
             &tight_disp,
         )
         .unwrap_err();
@@ -3014,7 +3141,7 @@ mod tests {
             &template,
             &cervical,
             placement,
-            &impossible,
+            &runaway,
             &tight_iters,
         )
         .unwrap_err();
@@ -3053,7 +3180,8 @@ mod tests {
         assert_eq!(err, DesignError::CrownIntersection);
 
         // Two oppositely wound triangles sharing one free vertex oscillate
-        // forever inside the 0.5 mm move radius unless stopped by the budget.
+        // forever inside the 0.5 mm move radius unless stopped by the iteration
+        // limit, which returns CrownIntersection so callers still retry axial lifts.
         let mut opposing = TriMesh::new(
             vec![
                 DVec3::new(0.0, 0.0, 1.0),
@@ -3077,12 +3205,7 @@ mod tests {
             &tight,
         )
         .unwrap_err();
-        assert_eq!(
-            err,
-            DesignError::CrownBuildBudget {
-                stage: "cervical unfolding"
-            }
-        );
+        assert_eq!(err, DesignError::CrownIntersection);
 
         let expired = BuildBudget::with_duration(Duration::ZERO);
         let err = unfold_band(
