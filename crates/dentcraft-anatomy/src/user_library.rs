@@ -377,7 +377,7 @@ fn build_open(
     let (cx, cy) = (centre.x, centre.y);
     let angle = |q: DVec3| (q.x - cx).atan2(q.y - cy);
     // Seen from occlusal the outward crown's cervical line runs counter-clockwise, its angle
-    // from +Y (facial) towards +X falling steadily (equivalently positive signed XY area).
+    // from +Y (facial) towards +X falling steadily.
     let n = cervical.len();
     let turning: f64 = (0..n)
         .map(|k| {
@@ -385,7 +385,7 @@ fn build_open(
             (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
         })
         .sum();
-    if turning > -1.0 && cervical_signed_area2(&crown, &cervical) <= 1e-6 {
+    if turning > -1.0 {
         return Err(
             "the open crown's boundary is not a cervical line round its occlusal axis".into(),
         );
@@ -645,26 +645,6 @@ fn build(
     ))
 }
 
-/// Signed twice-area of the cervical loop projected onto the XY plane (positive when running
-/// counter-clockwise seen from `+Z`).
-fn cervical_signed_area2(mesh: &TriMesh, cervical: &[u32]) -> f64 {
-    let pts: Vec<DVec3> = cervical
-        .iter()
-        .filter_map(|&v| mesh.positions.get(v as usize).copied())
-        .filter(|p| p.is_finite())
-        .collect();
-    if pts.len() < 3 {
-        return 0.0;
-    }
-    let mut area2 = 0.0;
-    for i in 0..pts.len() {
-        let a = pts[i];
-        let b = pts[(i + 1) % pts.len()];
-        area2 += a.x * b.y - b.x * a.y;
-    }
-    if area2.is_finite() { area2 } else { 0.0 }
-}
-
 /// Area centroid of the cervical outline in XY with edge-length-weighted Z, falling back to
 /// unweighted vertex mean when the projected polygon is degenerate.
 fn cervical_area_centroid(mesh: &TriMesh, cervical: &[u32]) -> DVec3 {
@@ -865,7 +845,9 @@ pub(crate) fn repair_radial(mesh: &mut TriMesh, cervical: &[u32]) -> Result<Radi
         }
     }
     let final_move = largest(mesh);
-    if radially_failing(mesh, pole, 0.0).is_empty() && final_move <= REPAIR_MAX_MOVE {
+    if final_move <= REPAIR_MAX_MOVE
+        && radially_failing(mesh, pole, RADIAL_ACCEPT_MARGIN).is_empty()
+    {
         return Ok(RadialRepair {
             faces,
             largest_move: final_move,

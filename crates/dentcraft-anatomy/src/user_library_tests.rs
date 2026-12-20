@@ -464,16 +464,72 @@ fn radial_pole_uses_cervical_area_centroid_and_handles_degenerate_loops() {
     assert!(dpole.is_finite() && (dpole - DVec3::new(1.0, 2.0, 0.49)).length() < 1e-9);
 }
 
+/// An open dome with an asymmetric, unevenly-sampled cervical outline (42 columns on the facial
+/// `+Y` arc and 6 on the lingual `-Y` arc, slightly wider facially than lingually) so the
+/// unweighted cervical vertex mean sits far facially of the geometric area centroid.
+fn asymmetric_dome(half_md: f64, half_bl: f64, height: f64) -> TriMesh {
+    let rows = 10;
+    let facial_cols = 42;
+    let lingual_cols = 6;
+    let cols = facial_cols + lingual_cols;
+    let angles: Vec<f64> =
+        (0..facial_cols)
+            .map(|i| std::f64::consts::PI * i as f64 / facial_cols as f64)
+            .chain((0..lingual_cols).map(|i| {
+                std::f64::consts::PI + std::f64::consts::PI * i as f64 / lingual_cols as f64
+            }))
+            .collect();
+    let mut positions = Vec::new();
+    for r in 0..rows {
+        let phi = std::f64::consts::FRAC_PI_2 * r as f64 / rows as f64;
+        for &th in &angles {
+            let ovoid = 1.0 + 0.12 * th.sin();
+            positions.push(DVec3::new(
+                half_md * ovoid * phi.cos() * th.cos(),
+                half_bl * phi.cos() * th.sin(),
+                height * phi.sin(),
+            ));
+        }
+    }
+    let top = positions.len() as u32;
+    positions.push(DVec3::new(0.0, 0.0, height));
+    let v = |r: usize, c: usize| (r * cols + c % cols) as u32;
+    let mut triangles = Vec::new();
+    for c in 0..cols {
+        for r in 0..rows - 1 {
+            triangles.push([v(r, c), v(r, c + 1), v(r + 1, c + 1)]);
+            triangles.push([v(r, c), v(r + 1, c + 1), v(r + 1, c)]);
+        }
+        triangles.push([v(rows - 1, c), v(rows - 1, c + 1), top]);
+    }
+    TriMesh::new(positions, triangles)
+}
+
 #[test]
 fn non_single_valued_canine_and_molar_features_are_repaired_not_rejected() {
     let p = CrownParams::default();
+    let cols = 48;
 
-    // Synthetic molar-like open crown (FDI 16) with an occlusal fissure fold that produces
-    // faces seen from behind about the cervical axis.
-    let mut molar = crate::setup::tests::dome(5.0, 5.5, 7.5, 48);
-    let v_molar = 8 * 48 + 6;
-    let q = molar.positions[v_molar];
-    molar.positions[v_molar] += DVec3::new(-q.y, q.x, 0.0).normalize() * 0.45 - DVec3::Z * 0.45;
+    // Synthetic molar-like open crown (FDI 16) with an asymmetric cervical outline (crowded
+    // vertex mean != area centroid) and a deep lingual overhang directly above the locked
+    // cervical line that requires > 1.0 mm of local repair.
+    let mut molar = asymmetric_dome(5.0, 5.5, 7.5);
+    let molar_cervical: Vec<u32> = (0..cols as u32).collect();
+    let molar_mean = molar_cervical
+        .iter()
+        .map(|&v| molar.positions[v as usize])
+        .sum::<DVec3>()
+        / cols as f64;
+    let molar_area_c = cervical_area_centroid(&molar, &molar_cervical);
+    assert!(
+        (molar_mean - molar_area_c).length() > 1.5,
+        "molar fixture must exercise area centroid vs vertex mean"
+    );
+    for c in 44..=46 {
+        let base_z = molar.positions[c].z;
+        molar.positions[cols + c].z = base_z - 1.15;
+        molar.positions[cols + c].y -= 0.2;
+    }
     let molar_lib = open_library_for("molar16", &molar, &[16]);
     let (t16, repair16) = molar_lib
         .crown_with_repair(Fdi::new(16).unwrap(), &p)
@@ -481,21 +537,45 @@ fn non_single_valued_canine_and_molar_features_are_repaired_not_rejected() {
         .unwrap();
     assert!(repair16.faces > 0, "molar fixture must fail radially first");
     assert!(
-        radially_failing(&t16.mesh, radial_pole(&t16.mesh, &t16.cervical), 0.0).is_empty(),
-        "molar 16 still has radially failing faces"
+        repair16.largest_move > 1.0 && repair16.largest_move <= REPAIR_MAX_MOVE,
+        "molar repair move {:.3} mm should exceed old 1 mm cap within 2 mm budget",
+        repair16.largest_move
+    );
+    assert!(
+        radially_failing(
+            &t16.mesh,
+            radial_pole(&t16.mesh, &t16.cervical),
+            RADIAL_ACCEPT_MARGIN
+        )
+        .is_empty(),
+        "molar 16 still has faces below RADIAL_ACCEPT_MARGIN"
     );
     assert!(closed_volume(&t16) > 0.0);
     assert_eq!(t16.mesh.boundary_loops().len(), 1);
 
-    // Synthetic canine-like open crown (FDI 13 and 33) with a 2.5 mm mesial/distal CEJ scallop
-    // and a local lingual overhang right above the locked cervical line.
-    let mut canine = crate::setup::tests::dome(3.5, 4.0, 10.0, 48);
+    // Synthetic canine-like open crown (FDI 13 and 33) with an asymmetric cervical outline,
+    // a 2.5 mm mesial/distal CEJ scallop and a lingual overhang right above the locked cervix
+    // that exceeds the old 1.0 mm repair limit.
+    let mut canine = asymmetric_dome(3.5, 4.0, 10.0);
+    let canine_cervical: Vec<u32> = (0..cols as u32).collect();
+    let canine_mean = canine_cervical
+        .iter()
+        .map(|&v| canine.positions[v as usize])
+        .sum::<DVec3>()
+        / cols as f64;
+    let canine_area_c = cervical_area_centroid(&canine, &canine_cervical);
+    assert!(
+        (canine_mean - canine_area_c).length() > 1.2,
+        "canine fixture must exercise area centroid vs vertex mean"
+    );
     for pos in &mut canine.positions {
         let xf = (pos.x / 3.5).clamp(-1.0, 1.0);
         pos.z += 2.5 * xf * xf * (1.0 - (pos.z / 10.0).clamp(0.0, 1.0));
     }
-    for c in 35..=37 {
-        canine.positions[2 * 48 + c] += DVec3::new(0.0, -0.6, -1.6);
+    for c in 44..=46 {
+        let base_z = canine.positions[c].z;
+        canine.positions[cols + c].z = base_z - 1.15;
+        canine.positions[cols + c].y -= 0.2;
     }
     let canine_lib = open_library_for("canine13_33", &canine, &[13, 33]);
     for code in [13, 33] {
@@ -505,8 +585,18 @@ fn non_single_valued_canine_and_molar_features_are_repaired_not_rejected() {
             .unwrap();
         assert!(repair.faces > 0, "{code}: fixture must fail radially first");
         assert!(
-            radially_failing(&t.mesh, radial_pole(&t.mesh, &t.cervical), 0.0).is_empty(),
-            "{code}: canine still has radially failing faces"
+            repair.largest_move > 1.0 && repair.largest_move <= REPAIR_MAX_MOVE,
+            "{code}: canine repair move {:.3} mm should exceed old 1 mm cap within 2 mm budget",
+            repair.largest_move
+        );
+        assert!(
+            radially_failing(
+                &t.mesh,
+                radial_pole(&t.mesh, &t.cervical),
+                RADIAL_ACCEPT_MARGIN
+            )
+            .is_empty(),
+            "{code}: canine still has faces below RADIAL_ACCEPT_MARGIN"
         );
         assert!(closed_volume(&t) > 0.0, "{code}: inward normals");
         assert_eq!(t.mesh.boundary_loops().len(), 1, "{code}");
@@ -515,44 +605,114 @@ fn non_single_valued_canine_and_molar_features_are_repaired_not_rejected() {
 
 #[test]
 fn grazing_radial_faces_below_ideal_margin_are_accepted_within_budget() {
-    // A bulbous open cap whose lower flare approaches the radial ray from the cervical pole
-    // (0 < cos < 0.05): already strictly radially single-valued for build_crown, so repair_radial
-    // must not reject it even if smoothing cannot reach the ideal 0.05 cosine cushion.
-    let cols = 48;
-    let rings: &[(f64, f64)] = &[
-        (2.4, 0.0),
-        (2.6, 1.6),
-        (4.15, 2.6),
-        (4.6, 4.0),
-        (4.0, 5.8),
-        (2.4, 7.0),
-    ];
+    // A low open cap with an asymmetric cervical sampling (42 facial + 6 lingual columns) whose
+    // faces sit strictly between RADIAL_ACCEPT_MARGIN (1e-3) and RADIAL_MARGIN (0.05). Because
+    // Laplacian smoothing with a locked z = 0 boundary flattens the cap toward z = 0 (where the
+    // cosine stays around 0.01 / 3.4 ≈ 0.003), smoothing can never reach RADIAL_MARGIN = 0.05;
+    // repair_radial must accept the cap within RADIAL_ACCEPT_MARGIN rather than rejecting it.
+    let facial_cols = 42;
+    let lingual_cols = 6;
+    let cols = facial_cols + lingual_cols;
+    let angles: Vec<f64> =
+        (0..facial_cols)
+            .map(|i| std::f64::consts::PI * i as f64 / facial_cols as f64)
+            .chain((0..lingual_cols).map(|i| {
+                std::f64::consts::PI + std::f64::consts::PI * i as f64 / lingual_cols as f64
+            }))
+            .collect();
+    let rings: &[(f64, f64)] = &[(4.5, 0.0), (2.25, 0.04)];
     let mut positions = Vec::new();
     for &(r, z) in rings {
-        for c in 0..cols {
-            let th = std::f64::consts::TAU * c as f64 / cols as f64;
+        for &th in &angles {
             positions.push(DVec3::new(r * th.cos(), r * th.sin(), z));
         }
     }
     let top = positions.len() as u32;
-    positions.push(DVec3::new(0.0, 0.0, 7.6));
+    positions.push(DVec3::new(0.0, 0.0, 0.08));
     let v = |r: usize, c: usize| (r * cols + c % cols) as u32;
     let mut triangles = Vec::new();
     for c in 0..cols {
-        for r in 0..rings.len() - 1 {
-            triangles.push([v(r, c), v(r, c + 1), v(r + 1, c + 1)]);
-            triangles.push([v(r, c), v(r + 1, c + 1), v(r + 1, c)]);
-        }
-        triangles.push([v(rings.len() - 1, c), v(rings.len() - 1, c + 1), top]);
+        triangles.push([v(0, c), v(0, c + 1), v(1, c + 1)]);
+        triangles.push([v(0, c), v(1, c + 1), v(1, c)]);
+        triangles.push([v(1, c), v(1, c + 1), top]);
     }
     let mut mesh = TriMesh::new(positions, triangles);
     let cervical: Vec<u32> = (0..cols as u32).collect();
     let pole = radial_pole(&mesh, &cervical);
     assert!(
+        radially_failing(&mesh, pole, RADIAL_ACCEPT_MARGIN).is_empty(),
+        "fixture must start above RADIAL_ACCEPT_MARGIN"
+    );
+    assert!(
         !radially_failing(&mesh, pole, RADIAL_MARGIN).is_empty(),
         "fixture must fail the ideal 0.05 cosine margin"
     );
     let repair = repair_radial(&mut mesh, &cervical).unwrap();
-    assert!(radially_failing(&mesh, pole, 0.0).is_empty());
+    assert!(radially_failing(&mesh, pole, RADIAL_ACCEPT_MARGIN).is_empty());
     assert!(repair.largest_move <= REPAIR_MAX_MOVE);
+}
+
+#[test]
+fn repair_radial_rejects_faces_below_accept_margin() {
+    // Every vertex is locked on the cervical boundary in the z = 0 plane, far enough from the
+    // pole (0, 0, -0.01) that the face cosine is strictly positive (~7e-4) yet below
+    // RADIAL_ACCEPT_MARGIN (1e-3). repair_radial must reject it instead of accepting cos > 0.
+    let mut mesh = TriMesh::new(
+        vec![
+            DVec3::new(-30.0, -30.0, 0.0),
+            DVec3::new(30.0, -30.0, 0.0),
+            DVec3::new(30.0, 30.0, 0.0),
+            DVec3::new(-30.0, 30.0, 0.0),
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+    );
+    let cervical = [0, 1, 2, 3];
+    let pole = radial_pole(&mesh, &cervical);
+    assert!(radially_failing(&mesh, pole, 0.0).is_empty());
+    assert!(!radially_failing(&mesh, pole, RADIAL_ACCEPT_MARGIN).is_empty());
+    assert!(
+        repair_radial(&mut mesh, &cervical).is_err(),
+        "faces below RADIAL_ACCEPT_MARGIN must not be accepted"
+    );
+}
+
+#[test]
+fn open_crown_whose_cervical_centroid_lies_outside_loop_is_rejected_as_not_cervical() {
+    // A C-shaped/crescent open surface in z >= 0 whose boundary loop in XY has positive signed
+    // area (~14 mm^2), yet its area centroid (~(+2.3, 0, 0)) lies outside the crescent (r in
+    // [4.2, 5.0]) so its turning number about the centre is 0. build_open must reject it as
+    // "not a cervical line" rather than letting it fail later in radial repair.
+    let n_th = 20;
+    let n_r = 4;
+    let r_in = 4.2_f64;
+    let r_out = 5.0_f64;
+    let half_arc = 110.0_f64.to_radians();
+    let mut positions = Vec::new();
+    for i in 0..=n_th {
+        let t_th = i as f64 / n_th as f64;
+        let th = -half_arc + 2.0 * half_arc * t_th;
+        for j in 0..=n_r {
+            let t_r = j as f64 / n_r as f64;
+            let r = r_in + (r_out - r_in) * t_r;
+            let z = 3.5 * (std::f64::consts::PI * t_r).sin() * (std::f64::consts::PI * t_th).sin();
+            positions.push(DVec3::new(r * th.cos(), r * th.sin(), z));
+        }
+    }
+    let idx = |i: usize, j: usize| (i * (n_r + 1) + j) as u32;
+    let mut triangles = Vec::new();
+    for i in 0..n_th {
+        for j in 0..n_r {
+            triangles.push([idx(i, j), idx(i, j + 1), idx(i + 1, j + 1)]);
+            triangles.push([idx(i, j), idx(i + 1, j + 1), idx(i + 1, j)]);
+        }
+    }
+    let crescent = TriMesh::new(positions, triangles);
+    let lib = open_library_for("crescent", &crescent, &[14]);
+    let err = lib
+        .crown_with_repair(Fdi::new(14).unwrap(), &CrownParams::default())
+        .unwrap_err();
+    assert!(
+        err.0.contains("not a cervical line"),
+        "expected cervical-line rejection, got: {err}"
+    );
 }
