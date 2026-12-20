@@ -1,0 +1,3 @@
+# Accurate distance, thickness and collision queries with parry3d
+
+Adopt parry3d (Apache-2.0, dimforge) for point-to-mesh distance, ray casts and mesh-mesh proximity behind a small API in `dentcraft-mesh` (build a BVH once per mesh, query many times). Replace hand-written brute-force or approximate distance code where it exists (thickness checks, contact/clearance maps, margin fit) when parry gives the same or better accuracy, and measure speed before/after on a synthetic 200k-triangle mesh in a test or bench (report numbers in the PR). Tests: distances on synthetic geometry with known answers within 1e-4 mm; existing tests stay green.
