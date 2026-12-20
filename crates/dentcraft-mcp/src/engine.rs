@@ -78,13 +78,10 @@ impl Engine {
             }
         }
 
-        let library_path = match args.tooth_library.as_deref() {
-            Some("") => None,
-            Some(dir) => Some(PathBuf::from(dir)),
-            None => std::env::var_os("DENTCRAFT_TOOTH_LIBRARY")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from),
-        };
+        let library_path = resolve_tooth_library_path(
+            args.tooth_library.as_deref(),
+            std::env::var_os("DENTCRAFT_TOOTH_LIBRARY"),
+        );
         let library = match &library_path {
             Some(dir) => match ToothLibrary::load(dir) {
                 Ok(lib) => Some(lib),
@@ -213,39 +210,47 @@ impl Engine {
         Ok(output)
     }
 
-    /// Automatically picks the occlusal-most finite vertex on the tooth's arch scan along
-    /// the estimated occlusal axis and runs [`Self::detect_margin`].
+    /// Automatically picks the occlusal-most surface vertex on an isolated single-die scan
+    /// and runs [`Self::detect_margin`].
+    ///
+    /// Fails with `"no margin seed"` when the arch has more than one unit or the scan is
+    /// larger than a single isolated die (multiple components or wider than 20 mm across the
+    /// occlusal plane), because a global occlusal extremum cannot be tied to a specific FDI
+    /// tooth on multi-tooth or full-arch scans.
     pub fn auto_detect_margin(&mut self, tooth: u8) -> Result<MarginOutput, String> {
         let (seed_mm, axis) = {
             let state = self.require_case()?;
             let fdi = parse_fdi(tooth)?;
             ensure_unit_exists(&state.case, fdi)?;
             let role = arch_role(fdi);
+            let units_on_arch = state
+                .case
+                .units
+                .iter()
+                .filter(|u| arch_role(u.tooth) == role)
+                .count();
+            if units_on_arch > 1 {
+                return Err(format!(
+                    "no margin seed for tooth {fdi}: {} scan has {units_on_arch} units and \
+                     cannot be auto-seeded unambiguously",
+                    scan_role_name(role)
+                ));
+            }
             let axis = estimate_occlusal_axis(state, role, fdi)?;
             let scan = state.scans.get(&role).ok_or_else(|| {
                 format!("no {} scan loaded for tooth {fdi}", scan_role_name(role))
             })?;
-            if scan.mesh.triangle_count() == 0 {
-                return Err(format!(
-                    "{} scan '{}' contains no triangles",
-                    scan_role_name(role),
-                    scan.path.display()
-                ));
-            }
-            let top = scan
-                .mesh
-                .positions
-                .iter()
-                .copied()
-                .filter(|p| p.is_finite())
-                .max_by(|a, b| a.dot(axis).total_cmp(&b.dot(axis)))
-                .ok_or_else(|| {
+            let top = isolated_die_top_seed(&scan.mesh, axis).map_err(|reason| {
+                if let Some(detail) = reason.strip_prefix("no margin seed: ") {
+                    format!("no margin seed for tooth {fdi}: {detail}")
+                } else {
                     format!(
-                        "{} scan '{}' has no finite vertices",
+                        "{} scan '{}': {reason}",
                         scan_role_name(role),
                         scan.path.display()
                     )
-                })?;
+                }
+            })?;
             (top.to_array(), axis.to_array())
         };
         self.detect_margin(DetectMarginArgs {
@@ -1185,6 +1190,155 @@ impl Engine {
 // Helpers (reusing workspace crate conventions without duplicating algorithms)
 // ---------------------------------------------------------------------------
 
+/// Maximum in-plane extent (mm) accepted as a single isolated preparation die when
+/// auto-seeding without a saved margin or explicit seed. Wider scans (quadrants,
+/// full arches, or multi-prep blocks) cannot be tied to an FDI tooth from a global
+/// occlusal extremum alone.
+const MAX_SINGLE_DIE_SPAN_MM: f64 = 20.0;
+
+fn resolve_tooth_library_path(
+    arg: Option<&str>,
+    env_value: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    match arg {
+        Some("") => None,
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => env_value.filter(|v| !v.is_empty()).map(PathBuf::from),
+    }
+}
+
+fn isolated_die_top_seed(mesh: &TriMesh, axis: DVec3) -> Result<DVec3, String> {
+    let Some(axis) = axis.try_normalize() else {
+        return Err("occlusal axis must be finite and non-zero".into());
+    };
+    if mesh.triangles.is_empty() {
+        return Err("contains no triangles".into());
+    }
+
+    let components = mesh.connected_components();
+    let mut comp_areas: Vec<(usize, f64)> = Vec::with_capacity(components.len());
+    let mut total_area = 0.0;
+    for (idx, tris) in components.iter().enumerate() {
+        let mut area = 0.0;
+        for &ti in tris {
+            let tri = mesh.triangles[ti as usize];
+            let (Some(a), Some(b), Some(c)) = (
+                mesh.positions.get(tri[0] as usize).copied(),
+                mesh.positions.get(tri[1] as usize).copied(),
+                mesh.positions.get(tri[2] as usize).copied(),
+            ) else {
+                continue;
+            };
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                continue;
+            }
+            let sq = (b - a).cross(c - a).length_squared();
+            if sq.is_finite() && sq > 1e-24 {
+                area += 0.5 * sq.sqrt();
+            }
+        }
+        if area > 0.0 {
+            total_area += area;
+            comp_areas.push((idx, area));
+        }
+    }
+    if total_area <= 0.0 {
+        return Err("has no non-degenerate finite triangles".into());
+    }
+
+    let sig_threshold = (0.05 * total_area).min(1.0);
+    let significant: Vec<usize> = comp_areas
+        .into_iter()
+        .filter(|&(_, area)| area > sig_threshold)
+        .map(|(idx, _)| idx)
+        .collect();
+    if significant.is_empty() {
+        return Err("has no non-degenerate finite triangles".into());
+    }
+    if significant.len() > 1 {
+        return Err(format!(
+            "no margin seed: scan contains {} separate components and cannot be \
+             auto-seeded unambiguously",
+            significant.len()
+        ));
+    }
+
+    let mut used = vec![false; mesh.positions.len()];
+    for &ti in &components[significant[0]] {
+        let tri = mesh.triangles[ti as usize];
+        let (Some(a), Some(b), Some(c)) = (
+            mesh.positions.get(tri[0] as usize).copied(),
+            mesh.positions.get(tri[1] as usize).copied(),
+            mesh.positions.get(tri[2] as usize).copied(),
+        ) else {
+            continue;
+        };
+        if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+            continue;
+        }
+        let sq = (b - a).cross(c - a).length_squared();
+        if sq.is_finite() && sq > 1e-24 {
+            used[tri[0] as usize] = true;
+            used[tri[1] as usize] = true;
+            used[tri[2] as usize] = true;
+        }
+    }
+
+    let surface_pts: Vec<DVec3> = used
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &u)| u.then_some(mesh.positions[i]))
+        .collect();
+    if surface_pts.is_empty() {
+        return Err("has no finite surface vertices".into());
+    }
+
+    let e0 = axis.any_orthonormal_vector();
+    let e1 = axis.cross(e0);
+    let n = surface_pts.len() as f64;
+    let (mean_u, mean_v) = surface_pts.iter().fold((0.0, 0.0), |(su, sv), p| {
+        (su + p.dot(e0) / n, sv + p.dot(e1) / n)
+    });
+    let (mut cov_uu, mut cov_uv, mut cov_vv) = (0.0, 0.0, 0.0);
+    for p in &surface_pts {
+        let du = p.dot(e0) - mean_u;
+        let dv = p.dot(e1) - mean_v;
+        cov_uu += du * du;
+        cov_uv += du * dv;
+        cov_vv += dv * dv;
+    }
+    let angle = 0.5 * (2.0 * cov_uv).atan2(cov_uu - cov_vv);
+    let (sin, cos) = angle.sin_cos();
+    let p0 = e0 * cos + e1 * sin;
+    let p1 = -e0 * sin + e1 * cos;
+
+    let (mut min0, mut max0) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min1, mut max1) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut top = surface_pts[0];
+    let mut best_h = f64::NEG_INFINITY;
+    for &p in &surface_pts {
+        let u = p.dot(p0);
+        let v = p.dot(p1);
+        min0 = min0.min(u);
+        max0 = max0.max(u);
+        min1 = min1.min(v);
+        max1 = max1.max(v);
+        let h = p.dot(axis);
+        if h > best_h {
+            best_h = h;
+            top = p;
+        }
+    }
+    let span = (max0 - min0).max(max1 - min1);
+    if span > MAX_SINGLE_DIE_SPAN_MM {
+        return Err(format!(
+            "no margin seed: scan spans {span:.1} mm across the occlusal plane \
+             (limit {MAX_SINGLE_DIE_SPAN_MM:.0} mm for single-die auto-seeding)"
+        ));
+    }
+    Ok(top)
+}
+
 fn parse_fdi(code: u8) -> Result<Fdi, String> {
     Fdi::new(code).map_err(|e| e.to_string())
 }
@@ -1850,5 +2004,161 @@ mod tests {
         let out_sq = margin_output(t36, "follow", &square, None, false);
         assert!((out_sq.perimeter_mm - 8.0).abs() < 1e-9);
         assert_eq!(out_sq.centroid_mm, [1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn open_case_empty_tooth_library_uses_parametric_and_skips_env() {
+        use std::ffi::OsString;
+
+        assert_eq!(
+            resolve_tooth_library_path(Some(""), Some(OsString::from("/from/env"))),
+            None
+        );
+        assert_eq!(
+            resolve_tooth_library_path(None, Some(OsString::from(""))),
+            None
+        );
+        assert_eq!(
+            resolve_tooth_library_path(None, Some(OsString::from("/from/env"))),
+            Some(PathBuf::from("/from/env"))
+        );
+        assert_eq!(
+            resolve_tooth_library_path(Some("/from/arg"), Some(OsString::from("/from/env"))),
+            Some(PathBuf::from("/from/arg"))
+        );
+
+        let mut engine = Engine::default();
+        let info = engine
+            .open_case(OpenCaseArgs {
+                name: Some("parametric-explicit".into()),
+                tooth_library: Some(String::new()),
+                ..OpenCaseArgs::default()
+            })
+            .expect("Some(\"\") should fall back to parametric library");
+        assert_eq!(info.tooth_library, None);
+
+        let err = engine
+            .open_case(OpenCaseArgs {
+                name: Some("missing-lib".into()),
+                tooth_library: Some(
+                    std::env::temp_dir()
+                        .join("dentcraft-nonexistent-tooth-library-dir")
+                        .display()
+                        .to_string(),
+                ),
+                ..OpenCaseArgs::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("failed to open tooth library"), "{err}");
+    }
+
+    #[test]
+    fn isolated_die_top_seed_accepts_single_die_and_rejects_multi_tooth_and_degenerate() {
+        use dentcraft_design::{ToothParams, prepared_tooth};
+
+        // Degenerate inputs.
+        assert!(isolated_die_top_seed(&TriMesh::default(), DVec3::Z).is_err());
+        let zero_area = TriMesh::new(vec![DVec3::ZERO, DVec3::ZERO, DVec3::X], vec![[0, 1, 2]]);
+        assert!(isolated_die_top_seed(&zero_area, DVec3::Z).is_err());
+        let nan_mesh = TriMesh::new(vec![DVec3::NAN, DVec3::X, DVec3::Y], vec![[0, 1, 2]]);
+        assert!(isolated_die_top_seed(&nan_mesh, DVec3::Z).is_err());
+        assert!(isolated_die_top_seed(&zero_area, DVec3::ZERO).is_err());
+
+        // Single isolated die (including gingiva cuff, oblique rotation, duplicate vertex and
+        // a zero-area triangle) succeeds and returns the occlusal apex.
+        for gingiva in [false, true] {
+            let die = prepared_tooth(&ToothParams {
+                gingiva,
+                ..Default::default()
+            })
+            .unwrap();
+            let rot = glam::DQuat::from_axis_angle(DVec3::new(1.0, 2.0, 3.0).normalize(), 0.65);
+            let mut mesh = die.mesh.clone();
+            for p in &mut mesh.positions {
+                *p = rot * *p;
+            }
+            let dup = mesh.positions.len() as u32;
+            mesh.positions.push(mesh.positions[0]);
+            mesh.triangles.push([dup, dup, dup]);
+            let axis = (rot * die.axis).normalize();
+            let top = isolated_die_top_seed(&mesh, axis).expect("isolated die should auto-seed");
+            let expected = rot * (DVec3::Z * 12.0);
+            // prepared_tooth has a flat occlusal disc of radius ~2.25 mm at height 12 mm, so
+            // any vertex on that disc achieves the exact occlusal maximum under oblique rotation.
+            assert!(
+                (top.dot(axis) - expected.dot(axis)).abs() < 1e-6,
+                "gingiva={gingiva}: height {}, expected {}",
+                top.dot(axis),
+                expected.dot(axis)
+            );
+            assert!(
+                (top - expected).reject_from_normalized(axis).length() <= 2.3,
+                "gingiva={gingiva}: got {top}, expected on top disc around {expected}"
+            );
+        }
+
+        // Die plus separate neighbouring tooth component is rejected with "no margin seed".
+        let with_neighbour = prepared_tooth(&ToothParams {
+            neighbour_gap: 0.4,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = isolated_die_top_seed(&with_neighbour.mesh, DVec3::Z).unwrap_err();
+        assert!(err.contains("no margin seed"), "{err}");
+
+        // Single connected arch-sized mesh (> 20 mm span) is rejected with "no margin seed".
+        let wide = TriMesh::new(
+            vec![
+                DVec3::new(-25.0, -5.0, 0.0),
+                DVec3::new(25.0, -5.0, 0.0),
+                DVec3::new(25.0, 5.0, 0.0),
+                DVec3::new(-25.0, 5.0, 0.0),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let err = isolated_die_top_seed(&wide, DVec3::Z).unwrap_err();
+        assert!(err.contains("no margin seed"), "{err}");
+
+        // Multi-unit arch case is rejected by Engine::auto_detect_margin even on a single-die mesh.
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-engine-autoseed-multi-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let die = prepared_tooth(&ToothParams::default()).unwrap();
+        let scan_path = dir.join("lower.stl");
+        save_mesh(&scan_path, &die.mesh).unwrap();
+
+        let mut engine = Engine::default();
+        engine
+            .open_case(OpenCaseArgs {
+                name: Some("multi-unit-lower".into()),
+                tooth_library: Some(String::new()),
+                scans: vec![ScanInput {
+                    path: scan_path.display().to_string(),
+                    role: "lower".into(),
+                }],
+                units: vec![
+                    UnitInput {
+                        tooth: 35,
+                        kind: "crown".into(),
+                    },
+                    UnitInput {
+                        tooth: 36,
+                        kind: "crown".into(),
+                    },
+                ],
+                ..OpenCaseArgs::default()
+            })
+            .unwrap();
+        for tooth in [35, 36] {
+            let err = engine.auto_detect_margin(tooth).unwrap_err();
+            assert!(
+                err.contains("no margin seed"),
+                "tooth {tooth} unexpected error: {err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

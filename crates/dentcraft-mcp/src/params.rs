@@ -43,7 +43,9 @@ pub struct OpenCaseArgs {
     #[serde(default)]
     pub connectors: Vec<[u8; 2]>,
     /// Optional folder containing a user tooth library (`library.json` + meshes).
-    /// Falls back to `DENTCRAFT_TOOTH_LIBRARY` env var, then the built-in parametric library.
+    /// When omitted (`None`), uses `DENTCRAFT_TOOTH_LIBRARY` if set and non-empty, then
+    /// falls back to the built-in parametric library. Pass `""` to skip
+    /// `DENTCRAFT_TOOTH_LIBRARY` and use the built-in parametric library directly.
     pub tooth_library: Option<String>,
 }
 

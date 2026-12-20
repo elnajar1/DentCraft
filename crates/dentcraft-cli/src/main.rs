@@ -68,7 +68,7 @@ enum Command {
     Batch {
         /// Directory containing one subfolder per case.
         dir: PathBuf,
-        /// Output directory for exported STLs and batch-manifest.json (defaults to <dir>).
+        /// Output directory for exported STLs and batch-manifest.json (defaults to <dir>/batch-out).
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
         /// Number of cases to process in parallel (defaults to available CPU cores).
