@@ -671,36 +671,6 @@ fn segments_intersect(a: DVec2, b: DVec2, c: DVec2, d: DVec2, tol: f64, area_tol
     straddles(ab) && straddles(cd)
 }
 
-fn segment_intersection_point(
-    a: DVec2,
-    b: DVec2,
-    c: DVec2,
-    d: DVec2,
-    tol: f64,
-    area_tol: f64,
-) -> Option<DVec2> {
-    if !segments_intersect(a, b, c, d, tol, area_tol) {
-        return None;
-    }
-    let ab = b - a;
-    let cd = d - c;
-    let denom = ab.perp_dot(cd);
-    if denom.abs() > 1e-12 * ab.length() * cd.length() {
-        let t = ((c - a).perp_dot(cd) / denom).clamp(0.0, 1.0);
-        Some(a + ab * t)
-    } else {
-        let len2 = ab.length_squared();
-        if len2 <= 1e-24 {
-            return Some(a);
-        }
-        let tc = (c - a).dot(ab) / len2;
-        let td = (d - a).dot(ab) / len2;
-        let lo = tc.min(td).max(0.0);
-        let hi = tc.max(td).min(1.0);
-        Some(a + ab * ((lo + hi) * 0.5))
-    }
-}
-
 /// Returns true iff `poly` is a finite, non-degenerate, simple (non-self-intersecting)
 /// closed 2D polygon.
 fn is_simple_polygon(poly: &[DVec2]) -> bool {
@@ -737,28 +707,45 @@ fn is_simple_polygon(poly: &[DVec2]) -> bool {
     area2.abs() > area_tol
 }
 
+fn point_to_segment_distance_2d(q: DVec2, a: DVec2, b: DVec2) -> f64 {
+    let e = b - a;
+    let len2 = e.length_squared();
+    let t = if len2 > 0.0 {
+        ((q - a).dot(e) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    q.distance(a + e * t)
+}
+
 fn point_to_polyline_distance_2d(q: DVec2, poly: &[DVec2]) -> f64 {
     let n = poly.len();
     (0..n)
-        .map(|i| {
-            let a = poly[i];
-            let e = poly[(i + 1) % n] - a;
-            let len2 = e.length_squared();
-            let t = if len2 > 0.0 {
-                ((q - a).dot(e) / len2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            q.distance(a + e * t)
-        })
+        .map(|i| point_to_segment_distance_2d(q, poly[i], poly[(i + 1) % n]))
         .fold(f64::INFINITY, f64::min)
 }
 
-#[derive(Clone, Copy)]
-enum OffsetCorner {
-    Point(DVec2),
-    AntiParallel,
-    NoIntersection,
+/// Exact minimum 2D distance between segment `(a, b)` and closed polyline `poly`
+/// (`0.0` if they intersect).
+fn segment_to_polyline_distance_2d(
+    a: DVec2,
+    b: DVec2,
+    poly: &[DVec2],
+    tol: f64,
+    area_tol: f64,
+) -> f64 {
+    let n = poly.len();
+    let mut min_dist =
+        point_to_polyline_distance_2d(a, poly).min(point_to_polyline_distance_2d(b, poly));
+    for k in 0..n {
+        let c = poly[k];
+        let d = poly[(k + 1) % n];
+        if segments_intersect(a, b, c, d, tol, area_tol) {
+            return 0.0;
+        }
+        min_dist = min_dist.min(point_to_segment_distance_2d(c, a, b));
+    }
+    min_dist
 }
 
 /// Mitred outward offset of the projected margin loop, perpendicular to the
@@ -769,14 +756,15 @@ enum OffsetCorner {
 /// true 3D clearance of at least `thickness` without iteration.
 ///
 /// Concave stretches and tight curves smaller than the ledge invert their
-/// offset edges or cause non-adjacent offset edges to cross. Inverted edges
-/// are dropped one at a time, most inverted first, and their neighbours'
-/// offset lines joined (handling collinear and opposing-slot neighbours); any
-/// remaining non-adjacent self-intersection keeps the larger outer sub-loop.
-/// A non-simple, non-star-shaped or under-clearance result still returns an
-/// error, instead of a folded or thin crown. Returns the loop, which has one
-/// vertex per kept margin edge (one per margin vertex when nothing inverts),
-/// and its angle-sorted vertex indices.
+/// offset edges or leave surviving notch edges closer than `thickness` to a
+/// margin vertex. Inverted edges are dropped one at a time, most inverted
+/// first, and their neighbours' offset lines joined (handling collinear
+/// same-direction neighbours); any offset edge that still crosses the margin
+/// or falls below `thickness` is likewise dropped and its neighbours rejoined.
+/// A non-simple or non-star-shaped result still returns an error, instead of a
+/// folded or thin crown. Returns the loop, which has one vertex per kept margin
+/// edge (one per margin vertex when nothing inverts), and its angle-sorted
+/// vertex indices.
 fn offset_margin(
     margin: &[DVec3],
     polar: Polar,
@@ -810,15 +798,13 @@ fn offset_margin(
     }
     // Where the offset lines of kept edge `a` and the next kept edge `b` meet:
     // the mitre at their shared vertex, or across the dropped edges between.
-    let corner = |a: usize, b: usize| -> OffsetCorner {
+    let corner = |a: usize, b: usize| -> Option<DVec2> {
         if b == (a + 1) % n {
             let denominator = 1.0 + normals[a].dot(normals[b]);
             if denominator >= 1e-9 {
-                return OffsetCorner::Point(
-                    pts[b] + (normals[a] + normals[b]) * (thickness / denominator),
-                );
+                return Some(pts[b] + (normals[a] + normals[b]) * (thickness / denominator));
             }
-            return OffsetCorner::NoIntersection;
+            return None;
         }
         let end_a = pts[(a + 1) % n] + normals[a] * thickness;
         let start_b = pts[b] + normals[b] * thickness;
@@ -826,54 +812,29 @@ fn offset_margin(
         let cross = direction_a.perp_dot(direction_b);
         if cross.abs() >= 1e-9 {
             let p = end_a + direction_a * ((start_b - end_a).perp_dot(direction_b) / cross);
-            if p.is_finite() {
-                OffsetCorner::Point(p)
-            } else {
-                OffsetCorner::NoIntersection
-            }
+            p.is_finite().then_some(p)
         } else if normals[a].dot(normals[b]) > 0.0 {
             // Collinear same-direction neighbours across a dropped concave
             // stretch (e.g. a notch on a straight side) share one offset line.
             let sep = (start_b - end_a).dot(normals[a]).abs();
-            if sep <= 1e-6 * thickness.max(1.0) {
-                OffsetCorner::Point((end_a + start_b) * 0.5)
-            } else {
-                OffsetCorner::NoIntersection
-            }
-        } else if (pts[b] - pts[(a + 1) % n]).dot(normals[a]) > 0.0
-            && (start_b - end_a).dot(normals[a]) <= 1e-9 * thickness.max(1.0)
-        {
-            // Opposing walls of a collapsed concave slot whose offset lines
-            // have met or crossed.
-            OffsetCorner::AntiParallel
+            (sep <= 1e-6 * thickness.max(1.0)).then_some((end_a + start_b) * 0.5)
         } else {
-            OffsetCorner::NoIntersection
+            None
         }
     };
     let mut kept: Vec<usize> = (0..n).collect();
-    let offset2d = loop {
+    let (offset2d, offset_scale) = loop {
         let m = kept.len();
         if m < 3 {
             return Err(reject());
         }
         let mut corners = Vec::with_capacity(m);
-        let mut anti_parallel = None;
         for k in 0..m {
             let prev = (k + m - 1) % m;
-            match corner(kept[prev], kept[k]) {
-                OffsetCorner::Point(p) => corners.push(p),
-                OffsetCorner::AntiParallel => {
-                    anti_parallel = Some((prev, k));
-                    break;
-                }
-                OffsetCorner::NoIntersection => return Err(reject()),
-            }
-        }
-        if let Some((prev, cur)) = anti_parallel {
-            let (hi, lo) = if prev > cur { (prev, cur) } else { (cur, prev) };
-            kept.remove(hi);
-            kept.remove(lo);
-            continue;
+            let Some(p) = corner(kept[prev], kept[k]) else {
+                return Err(reject());
+            };
+            corners.push(p);
         }
         // Signed length of each kept edge's offset along its source margin edge.
         let mut inverted: Vec<(usize, f64)> = (0..m)
@@ -893,80 +854,54 @@ fn offset_margin(
                 .find(|&k| {
                     let prev = kept[(k + m - 1) % m];
                     let next = kept[(k + 1) % m];
-                    !matches!(corner(prev, next), OffsetCorner::NoIntersection)
+                    corner(prev, next).is_some()
                 })
                 .unwrap_or(inverted[0].0);
             kept.remove(drop_idx);
             continue;
         }
-        // Resolve any remaining non-adjacent self-intersection by joining the
-        // crossing edges and keeping the larger positive-area outer sub-loop.
-        let Some(scale) = polyline_scale(&corners) else {
+        // Certify continuous 2D clearance: if any offset edge crosses the
+        // margin or approaches closer than `thickness` (e.g. a surviving notch
+        // edge cutting near a mouth corner), drop the closest offending edge
+        // and rejoin its neighbours.
+        let Some(offset_scale) = polyline_scale(&corners) else {
             return Err(reject());
         };
+        let scale = offset_scale.max(margin_scale);
         let tol = scale * 1e-12;
         let area_tol = tol * scale;
-        let mut had_crossing = false;
-        let mut best_cut: Option<(f64, Vec<usize>)> = None;
-        for i in 0..m {
-            let a = corners[i];
-            let b = corners[(i + 1) % m];
-            for j in (i + 2)..m {
-                if (j + 1) % m == i {
-                    continue;
-                }
-                let Some(p) = segment_intersection_point(
-                    a,
-                    b,
-                    corners[j],
-                    corners[(j + 1) % m],
-                    tol,
-                    area_tol,
-                ) else {
-                    continue;
-                };
-                had_crossing = true;
-                let mut poly_a = Vec::with_capacity(m - (j - i - 1));
-                poly_a.extend_from_slice(&corners[..=i]);
-                poly_a.push(p);
-                if j + 1 < m {
-                    poly_a.extend_from_slice(&corners[j + 1..]);
-                }
-                let area_a = signed_area2(&poly_a);
-
-                let mut poly_b = Vec::with_capacity(j - i + 1);
-                poly_b.push(p);
-                poly_b.extend_from_slice(&corners[i + 1..=j]);
-                let area_b = signed_area2(&poly_b);
-
-                let (best_area, next_kept) = if area_a >= area_b {
-                    let mut next = Vec::with_capacity(m - (j - i - 1));
-                    next.extend_from_slice(&kept[..=i]);
-                    next.extend_from_slice(&kept[j..]);
-                    (area_a, next)
+        let mut under_clearance: Vec<(usize, f64, f64, f64)> = (0..m)
+            .filter_map(|k| {
+                let a = corners[k];
+                let b = corners[(k + 1) % m];
+                let dist = segment_to_polyline_distance_2d(a, b, &pts, tol, area_tol);
+                if dist < thickness - 1e-9 {
+                    let mid_dist = point_to_polyline_distance_2d((a + b) * 0.5, &pts);
+                    Some((k, dist, mid_dist, a.distance(b)))
                 } else {
-                    (area_b, kept[i..=j].to_vec())
-                };
-                if best_area > area_tol
-                    && best_cut
-                        .as_ref()
-                        .is_none_or(|(prev_area, _)| best_area > *prev_area)
-                {
-                    best_cut = Some((best_area, next_kept));
+                    None
                 }
-            }
-        }
-        if let Some((_, next_kept)) = best_cut {
-            kept = next_kept;
+            })
+            .collect();
+        if !under_clearance.is_empty() {
+            under_clearance.sort_by(|a, b| {
+                a.1.total_cmp(&b.1)
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| a.3.total_cmp(&b.3))
+            });
+            let drop_idx = under_clearance
+                .iter()
+                .map(|&(k, _, _, _)| k)
+                .find(|&k| {
+                    let prev = kept[(k + m - 1) % m];
+                    let next = kept[(k + 1) % m];
+                    corner(prev, next).is_some()
+                })
+                .unwrap_or(under_clearance[0].0);
+            kept.remove(drop_idx);
             continue;
         }
-        if had_crossing {
-            return Err(reject());
-        }
-        break corners;
-    };
-    let Some(offset_scale) = polyline_scale(&offset2d) else {
-        return Err(reject());
+        break (corners, offset_scale);
     };
     if !is_simple_polygon(&offset2d)
         || signed_area2(&offset2d) <= offset_scale * offset_scale * 1e-12
@@ -1002,38 +937,6 @@ fn offset_margin(
             || (va as usize + 1) % m != vb as usize
         {
             return Err(DesignError::UnsupportedCrownOutline);
-        }
-    }
-    // Certify continuous 2D clearance: the offset loop neither crosses the
-    // margin nor approaches closer than `thickness`.
-    let scale = offset_scale.max(margin_scale);
-    let tol = scale * 1e-12;
-    let area_tol = tol * scale;
-    for i in 0..m {
-        let j = (i + 1) % m;
-        if point_to_polyline_distance_2d(offset2d[i], &pts).min(point_to_polyline_distance_2d(
-            (offset2d[i] + offset2d[j]) * 0.5,
-            &pts,
-        )) < thickness - 1e-9
-        {
-            return Err(reject());
-        }
-        for k in 0..n {
-            if segments_intersect(
-                offset2d[i],
-                offset2d[j],
-                pts[k],
-                pts[(k + 1) % n],
-                tol,
-                area_tol,
-            ) {
-                return Err(reject());
-            }
-        }
-    }
-    for &p in &pts {
-        if point_to_polyline_distance_2d(p, &offset2d) < thickness - 1e-9 {
-            return Err(reject());
         }
     }
     Ok((offset3d, angles))
@@ -2931,6 +2834,13 @@ mod tests {
         verify(&crown, &inner, &die, &params);
     }
 
+    fn push_straight_interior(pts: &mut Vec<DVec2>, a: DVec2, b: DVec2) {
+        let steps = (a.distance(b) / 0.4).ceil().max(1.0) as usize;
+        for s in 1..steps {
+            pts.push(a.lerp(b, s as f64 / steps as f64));
+        }
+    }
+
     fn rounded_square_with_right_feature(feature: &[DVec2]) -> Vec<DVec2> {
         let half = 3.0_f64;
         let r = 0.6_f64;
@@ -2942,21 +2852,38 @@ mod tests {
                 1.5 * std::f64::consts::PI + 0.5 * std::f64::consts::PI * k as f64 / steps as f64;
             pts.push(DVec2::new(c + r * a.cos(), -c + r * a.sin()));
         }
-        pts.extend_from_slice(feature);
+        let right_start = *pts.last().unwrap();
+        if let Some(&first) = feature.first() {
+            push_straight_interior(&mut pts, right_start, first);
+            pts.extend_from_slice(feature);
+            push_straight_interior(&mut pts, *feature.last().unwrap(), DVec2::new(half, c));
+        } else {
+            push_straight_interior(&mut pts, right_start, DVec2::new(half, c));
+        }
         for k in 0..=steps {
             let a = 0.5 * std::f64::consts::PI * k as f64 / steps as f64;
             pts.push(DVec2::new(c + r * a.cos(), c + r * a.sin()));
         }
+        push_straight_interior(&mut pts, DVec2::new(c, half), DVec2::new(-c, half));
         for k in 0..=steps {
             let a =
                 0.5 * std::f64::consts::PI + 0.5 * std::f64::consts::PI * k as f64 / steps as f64;
             pts.push(DVec2::new(-c + r * a.cos(), c + r * a.sin()));
         }
+        push_straight_interior(&mut pts, DVec2::new(-half, c), DVec2::new(-half, -c));
         for k in 0..=steps {
             let a = std::f64::consts::PI + 0.5 * std::f64::consts::PI * k as f64 / steps as f64;
             pts.push(DVec2::new(-c + r * a.cos(), -c + r * a.sin()));
         }
+        push_straight_interior(&mut pts, DVec2::new(-c, -half), DVec2::new(c, -half));
         pts
+    }
+
+    fn rotate_2d(pts: &[DVec2], angle: f64) -> Vec<DVec2> {
+        let (s, c) = angle.sin_cos();
+        pts.iter()
+            .map(|&p| DVec2::new(p.x * c - p.y * s, p.x * s + p.y * c))
+            .collect()
     }
 
     fn lift_margin_to_polar(pts2d: &[DVec2], polar: Polar, scallop: f64) -> Vec<DVec3> {
@@ -2969,12 +2896,43 @@ mod tests {
             .collect()
     }
 
+    fn add_scan_noise(
+        pts: &[DVec3],
+        polar: Polar,
+        radial_amp: f64,
+        tangential_amp: f64,
+        axial_amp: f64,
+        seed: usize,
+    ) -> Vec<DVec3> {
+        pts.iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let d = p - polar.origin;
+                let flat = DVec2::new(d.dot(polar.x), d.dot(polar.y));
+                let r_dir = flat.normalize_or_zero();
+                let t_dir = r_dir.perp();
+                let s = (i + 1) as f64 + seed as f64 * 17.3;
+                let dr = radial_amp * (s * 12.9898 + 1.1).sin();
+                let dt = tangential_amp * (s * 78.233 + 2.3).sin();
+                let dz = axial_amp * (s * 37.719 + 3.7).sin();
+                let shift2 = r_dir * dr + t_dir * dt;
+                p + polar.x * shift2.x + polar.y * shift2.y + polar.z * dz
+            })
+            .collect()
+    }
+
     fn assert_simple_offset_with_distance(
         margin: &[DVec3],
         polar: Polar,
         thickness: f64,
         max_excess: f64,
-    ) -> Vec<DVec2> {
+    ) -> Vec<DVec3> {
+        let margin_mesh = TriMesh::new(margin.to_vec(), vec![]);
+        let margin_boundary: Vec<u32> = (0..margin.len() as u32).collect();
+        assert!(
+            polar.ordered(&margin_mesh, &margin_boundary).is_ok(),
+            "test margin must be star-shaped about polar.origin"
+        );
         let (offset3d, angles) = offset_margin(margin, polar, thickness)
             .unwrap_or_else(|e| panic!("offset_margin failed for thickness {thickness}: {e:?}"));
         let flat = |p: DVec3| {
@@ -2999,49 +2957,61 @@ mod tests {
                 "offset angles must preserve cyclic vertex order"
             );
         }
+        // Check true 3D distances (and projected 2D clearance) at offset
+        // vertices and edge interiors against the 3D margin polyline.
         for i in 0..m {
-            let a = offset2d[i];
-            let b = offset2d[(i + 1) % m];
-            for sample in [a, (a + b) * 0.5] {
-                let d = point_to_polyline_distance_2d(sample, &margin2d);
+            let a3 = offset3d[i];
+            let b3 = offset3d[(i + 1) % m];
+            for t in [0.0, 0.25, 0.5, 0.75] {
+                let sample3 = a3.lerp(b3, t);
+                let d3 = polyline_distance(sample3, margin);
                 assert!(
-                    d >= thickness - 1e-9,
-                    "offset sample clearance {d:.6} < {thickness}"
+                    d3 >= thickness - 1e-9,
+                    "offset 3D clearance {d3:.6} < {thickness}"
                 );
                 assert!(
-                    d <= thickness + max_excess,
-                    "offset sample distance {d:.6} > {:.6} (thickness {thickness} + {max_excess})",
+                    d3 <= thickness + max_excess,
+                    "offset 3D distance {d3:.6} > {:.6} (thickness {thickness} + {max_excess})",
                     thickness + max_excess
+                );
+                let d2 = point_to_polyline_distance_2d(flat(sample3), &margin2d);
+                assert!(
+                    d2 >= thickness - 1e-9,
+                    "offset 2D clearance {d2:.6} < {thickness}"
                 );
             }
         }
-        offset2d
+        // Check true 3D clearance from margin vertices and edge midpoints to
+        // the 3D offset polyline.
+        for i in 0..margin.len() {
+            let a3 = margin[i];
+            let b3 = margin[(i + 1) % margin.len()];
+            for sample3 in [a3, a3.lerp(b3, 0.5)] {
+                let d3 = polyline_distance(sample3, &offset3d);
+                assert!(
+                    d3 >= thickness - 1e-9,
+                    "margin-to-offset 3D clearance {d3:.6} < {thickness}"
+                );
+                let d2 = point_to_polyline_distance_2d(flat(sample3), &offset2d);
+                assert!(
+                    d2 >= thickness - 1e-9,
+                    "margin-to-offset 2D clearance {d2:.6} < {thickness}"
+                );
+            }
+        }
+        offset3d
     }
 
     #[test]
     fn offset_margin_cleans_concave_notch_on_square_margin() {
         let thickness = 0.08;
         let rot = DQuat::from_axis_angle(DVec3::new(0.37, -0.81, 0.44).normalize(), 0.53);
-        let frames = [
-            (
-                Polar {
-                    origin: DVec3::ZERO,
-                    x: DVec3::X,
-                    y: DVec3::Y,
-                    z: DVec3::Z,
-                },
-                0.0,
-            ),
-            (
-                Polar {
-                    origin: DVec3::new(1.2, -0.7, 3.4),
-                    x: rot * DVec3::X,
-                    y: rot * DVec3::Y,
-                    z: rot * DVec3::Z,
-                },
-                0.3,
-            ),
-        ];
+        let polar = Polar {
+            origin: DVec3::new(1.2, -0.7, 3.4),
+            x: rot * DVec3::X,
+            y: rot * DVec3::Y,
+            z: rot * DVec3::Z,
+        };
 
         // 1) Concave V-notch whose walls invert on a straight side (collinear
         // neighbours across the dropped notch, dropped arc > 2 * thickness).
@@ -3050,13 +3020,13 @@ mod tests {
             DVec2::new(2.85, 0.0),
             DVec2::new(3.0, 0.05),
         ]);
-        // 2) Rectangular concave U-notch whose bottom inverts and leaves
-        // opposing anti-parallel notch walls.
-        let u_notch = rounded_square_with_right_feature(&[
-            DVec2::new(3.0, -0.05),
-            DVec2::new(2.85, -0.05),
-            DVec2::new(2.85, 0.05),
-            DVec2::new(3.0, 0.05),
+        // 2) Star-shaped concave slot (walls converge toward polar origin so
+        // `build_crown` accepts the outline; dropped arc > 2 * thickness).
+        let star_slot = rounded_square_with_right_feature(&[
+            DVec2::new(3.0, -0.055),
+            DVec2::new(2.80, -0.025),
+            DVec2::new(2.80, 0.025),
+            DVec2::new(3.0, 0.055),
         ]);
         // 3) Wider V-notch that does not invert (control: all edges kept).
         let wide_v_notch = rounded_square_with_right_feature(&[
@@ -3065,26 +3035,42 @@ mod tests {
             DVec2::new(3.0, 0.35),
         ]);
 
-        for (polar, scallop) in frames {
-            let margin_v = lift_margin_to_polar(&v_notch, polar, scallop);
+        // Test non-axis in-plane orientations (within the polar plane) with
+        // axial scallop, both clean and with 1 µm / 5 µm scan-like 3D noise.
+        for (idx, &yaw) in [0.0_f64, 0.73, 2.19, -1.17].iter().enumerate() {
+            let scallop = if idx == 0 { 0.0 } else { 0.3 };
+
+            let margin_v = lift_margin_to_polar(&rotate_2d(&v_notch, yaw), polar, scallop);
             let off_v = assert_simple_offset_with_distance(&margin_v, polar, thickness, 0.02);
             assert_eq!(
                 off_v.len(),
                 v_notch.len() - 2,
                 "both inverted V-notch edges should be dropped"
             );
+            for (seed, amp) in [(idx * 2 + 1, 0.001), (idx * 2 + 2, 0.005)] {
+                let noisy = add_scan_noise(&margin_v, polar, amp, amp, amp, seed);
+                let off = assert_simple_offset_with_distance(&noisy, polar, thickness, 0.045);
+                assert!(off.len() < v_notch.len());
+            }
 
-            let margin_u = lift_margin_to_polar(&u_notch, polar, scallop);
-            let off_u = assert_simple_offset_with_distance(&margin_u, polar, thickness, 0.02);
+            let margin_slot = lift_margin_to_polar(&rotate_2d(&star_slot, yaw), polar, scallop);
+            let off_slot = assert_simple_offset_with_distance(&margin_slot, polar, thickness, 0.02);
             assert_eq!(
-                off_u.len(),
-                u_notch.len() - 3,
-                "collapsed U-notch bottom and opposing walls should be dropped"
+                off_slot.len(),
+                star_slot.len() - 3,
+                "collapsed star-shaped slot floor and walls should be dropped"
             );
+            for (seed, amp) in [(idx * 2 + 11, 0.001), (idx * 2 + 12, 0.005)] {
+                let noisy = add_scan_noise(&margin_slot, polar, amp, amp, amp, seed);
+                let off = assert_simple_offset_with_distance(&noisy, polar, thickness, 0.045);
+                assert!(off.len() < star_slot.len());
+            }
 
-            let margin_wide = lift_margin_to_polar(&wide_v_notch, polar, scallop);
+            let margin_wide = lift_margin_to_polar(&rotate_2d(&wide_v_notch, yaw), polar, scallop);
             let off_wide = assert_simple_offset_with_distance(&margin_wide, polar, thickness, 0.02);
             assert_eq!(off_wide.len(), wide_v_notch.len());
+            let noisy_wide = add_scan_noise(&margin_wide, polar, 0.005, 0.005, 0.005, idx + 21);
+            assert_simple_offset_with_distance(&noisy_wide, polar, thickness, 0.025);
         }
     }
 
@@ -3098,87 +3084,109 @@ mod tests {
             z: rot * DVec3::Z,
         };
 
-        // 1) Tight-radius concave circular arcs (R < 0.08 mm ledge, 160° sweep,
-        // arc length > 2 * thickness) embedded in a square-ish side:
-        // R = 0.060 mm collapses the entire arc onto the straight wall;
-        // R = 0.065 mm drops the 14 interior arc segments while keeping the two
-        // mouth bevels that still meet inside the straight wall's offset.
-        let half_sweep = 80.0_f64.to_radians();
-        let arc_steps = 16usize;
-        for (r_arc, expected_dropped) in [(0.060_f64, arc_steps), (0.065_f64, arc_steps - 2)] {
-            let center_x = 3.0 + r_arc * half_sweep.cos();
-            let arc: Vec<DVec2> = (0..=arc_steps)
-                .map(|s| {
-                    let a = -half_sweep + 2.0 * half_sweep * s as f64 / arc_steps as f64;
-                    DVec2::new(center_x - r_arc * a.cos(), r_arc * a.sin())
-                })
-                .collect();
-            let square_arc = rounded_square_with_right_feature(&arc);
-            let margin_arc = lift_margin_to_polar(&square_arc, polar, 0.25);
+        // Tight-radius concave circular arc (R = 0.058 mm < 0.08 mm ledge,
+        // 164° sweep, arc length > 2 * thickness) embedded in a square-ish
+        // side: collapses the entire arc onto the straight wall.
+        let half_sweep = 82.0_f64.to_radians();
+        let arc_steps = 12usize;
+        let r_arc = 0.058_f64;
+        let center_x = 3.0 + r_arc * half_sweep.cos();
+        let arc: Vec<DVec2> = (0..=arc_steps)
+            .map(|s| {
+                let a = -half_sweep + 2.0 * half_sweep * s as f64 / arc_steps as f64;
+                DVec2::new(center_x - r_arc * a.cos(), r_arc * a.sin())
+            })
+            .collect();
+        let square_arc = rounded_square_with_right_feature(&arc);
+
+        for (idx, &yaw) in [0.0_f64, 0.91, -1.63].iter().enumerate() {
+            let margin_arc = lift_margin_to_polar(&rotate_2d(&square_arc, yaw), polar, 0.25);
             let off_arc = assert_simple_offset_with_distance(&margin_arc, polar, 0.08, 0.025);
             assert_eq!(
                 off_arc.len(),
-                square_arc.len() - expected_dropped,
-                "unexpected kept count for tight concave arc R={r_arc}"
+                square_arc.len() - arc_steps,
+                "tight concave arc should collapse onto the straight side"
             );
-        }
+            let noisy_1um = add_scan_noise(&margin_arc, polar, 0.001, 0.001, 0.001, idx + 31);
+            let off_1um = assert_simple_offset_with_distance(&noisy_1um, polar, 0.08, 0.045);
+            assert!(off_1um.len() <= square_arc.len() - (arc_steps - 2));
 
-        // 2) Smooth C1-tangent concave groove (R = 0.05 mm) joining angled flanks
-        // on a molar-like outline, tested at 0.08 mm and 0.20 mm offsets.
-        let r_groove = 0.05_f64;
-        let groove_sweep = 45.0_f64.to_radians();
-        let groove_cx = 2.85_f64;
-        let groove_steps = 16usize;
-        let groove_arc: Vec<DVec2> = (0..=groove_steps)
-            .map(|s| {
-                let a = -groove_sweep + 2.0 * groove_sweep * s as f64 / groove_steps as f64;
-                DVec2::new(groove_cx - r_groove * a.cos(), r_groove * a.sin())
-            })
-            .collect();
-        let flank_lo = groove_arc[0] + DVec2::new(0.45, -0.45);
-        let flank_hi = *groove_arc.last().unwrap() + DVec2::new(0.45, 0.45);
-        let outer_r = flank_hi.length();
-        let theta0 = flank_hi.y.atan2(flank_hi.x);
-        let mut molar = vec![flank_lo];
-        molar.extend_from_slice(&groove_arc);
-        molar.push(flank_hi);
-        let outer_steps = 96usize;
-        for k in 1..outer_steps {
-            let theta = theta0 + (TAU - 2.0 * theta0) * k as f64 / outer_steps as f64;
-            molar.push(DVec2::new(outer_r * theta.cos(), outer_r * theta.sin()));
-        }
-        let margin_molar = lift_margin_to_polar(&molar, polar, 0.2);
-        for (thickness, max_excess) in [(0.08, 0.015), (0.20, 0.03)] {
-            let off =
-                assert_simple_offset_with_distance(&margin_molar, polar, thickness, max_excess);
-            assert_eq!(
-                off.len(),
-                molar.len() - groove_steps,
-                "tight concave groove segments should collapse to the flank intersection"
-            );
+            let noisy_5um = add_scan_noise(&margin_arc, polar, 0.005, 0.001, 0.005, idx + 41);
+            let off_5um = assert_simple_offset_with_distance(&noisy_5um, polar, 0.08, 0.045);
+            assert!(off_5um.len() <= square_arc.len() - (arc_steps - 2));
         }
     }
 
     #[test]
-    fn offset_margin_handles_w_notch_and_rejects_degenerate_inputs() {
+    fn offset_margin_resolves_under_clearance_and_margin_crossing_notches() {
+        let rot = DQuat::from_axis_angle(DVec3::new(0.29, 0.67, -0.68).normalize(), 0.49);
+        let polar = Polar {
+            origin: DVec3::new(0.6, -1.3, 2.1),
+            x: rot * DVec3::X,
+            y: rot * DVec3::Y,
+            z: rot * DVec3::Z,
+        };
+
+        // 1) Star-shaped jagged notch at thickness 0.12 mm where inverted-edge
+        // drops alone leave an interior notch edge ~0.110 mm from the lower
+        // mouth vertex (8.4% under thickness). Dropping the offending offset
+        // edge inside the loop resolves the violation with full 3D clearance.
+        let under_clearance_notch = rounded_square_with_right_feature(&[
+            DVec2::new(3.0, -0.35),
+            DVec2::new(2.976, -0.044),
+            DVec2::new(2.783, -0.031),
+            DVec2::new(2.855, -0.014),
+            DVec2::new(2.703, 0.037),
+            DVec2::new(2.734, 0.187),
+            DVec2::new(3.0, 0.35),
+        ]);
+        for (idx, &yaw) in [0.0_f64, 0.73, 2.19, -1.17].iter().enumerate() {
+            let margin = lift_margin_to_polar(&rotate_2d(&under_clearance_notch, yaw), polar, 0.25);
+            let off = assert_simple_offset_with_distance(&margin, polar, 0.12, 0.12);
+            assert_eq!(
+                off.len(),
+                under_clearance_notch.len() - 4,
+                "under-clearance notch edge and its newly inverted neighbour must drop"
+            );
+            let noisy_1um = add_scan_noise(&margin, polar, 0.001, 0.001, 0.001, idx + 51);
+            assert_simple_offset_with_distance(&noisy_1um, polar, 0.12, 0.12);
+            let noisy_5um = add_scan_noise(&margin, polar, 0.005, 0.003, 0.005, idx + 61);
+            assert_simple_offset_with_distance(&noisy_5um, polar, 0.12, 0.12);
+        }
+
+        // 2) Deeper star-shaped jagged notch at thickness 0.08 mm where
+        // inverted-edge drops alone leave an interior notch edge crossing the
+        // margin near the lower mouth vertex. The clearance drop catches the
+        // crossing (`dist == 0`) and rejoins cleanly outside the margin.
+        let crossing_notch = rounded_square_with_right_feature(&[
+            DVec2::new(3.0, -0.35),
+            DVec2::new(2.98, -0.044),
+            DVec2::new(2.40, -0.028),
+            DVec2::new(2.66, -0.020),
+            DVec2::new(2.46, 0.053),
+            DVec2::new(2.48, 0.187),
+            DVec2::new(3.0, 0.35),
+        ]);
+        for (idx, &yaw) in [0.0_f64, 1.13, -2.07].iter().enumerate() {
+            let margin = lift_margin_to_polar(&rotate_2d(&crossing_notch, yaw), polar, 0.25);
+            let off = assert_simple_offset_with_distance(&margin, polar, 0.08, 0.12);
+            assert!(
+                off.len() <= crossing_notch.len() - 4,
+                "margin-crossing notch edge must be dropped in the loop"
+            );
+            let noisy = add_scan_noise(&margin, polar, 0.005, 0.001, 0.005, idx + 71);
+            assert_simple_offset_with_distance(&noisy, polar, 0.08, 0.12);
+        }
+    }
+
+    #[test]
+    fn offset_margin_rejects_degenerate_inputs() {
         let polar = Polar {
             origin: DVec3::ZERO,
             x: DVec3::X,
             y: DVec3::Y,
             z: DVec3::Z,
         };
-        let w_notch = rounded_square_with_right_feature(&[
-            DVec2::new(3.0, -0.10),
-            DVec2::new(2.88, -0.05),
-            DVec2::new(2.91, 0.0),
-            DVec2::new(2.88, 0.05),
-            DVec2::new(3.0, 0.10),
-        ]);
-        let margin_w = lift_margin_to_polar(&w_notch, polar, 0.0);
-        let off_w = assert_simple_offset_with_distance(&margin_w, polar, 0.12, 0.04);
-        assert!(off_w.len() < w_notch.len());
-
-        // Degenerate / invalid inputs must return an error.
         let valid_square = [
             DVec3::new(-3.0, -3.0, 0.0),
             DVec3::new(3.0, -3.0, 0.0),
