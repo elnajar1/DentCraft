@@ -21,6 +21,7 @@ use crate::axis_step::{self, AXIS, AxisStep};
 use crate::brand::{self, BrandAsset};
 use crate::browser::{self, SECTIONS_KEY, Section, Sections};
 use crate::chart::{self, ChartEdit};
+use crate::connectors_step::ConnectorsStep;
 use crate::contacts_step::{self, CONTACTS, ContactsStep};
 use crate::crash;
 use crate::design_objects::{self, DesignObjects, DesignPart, PartGeometry, PartKind};
@@ -256,6 +257,8 @@ pub struct DentCraftApp {
     parts: Vec<DesignPart>,
     /// The Occlusion & contacts step's jobs, adapted crowns and distance map.
     contacts: ContactsStep,
+    /// The Connectors step's cross-section area check worker and cached results.
+    connectors: ConnectorsStep,
     /// `--step inner` or `--step anatomy`: the start went through the Insertion axis step and
     /// moves on to this step once the tooth has an axis.
     pending_inner: Option<StepId>,
@@ -379,6 +382,7 @@ impl DentCraftApp {
             design_objects: DesignObjects::default(),
             parts: Vec::new(),
             contacts: ContactsStep::new(Some(cc.egui_ctx.clone())),
+            connectors: ConnectorsStep::new(Some(cc.egui_ctx.clone())),
             pending_inner: None,
             export: ExportStep::new(Some(cc.egui_ctx.clone())),
             pending_finish: None,
@@ -904,8 +908,12 @@ impl DentCraftApp {
                 .filter(|t| s.teeth.contains(t))
                 .or_else(|| s.teeth.first().copied())
         });
-        self.frame_crown = step
-            .is_some_and(|s| matches!(s.id, StepId::Anatomy | StepId::Occlusion | StepId::Finish));
+        self.frame_crown = step.is_some_and(|s| {
+            matches!(
+                s.id,
+                StepId::Anatomy | StepId::Occlusion | StepId::Connectors | StepId::Finish
+            )
+        });
         if step.is_some_and(|s| s.id == StepId::Margin) && self.tooth.is_some() {
             if self.tools.active_name() != Some(MARGIN) {
                 self.tools.activate(self.margin.tool());
@@ -1186,7 +1194,8 @@ impl DentCraftApp {
             || self.axis.busy()
             || self.inner.busy()
             || self.anatomy.busy()
-            || self.contacts.busy();
+            || self.contacts.busy()
+            || self.connectors.busy();
         if waiting {
             return;
         }
@@ -1281,6 +1290,7 @@ impl DentCraftApp {
         self.inner.reset();
         self.anatomy.reset();
         self.contacts.reset();
+        self.connectors.reset();
         self.export.reset();
         self.tooth = None;
         self.auto_design = None;
@@ -2529,6 +2539,11 @@ impl DentCraftApp {
                     anatomy.filter(|&i| steps[i].teeth.contains(&tooth))
                 })
             });
+        let connectors = self
+            .session
+            .current()
+            .filter(|s| s.id == StepId::Connectors)
+            .map(|_| self.connectors.card(&self.case));
         let needs_trace = self.margin.needs_trace();
         let margin_card = self.tooth.map(|t| self.margin.card(t));
         let can_auto_design = self.auto_design.is_none()
@@ -2588,6 +2603,7 @@ impl DentCraftApp {
                         .or(self.anatomy.busy().then_some("Building crown\u{2026}")),
                 )
             }),
+            connectors,
             export,
             auto_design: self.auto_design.as_ref().map(|r| r.label()),
             can_auto_design,
@@ -2755,6 +2771,13 @@ impl DentCraftApp {
             &self.tool_parts(),
             hidden_arch,
         );
+        if self
+            .session
+            .current()
+            .is_some_and(|s| s.id == StepId::Connectors)
+        {
+            lines.extend(self.connectors.overlays(&self.palette()));
+        }
         for item in &self.selection.items {
             if let Some(bounds) =
                 selection::bounds(*item, &self.objects, &self.parts, &self.design_objects)
@@ -2874,6 +2897,20 @@ impl DentCraftApp {
             prep: tooth.and_then(|t| self.inner.prep(t)),
             jaw,
         });
+        if self
+            .session
+            .current()
+            .is_some_and(|s| s.id == StepId::Connectors)
+        {
+            self.connectors.update(&self.case, |tooth| {
+                let base = self.anatomy.crown(&self.case, tooth)?;
+                Some(
+                    self.contacts
+                        .adapted(&self.case, &self.objects, tooth, &base)
+                        .unwrap_or(base),
+                )
+            });
+        }
         self.pending_finish_step();
         self.tick_auto_design();
         self.pending_export_run();
@@ -3111,6 +3148,7 @@ impl DentCraftApp {
             || self.inner.busy()
             || self.anatomy.busy()
             || self.contacts.busy()
+            || self.connectors.busy()
             || self.pending_finish.is_some()
             || self.pending_export.is_some()
             || self.export.busy()
