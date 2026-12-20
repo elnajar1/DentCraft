@@ -1,17 +1,18 @@
-//! The Finish & export step: every built crown, simplified within 2 µm with its margin locked,
-//! written as a binary STL per tooth on a worker.
+//! The Finish & export step: every standalone crown and connected bridge, merged into one
+//! watertight body per bridge and simplified within 2 µm with every abutment margin locked,
+//! written as binary STL on a worker.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
-use dentcraft_case::{Fdi, RestorationKind, Unit};
-use dentcraft_design::Crown;
-use dentcraft_mesh::{DecimateOptions, decimate};
+use dentcraft_case::{Case, Connector, Fdi, RestorationKind, Unit};
+use dentcraft_design::{BridgePart, Crown, merge_bridge};
+use dentcraft_mesh::{DecimateOptions, TriMesh, decimate};
 use eframe::egui;
 
-/// Largest distance simplification may move the crown's surface, in millimetres.
+/// Largest distance simplification may move the exported surface, in millimetres.
 pub const MAX_ERROR_MM: f64 = 0.002;
 
 /// A case name made safe for a file name: letters and digits (any script), `-` and `_` stay;
@@ -42,6 +43,16 @@ pub fn file_name(case_name: &str, tooth: Fdi, kind: RestorationKind) -> String {
     )
 }
 
+/// `<case name>_<first>-<last>_bridge.stl`, e.g. "Smith_J_16-14_bridge.stl".
+pub fn bridge_file_name(case_name: &str, teeth: &[Fdi]) -> String {
+    let prefix = sanitize(case_name);
+    match teeth {
+        [] => format!("{prefix}_bridge.stl"),
+        [only] => format!("{prefix}_{only}_bridge.stl"),
+        [first, .., last] => format!("{prefix}_{first}-{last}_bridge.stl"),
+    }
+}
+
 /// One unit of the case in the export list.
 #[derive(Clone, Debug)]
 pub struct PlanItem {
@@ -49,6 +60,45 @@ pub struct PlanItem {
     pub kind: RestorationKind,
     /// The unit's current crown; `None` when it is missing or out of date.
     pub crown: Option<Arc<Crown>>,
+}
+
+/// Built geometry for one unit inside a multi-unit bridge.
+#[derive(Clone, Debug)]
+pub enum BridgeUnitMesh {
+    /// An abutment crown or coping whose exact margin vertices stay locked.
+    Abutment(Arc<Crown>),
+    /// A closed pontic body (no preparation margin).
+    Pontic(Arc<TriMesh>),
+}
+
+impl BridgeUnitMesh {
+    fn triangle_count(&self) -> usize {
+        match self {
+            Self::Abutment(c) => c.mesh.triangle_count(),
+            Self::Pontic(m) => m.triangle_count(),
+        }
+    }
+
+    fn min_thickness(&self) -> Option<f64> {
+        match self {
+            Self::Abutment(c) => Some(c.report.min_thickness),
+            Self::Pontic(_) => None,
+        }
+    }
+}
+
+/// One planned export file: either a standalone restoration or a connected multi-unit bridge.
+#[derive(Clone, Debug)]
+pub enum ExportTarget {
+    Single(PlanItem),
+    Bridge {
+        /// Teeth of the bridge in arch order (at least two).
+        teeth: Vec<Fdi>,
+        /// Built geometry for each unit of the bridge (`None` when missing).
+        units: Vec<(Fdi, Option<BridgeUnitMesh>)>,
+        /// Built connector meshes joining adjacent units of the bridge.
+        connectors: Vec<Arc<TriMesh>>,
+    },
 }
 
 /// Every unit of the case along the arch, with its crown when one is built and current.
@@ -63,6 +113,57 @@ pub fn plan(units: &[Unit], crown: impl Fn(Fdi) -> Option<Arc<Crown>>) -> Vec<Pl
             crown: crown(u.tooth),
         })
         .collect()
+}
+
+/// Groups the case's restorations along the arch into standalone units and connected bridges.
+pub fn plan_targets(
+    case: &Case,
+    crown: impl Fn(Fdi) -> Option<Arc<Crown>>,
+    pontic: impl Fn(Fdi) -> Option<Arc<TriMesh>>,
+    connector: impl Fn(Connector) -> Option<Arc<TriMesh>>,
+) -> Vec<ExportTarget> {
+    let by_tooth: BTreeMap<Fdi, PlanItem> = plan(&case.units, &crown)
+        .into_iter()
+        .map(|item| (item.tooth, item))
+        .collect();
+    let mut targets = Vec::new();
+    for group in case.bridges() {
+        if group.len() == 1 {
+            if let Some(item) = by_tooth.get(&group[0]) {
+                targets.push(ExportTarget::Single(item.clone()));
+            }
+            continue;
+        }
+        let units = group
+            .iter()
+            .map(|&tooth| {
+                let kind = by_tooth
+                    .get(&tooth)
+                    .map_or(RestorationKind::Crown, |i| i.kind);
+                let mesh = if kind == RestorationKind::Pontic {
+                    pontic(tooth).map(BridgeUnitMesh::Pontic)
+                } else {
+                    by_tooth
+                        .get(&tooth)
+                        .and_then(|i| i.crown.clone())
+                        .map(BridgeUnitMesh::Abutment)
+                };
+                (tooth, mesh)
+            })
+            .collect();
+        let connectors = case
+            .connectors
+            .iter()
+            .filter(|c| group.contains(&c.a) && group.contains(&c.b))
+            .filter_map(|&c| connector(c))
+            .collect();
+        targets.push(ExportTarget::Bridge {
+            teeth: group,
+            units,
+            connectors,
+        });
+    }
+    targets
 }
 
 /// Simplification that keeps every margin vertex exactly where it is.
@@ -81,7 +182,7 @@ pub fn simplify_options(crown: &Crown) -> DecimateOptions {
     }
 }
 
-/// A crown written to disk.
+/// A restoration written to disk.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Written {
     pub path: PathBuf,
@@ -99,6 +200,38 @@ pub fn write_crown(crown: &Crown, path: &Path, simplify: bool) -> Result<Written
         &simplified
     } else {
         &crown.mesh
+    };
+    dentcraft_io::save_mesh(path, mesh).map_err(|e| format!("Write failed: {e}"))?;
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Ok(Written {
+        path: path.to_owned(),
+        bytes,
+        triangles: mesh.triangle_count(),
+    })
+}
+
+/// Merges a bridge's abutments, pontics and connectors into one watertight mesh, simplifies it
+/// when asked (keeping every abutment margin vertex locked) and writes one binary STL to `path`.
+pub fn write_bridge(
+    abutments: &[&Crown],
+    pontics: &[&TriMesh],
+    connectors: &[&TriMesh],
+    path: &Path,
+    simplify: bool,
+) -> Result<Written, String> {
+    let mut parts: Vec<BridgePart<'_>> =
+        Vec::with_capacity(abutments.len() + pontics.len() + connectors.len());
+    parts.extend(abutments.iter().copied().map(BridgePart::Abutment));
+    parts.extend(pontics.iter().copied().map(BridgePart::Pontic));
+    parts.extend(connectors.iter().copied().map(BridgePart::Connector));
+
+    let merged = merge_bridge(&parts).map_err(|e| format!("Merge failed: {e}"))?;
+    let simplified;
+    let mesh = if simplify {
+        simplified = merged.simplified(MAX_ERROR_MM);
+        &simplified
+    } else {
+        &merged.mesh
     };
     dentcraft_io::save_mesh(path, mesh).map_err(|e| format!("Write failed: {e}"))?;
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -136,11 +269,50 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("Cannot open {}: {e}", dir.display()))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ExportKey {
+    Single(Fdi),
+    Bridge(Vec<Fdi>),
+}
+
+impl ExportKey {
+    fn log_label(&self) -> String {
+        match self {
+            Self::Single(tooth) => tooth.to_string(),
+            Self::Bridge(teeth) => bridge_range_label(teeth),
+        }
+    }
+}
+
+fn bridge_range_label(teeth: &[Fdi]) -> String {
+    match teeth {
+        [] => "bridge".to_owned(),
+        [only] => format!("bridge {only}"),
+        [first, .., last] => format!("bridge {first}\u{2013}{last}"),
+    }
+}
+
+enum ExportJob {
+    Single {
+        key: ExportKey,
+        tooth: Fdi,
+        path: PathBuf,
+        crown: Arc<Crown>,
+    },
+    Bridge {
+        key: ExportKey,
+        label: String,
+        path: PathBuf,
+        units: Vec<BridgeUnitMesh>,
+        connectors: Vec<Arc<TriMesh>>,
+    },
+}
+
 enum Message {
     Progress(String),
-    Done(Fdi, Result<Written, String>),
-    /// The worker stopped early; these teeth get the error unless they already have a result.
-    Crashed(Vec<Fdi>, String),
+    Done(ExportKey, Result<Written, String>),
+    /// The worker stopped early; these items get the error unless they already have a result.
+    Crashed(Vec<ExportKey>, String),
     Finished,
 }
 
@@ -164,17 +336,19 @@ impl Summary {
     }
 }
 
-/// One row of the step card.
+/// One row of the step card (either a standalone restoration or a connected bridge).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportRow {
+    pub label: String,
     pub tooth: Fdi,
-    pub kind: RestorationKind,
-    /// Triangles and minimum thickness (mm) of the built crown.
+    /// Triangles and minimum thickness (mm) of the built restoration.
     pub crown: Option<(usize, f64)>,
-    /// Outcome of the last export of this tooth: triangles and bytes written, or the error.
+    /// Outcome of the last export: triangles and bytes written, or the error.
     pub result: Option<Result<(usize, u64), String>>,
-    /// Index of the Anatomy step when it works on this tooth.
+    /// Index of the Anatomy step when a missing tooth can be built there.
     pub anatomy_step: Option<usize>,
+    /// Missing-unit summary for an incomplete bridge.
+    pub missing: Option<String>,
 }
 
 /// What the Finish & export step's card shows.
@@ -192,7 +366,7 @@ pub struct ExportStep {
     pub simplify: bool,
     rx: Option<Receiver<Message>>,
     progress: Option<String>,
-    results: BTreeMap<Fdi, Result<Written, String>>,
+    results: BTreeMap<ExportKey, Result<Written, String>>,
     summary: Option<Summary>,
     /// Where the running export writes.
     dir: Option<PathBuf>,
@@ -223,18 +397,44 @@ impl ExportStep {
         self.rx.is_some()
     }
 
-    /// Writes every ready crown of `items` into `dir` on a worker.
-    pub fn start(&mut self, dir: PathBuf, case_name: &str, items: &[PlanItem]) {
+    /// Writes every ready single restoration and connected bridge of `targets` into `dir` on a
+    /// worker: one STL per standalone unit, one merged watertight STL per bridge.
+    pub fn start(&mut self, dir: PathBuf, case_name: &str, targets: &[ExportTarget]) {
         if self.busy() {
             return;
         }
-        let jobs: Vec<(Fdi, PathBuf, Arc<Crown>)> = items
-            .iter()
-            .filter_map(|i| {
-                let path = dir.join(file_name(case_name, i.tooth, i.kind));
-                i.crown.clone().map(|c| (i.tooth, path, c))
-            })
-            .collect();
+        let mut jobs: Vec<ExportJob> = Vec::new();
+        for target in targets {
+            match target {
+                ExportTarget::Single(item) => {
+                    if let Some(crown) = item.crown.clone() {
+                        let path = dir.join(file_name(case_name, item.tooth, item.kind));
+                        jobs.push(ExportJob::Single {
+                            key: ExportKey::Single(item.tooth),
+                            tooth: item.tooth,
+                            path,
+                            crown,
+                        });
+                    }
+                }
+                ExportTarget::Bridge {
+                    teeth,
+                    units,
+                    connectors,
+                } => {
+                    if units.iter().all(|(_, mesh)| mesh.is_some()) && !units.is_empty() {
+                        let path = dir.join(bridge_file_name(case_name, teeth));
+                        jobs.push(ExportJob::Bridge {
+                            key: ExportKey::Bridge(teeth.clone()),
+                            label: bridge_range_label(teeth),
+                            path,
+                            units: units.iter().filter_map(|(_, m)| m.clone()).collect(),
+                            connectors: connectors.clone(),
+                        });
+                    }
+                }
+            }
+        }
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.results.clear();
@@ -243,7 +443,12 @@ impl ExportStep {
         self.dir = Some(dir);
         let simplify = self.simplify;
         let repaint = self.repaint.clone();
-        let teeth: Vec<Fdi> = jobs.iter().map(|(tooth, _, _)| *tooth).collect();
+        let keys: Vec<ExportKey> = jobs
+            .iter()
+            .map(|j| match j {
+                ExportJob::Single { key, .. } | ExportJob::Bridge { key, .. } => key.clone(),
+            })
+            .collect();
         let done = tx.clone();
         let poke = move || {
             if let Some(ctx) = &repaint {
@@ -253,19 +458,59 @@ impl ExportStep {
         let poke_done = poke.clone();
         let work = move || {
             let total = jobs.len();
-            for (n, (tooth, path, crown)) in jobs.into_iter().enumerate() {
-                let verb = if simplify { "Simplifying" } else { "Writing" };
-                let _ = tx.send(Message::Progress(format!(
-                    "{verb} {tooth}\u{2026} {}/{total}",
-                    n + 1
-                )));
-                poke();
-                let _ = tx.send(Message::Done(tooth, write_crown(&crown, &path, simplify)));
+            for (n, job) in jobs.into_iter().enumerate() {
+                match job {
+                    ExportJob::Single {
+                        key,
+                        tooth,
+                        path,
+                        crown,
+                    } => {
+                        let verb = if simplify { "Simplifying" } else { "Writing" };
+                        let _ = tx.send(Message::Progress(format!(
+                            "{verb} {tooth}\u{2026} {}/{total}",
+                            n + 1
+                        )));
+                        poke();
+                        let _ = tx.send(Message::Done(key, write_crown(&crown, &path, simplify)));
+                    }
+                    ExportJob::Bridge {
+                        key,
+                        label,
+                        path,
+                        units,
+                        connectors,
+                    } => {
+                        let _ = tx.send(Message::Progress(format!(
+                            "Merging {label}\u{2026} {}/{total}",
+                            n + 1
+                        )));
+                        poke();
+                        let abutments: Vec<&Crown> = units
+                            .iter()
+                            .filter_map(|u| match u {
+                                BridgeUnitMesh::Abutment(c) => Some(c.as_ref()),
+                                BridgeUnitMesh::Pontic(_) => None,
+                            })
+                            .collect();
+                        let pontics: Vec<&TriMesh> = units
+                            .iter()
+                            .filter_map(|u| match u {
+                                BridgeUnitMesh::Pontic(m) => Some(m.as_ref()),
+                                BridgeUnitMesh::Abutment(_) => None,
+                            })
+                            .collect();
+                        let conn_refs: Vec<&TriMesh> = connectors.iter().map(Arc::as_ref).collect();
+                        let result =
+                            write_bridge(&abutments, &pontics, &conn_refs, &path, simplify);
+                        let _ = tx.send(Message::Done(key, result));
+                    }
+                }
             }
         };
         crate::crash::spawn_worker("export", work, move |result| {
             if let Err(e) = result {
-                let _ = done.send(Message::Crashed(teeth, e));
+                let _ = done.send(Message::Crashed(keys, e));
             }
             let _ = done.send(Message::Finished);
             poke_done();
@@ -281,12 +526,12 @@ impl ExportStep {
         while let Ok(message) = rx.try_recv() {
             match message {
                 Message::Progress(text) => self.progress = Some(text),
-                Message::Done(tooth, result) => {
-                    self.results.insert(tooth, result);
+                Message::Done(key, result) => {
+                    self.results.insert(key, result);
                 }
-                Message::Crashed(teeth, e) => {
-                    for tooth in teeth {
-                        self.results.entry(tooth).or_insert_with(|| Err(e.clone()));
+                Message::Crashed(keys, e) => {
+                    for key in keys {
+                        self.results.entry(key).or_insert_with(|| Err(e.clone()));
                     }
                 }
                 Message::Finished => finished = true,
@@ -302,9 +547,9 @@ impl ExportStep {
                 bytes: written.map(|w| w.bytes).sum(),
                 failed: self.results.values().filter(|r| r.is_err()).count(),
             });
-            for (tooth, result) in &self.results {
+            for (key, result) in &self.results {
                 if let Err(e) = result {
-                    eprintln!("dentcraft: export of {tooth}: {e}");
+                    eprintln!("dentcraft: export of {}: {e}", key.log_label());
                 }
             }
         }
@@ -316,28 +561,86 @@ impl ExportStep {
         self.summary.as_ref()
     }
 
-    /// The card for `items`; `anatomy_step(tooth)` is the Anatomy step's index for the tooth.
+    /// The card for `targets`; `anatomy_step(tooth)` is the Anatomy step's index for the tooth.
     pub fn card(
         &self,
-        items: &[PlanItem],
+        targets: &[ExportTarget],
         anatomy_step: impl Fn(Fdi) -> Option<usize>,
     ) -> ExportCard {
         ExportCard {
-            rows: items
+            rows: targets
                 .iter()
-                .map(|i| ExportRow {
-                    tooth: i.tooth,
-                    kind: i.kind,
-                    crown: i
-                        .crown
-                        .as_ref()
-                        .map(|c| (c.mesh.triangle_count(), c.report.min_thickness)),
-                    result: self.results.get(&i.tooth).map(|r| {
-                        r.as_ref()
-                            .map(|w| (w.triangles, w.bytes))
-                            .map_err(Clone::clone)
-                    }),
-                    anatomy_step: anatomy_step(i.tooth),
+                .map(|target| match target {
+                    ExportTarget::Single(i) => ExportRow {
+                        label: format!("{} {}", i.tooth, i.kind.label()),
+                        tooth: i.tooth,
+                        crown: i
+                            .crown
+                            .as_ref()
+                            .map(|c| (c.mesh.triangle_count(), c.report.min_thickness)),
+                        result: self.results.get(&ExportKey::Single(i.tooth)).map(|r| {
+                            r.as_ref()
+                                .map(|w| (w.triangles, w.bytes))
+                                .map_err(Clone::clone)
+                        }),
+                        anatomy_step: anatomy_step(i.tooth),
+                        missing: None,
+                    },
+                    ExportTarget::Bridge {
+                        teeth,
+                        units,
+                        connectors,
+                    } => {
+                        let key = ExportKey::Bridge(teeth.clone());
+                        let missing_teeth: Vec<Fdi> = units
+                            .iter()
+                            .filter(|(_, m)| m.is_none())
+                            .map(|(t, _)| *t)
+                            .collect();
+                        let ready = missing_teeth.is_empty() && !units.is_empty();
+                        let crown = ready.then(|| {
+                            let triangles: usize = units
+                                .iter()
+                                .filter_map(|(_, m)| m.as_ref().map(BridgeUnitMesh::triangle_count))
+                                .sum::<usize>()
+                                + connectors.iter().map(|c| c.triangle_count()).sum::<usize>();
+                            let thickness = units
+                                .iter()
+                                .filter_map(|(_, m)| {
+                                    m.as_ref().and_then(BridgeUnitMesh::min_thickness)
+                                })
+                                .fold(f64::INFINITY, f64::min);
+                            let thickness = if thickness.is_finite() {
+                                thickness
+                            } else {
+                                0.0
+                            };
+                            (triangles, thickness)
+                        });
+                        let missing = (!missing_teeth.is_empty()).then(|| {
+                            let list: Vec<String> =
+                                missing_teeth.iter().map(ToString::to_string).collect();
+                            format!("Missing: {}", list.join(", "))
+                        });
+                        let jump_tooth = missing_teeth.first().copied().unwrap_or(teeth[0]);
+                        ExportRow {
+                            label: format!(
+                                "Bridge {}\u{2013}{} ({} units)",
+                                teeth[0],
+                                teeth[teeth.len() - 1],
+                                teeth.len()
+                            ),
+                            tooth: jump_tooth,
+                            crown,
+                            result: self.results.get(&key).map(|r| {
+                                r.as_ref()
+                                    .map(|w| (w.triangles, w.bytes))
+                                    .map_err(Clone::clone)
+                            }),
+                            anatomy_step: missing_teeth.first().copied().and_then(&anatomy_step),
+                            missing,
+                        }
+                    }
                 })
                 .collect(),
             simplify: self.simplify,
@@ -356,17 +659,25 @@ mod tests {
         CrownParams, InnerSurfaceParams, StumpParams, auto_placement, build_crown, inner_surface,
         prepared_stump,
     };
+    use glam::DVec3;
 
     fn t(code: u8) -> Fdi {
         Fdi::new(code).unwrap()
     }
 
-    fn test_crown() -> Crown {
-        let die = prepared_stump(&StumpParams {
+    fn test_crown_at(center_x: f64) -> Crown {
+        let mut die = prepared_stump(&StumpParams {
             segments: 96,
             ..Default::default()
         })
         .unwrap();
+        let shift = DVec3::new(center_x, 0.0, 0.0);
+        for p in &mut die.mesh.positions {
+            *p += shift;
+        }
+        for p in &mut die.margin {
+            *p += shift;
+        }
         let inner = inner_surface(
             &die.mesh,
             &die.region,
@@ -390,6 +701,36 @@ mod tests {
         .unwrap()
     }
 
+    fn test_crown() -> Crown {
+        test_crown_at(0.0)
+    }
+
+    fn connector_bar(x0: f64, x1: f64, z0: f64, ry: f64, rz: f64) -> TriMesh {
+        let segments = 20u32;
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        for &x in &[x0, x1] {
+            for s in 0..segments {
+                let phi = std::f64::consts::TAU * s as f64 / segments as f64;
+                positions.push(DVec3::new(x, ry * phi.cos(), z0 + rz * phi.sin()));
+            }
+        }
+        let c0 = positions.len() as u32;
+        positions.push(DVec3::new(x0, 0.0, z0));
+        let c1 = positions.len() as u32;
+        positions.push(DVec3::new(x1, 0.0, z0));
+        for s in 0..segments {
+            let next = (s + 1) % segments;
+            let (a0, b0) = (s, next);
+            let (a1, b1) = (segments + s, segments + next);
+            triangles.push([a0, b0, b1]);
+            triangles.push([a0, b1, a1]);
+            triangles.push([c0, b0, a0]);
+            triangles.push([c1, a1, b1]);
+        }
+        TriMesh::new(positions, triangles)
+    }
+
     #[test]
     fn file_names_carry_the_case_tooth_and_kind() {
         assert_eq!(
@@ -399,6 +740,10 @@ mod tests {
         assert_eq!(
             file_name("a/b\\c:d*e?f\"g<h>i|j", t(11), RestorationKind::Veneer),
             "a_b_c_d_e_f_g_h_i_j_11_veneer.stl"
+        );
+        assert_eq!(
+            bridge_file_name("Smith, J.", &[t(16), t(15), t(14)]),
+            "Smith_J_16-14_bridge.stl"
         );
         assert_eq!(sanitize("  "), "case");
         assert_eq!(sanitize(""), "case");
@@ -448,13 +793,59 @@ mod tests {
             items.iter().find(|i| i.tooth == t(36)).unwrap().kind,
             RestorationKind::Onlay
         );
+        let targets: Vec<ExportTarget> = items.into_iter().map(ExportTarget::Single).collect();
         let step = ExportStep::new(None);
-        let card = step.card(&items, |tooth| (tooth != t(45)).then_some(7));
+        let card = step.card(&targets, |tooth| (tooth != t(45)).then_some(7));
         let row = |f: Fdi| card.rows.iter().find(|r| r.tooth == f).unwrap();
         assert_eq!(row(t(36)).crown, Some((0, 0.6)));
         assert_eq!(row(t(46)).crown, None);
         assert_eq!(row(t(46)).anatomy_step, Some(7));
         assert_eq!(row(t(45)).anatomy_step, None);
+    }
+
+    #[test]
+    fn plan_targets_groups_connected_bridge_units_into_one_target() {
+        let mut case = Case::new("bridge");
+        case.set_unit(t(14), RestorationKind::Crown);
+        case.set_unit(t(15), RestorationKind::Pontic);
+        case.set_unit(t(16), RestorationKind::Crown);
+        case.set_unit(t(21), RestorationKind::Crown);
+
+        let dummy_crown = Arc::new(Crown {
+            mesh: TriMesh::default(),
+            margin_vertices: vec![],
+            report: dentcraft_design::CrownReport {
+                min_thickness: 0.8,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+        let targets = plan_targets(
+            &case,
+            |tooth| {
+                (tooth == t(14) || tooth == t(16) || tooth == t(21)).then(|| dummy_crown.clone())
+            },
+            |_| None,
+            |_| None,
+        );
+        assert_eq!(targets.len(), 2);
+        assert!(matches!(
+            &targets[0],
+            ExportTarget::Bridge { teeth, .. } if *teeth == vec![t(16), t(15), t(14)]
+        ));
+        assert!(matches!(
+            &targets[1],
+            ExportTarget::Single(item) if item.tooth == t(21)
+        ));
+
+        let step = ExportStep::new(None);
+        let card = step.card(&targets, |_| Some(5));
+        assert_eq!(card.rows.len(), 2);
+        assert_eq!(card.rows[0].label, "Bridge 16\u{2013}14 (3 units)");
+        assert_eq!(card.rows[0].crown, None);
+        assert_eq!(card.rows[0].missing.as_deref(), Some("Missing: 15"));
+        assert_eq!(card.rows[1].label, "21 Crown");
+        assert_eq!(card.rows[1].crown, Some((0, 0.8)));
     }
 
     #[test]
@@ -504,6 +895,33 @@ mod tests {
                 "margin vertex {v} missing from the file"
             );
         }
+    }
+
+    #[test]
+    fn a_three_unit_bridge_exports_as_one_watertight_stl() {
+        let c14 = test_crown_at(-8.5);
+        let c16 = test_crown_at(8.5);
+        let mut pontic = TriMesh::uv_sphere(1.0, 28, 14);
+        for p in &mut pontic.positions {
+            *p = DVec3::new(p.x * 3.9, p.y * 3.5, p.z * 2.4 + 4.0);
+        }
+        let k1 = connector_bar(-5.35, -3.2, 3.7, 1.6, 1.2);
+        let k2 = connector_bar(3.2, 5.35, 3.7, 1.6, 1.2);
+
+        let dir =
+            std::env::temp_dir().join(format!("dentcraft-bridge-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(bridge_file_name("Bridge", &[t(16), t(15), t(14)]));
+        let written = write_bridge(&[&c14, &c16], &[&pontic], &[&k1, &k2], &path, true).unwrap();
+        let loaded = dentcraft_io::load_mesh(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(written.bytes, 84 + 50 * written.triangles as u64);
+        assert_eq!(loaded.connected_components().len(), 1);
+        assert!(loaded.is_closed());
+        assert_eq!(loaded.non_manifold_edge_count(), 0);
+        assert!(loaded.is_consistently_oriented());
+        assert!(!loaded.has_self_intersections());
     }
 
     #[test]

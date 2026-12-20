@@ -2,6 +2,7 @@
 //! distances are millimetres, and angles in the public API are degrees.
 
 pub mod axis;
+pub mod bridge;
 pub mod crown;
 pub mod error;
 pub mod inner;
@@ -20,6 +21,10 @@ pub use axis::{
     best_common_insertion_axis, best_common_insertion_axis_with_params, best_insertion_axis,
     best_insertion_axis_with_margin, best_insertion_axis_with_margin_and_params,
     best_insertion_axis_with_params, undercut_map, undercut_map_with_params,
+};
+pub use bridge::{
+    BridgePart, BridgeReport, MAX_MARGIN_DEVIATION_MM, MergedBridge, merge_bridge,
+    merge_bridge_meshes,
 };
 pub use contacts::{
     AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, adapt_to_neighbours, signed_distance_map,

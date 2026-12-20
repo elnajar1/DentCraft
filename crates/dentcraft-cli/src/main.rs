@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, error::ErrorKind};
 use dentcraft_anatomy::{split_setup, write_library};
 use dentcraft_case::{Case, Connector, Fdi, RestorationKind, Unit};
+use dentcraft_design::merge_bridge_meshes;
 use dentcraft_io::{load_mesh, save_mesh};
 use dentcraft_mesh::TriMesh;
 use dentcraft_workflow::plan;
@@ -61,8 +62,32 @@ enum Command {
         #[command(subcommand)]
         command: LibraryCommand,
     },
+    /// Merge bridge units and connectors into one watertight STL.
+    Bridge {
+        #[command(subcommand)]
+        command: BridgeCommand,
+    },
     /// Run the DentCraft Model Context Protocol (MCP) server over stdio.
     Mcp,
+}
+
+#[derive(Subcommand)]
+enum BridgeCommand {
+    /// Combine abutment crowns, pontics and connectors into one closed, manifold STL.
+    Export {
+        /// Input mesh files (.stl, .ply or .obj) for the bridge's units and connectors.
+        #[arg(required = true, num_args = 1..)]
+        parts: Vec<PathBuf>,
+        /// Output mesh path (.stl, .ply or .obj) for the merged bridge.
+        #[arg(short, long, value_name = "OUT.stl")]
+        output: PathBuf,
+        /// Simplify the merged mesh before writing (max error controlled by --max-error).
+        #[arg(long)]
+        simplify: bool,
+        /// Maximum surface error in millimetres when --simplify is enabled.
+        #[arg(long, default_value_t = 0.002, value_name = "MM")]
+        max_error: f64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -86,6 +111,41 @@ fn library_from_setup(setup: &TriMesh, out: &Path) -> Result<String, String> {
         teeth.len(),
         out.display(),
         codes.join(" ")
+    ))
+}
+
+/// Loads `parts`, unions them into one closed, manifold, self-intersection-free bridge mesh,
+/// optionally simplifies within `max_error`, and writes one mesh file to `output`.
+fn export_bridge(
+    parts: &[PathBuf],
+    output: &Path,
+    simplify: bool,
+    max_error: f64,
+) -> Result<String, String> {
+    if simplify && (!max_error.is_finite() || max_error < 0.0) {
+        return Err("--max-error must be a non-negative number of millimetres".into());
+    }
+    let meshes: Vec<TriMesh> = parts
+        .iter()
+        .map(|p| load_mesh(p).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    let refs: Vec<&TriMesh> = meshes.iter().collect();
+    let merged = merge_bridge_meshes(&refs).map_err(|e| e.to_string())?;
+    let simplified;
+    let mesh = if simplify {
+        simplified = merged.simplified(max_error);
+        &simplified
+    } else {
+        &merged.mesh
+    };
+    save_mesh(output, mesh).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "wrote {}: {} vertices, {} triangles, {} component, closed, volume {:.3} mm3\n",
+        output.display(),
+        mesh.vertex_count(),
+        mesh.triangle_count(),
+        merged.report.components,
+        mesh.signed_volume()
     ))
 }
 
@@ -247,6 +307,15 @@ fn run(command: Command) -> Result<String, String> {
         Command::Library {
             command: LibraryCommand::FromSetup { setup, out },
         } => library_from_setup(&load_mesh(&setup).map_err(|e| e.to_string())?, &out),
+        Command::Bridge {
+            command:
+                BridgeCommand::Export {
+                    parts,
+                    output,
+                    simplify,
+                    max_error,
+                },
+        } => export_bridge(&parts, &output, simplify, max_error),
         Command::Mcp => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .thread_stack_size(64 * 1024 * 1024)
@@ -358,6 +427,171 @@ mod tests {
     fn mcp_is_a_subcommand() {
         let cli = Cli::try_parse_from(["dentcraft", "mcp"]);
         assert!(matches!(cli.map(|c| c.command), Ok(Command::Mcp)));
+    }
+
+    #[test]
+    fn bridge_export_is_a_subcommand() {
+        let cli = Cli::try_parse_from([
+            "dentcraft",
+            "bridge",
+            "export",
+            "a.stl",
+            "b.stl",
+            "c.stl",
+            "-o",
+            "bridge.stl",
+            "--simplify",
+            "--max-error",
+            "0.002",
+        ]);
+        assert!(matches!(
+            cli.map(|c| c.command),
+            Ok(Command::Bridge {
+                command: BridgeCommand::Export { simplify: true, .. }
+            })
+        ));
+    }
+
+    #[test]
+    fn bridge_export_merges_synthetic_three_unit_bridge_into_one_closed_stl() {
+        use dentcraft_design::synthetic::crown_template;
+        use dentcraft_design::{
+            CrownParams, InnerSurfaceParams, MAX_MARGIN_DEVIATION_MM, StumpParams, auto_placement,
+            build_crown, inner_surface, prepared_stump,
+        };
+        use dentcraft_mesh::Bvh;
+
+        let build_abutment = |cx: f64| {
+            let mut die = prepared_stump(&StumpParams {
+                segments: 96,
+                ..Default::default()
+            })
+            .unwrap();
+            let shift = DVec3::new(cx, 0.0, 0.0);
+            for p in &mut die.mesh.positions {
+                *p += shift;
+            }
+            for p in &mut die.margin {
+                *p += shift;
+            }
+            let inner = inner_surface(
+                &die.mesh,
+                &die.region,
+                &die.margin,
+                die.axis,
+                &InnerSurfaceParams {
+                    grid_step: 0.1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let (template, cervical) = crown_template(4.0, 5.5, 48, 12).unwrap();
+            let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+            build_crown(
+                &inner,
+                &template,
+                &cervical,
+                placement,
+                &CrownParams::default(),
+            )
+            .unwrap()
+        };
+        let connector = |x0: f64, x1: f64| {
+            let segments = 20u32;
+            let (z0, ry, rz) = (3.7, 1.6, 1.2);
+            let mut positions = Vec::new();
+            let mut triangles = Vec::new();
+            for &x in &[x0, x1] {
+                for s in 0..segments {
+                    let phi = std::f64::consts::TAU * s as f64 / segments as f64;
+                    positions.push(DVec3::new(x, ry * phi.cos(), z0 + rz * phi.sin()));
+                }
+            }
+            let c0 = positions.len() as u32;
+            positions.push(DVec3::new(x0, 0.0, z0));
+            let c1 = positions.len() as u32;
+            positions.push(DVec3::new(x1, 0.0, z0));
+            for s in 0..segments {
+                let next = (s + 1) % segments;
+                let (a0, b0) = (s, next);
+                let (a1, b1) = (segments + s, segments + next);
+                triangles.push([a0, b0, b1]);
+                triangles.push([a0, b1, a1]);
+                triangles.push([c0, b0, a0]);
+                triangles.push([c1, a1, b1]);
+            }
+            TriMesh::new(positions, triangles)
+        };
+
+        let c14 = build_abutment(-8.5);
+        let c16 = build_abutment(8.5);
+        let mut pontic = TriMesh::uv_sphere(1.0, 28, 14);
+        for p in &mut pontic.positions {
+            *p = DVec3::new(p.x * 3.9, p.y * 3.5, p.z * 2.4 + 4.0);
+        }
+        let k1 = connector(-5.35, -3.2);
+        let k2 = connector(3.2, 5.35);
+
+        let dir = std::env::temp_dir().join(format!("dentcraft-cli-bridge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [
+            ("a14.stl", &c14.mesh),
+            ("a16.stl", &c16.mesh),
+            ("p15.stl", &pontic),
+            ("k1.stl", &k1),
+            ("k2.stl", &k2),
+        ];
+        let mut part_paths = Vec::new();
+        for (name, mesh) in files {
+            let path = dir.join(name);
+            save_mesh(&path, mesh).unwrap();
+            part_paths.push(path);
+        }
+        let out = dir.join("case_16-14_bridge.stl");
+        let msg = run(Command::Bridge {
+            command: BridgeCommand::Export {
+                parts: part_paths.clone(),
+                output: out.clone(),
+                simplify: false,
+                max_error: 0.002,
+            },
+        })
+        .unwrap();
+        assert!(msg.contains("1 component, closed"), "{msg}");
+
+        let loaded = load_mesh(&out).unwrap();
+        let meta = info(&loaded);
+        assert!(meta.closed);
+        assert_eq!(meta.components, 1);
+        assert_eq!(meta.boundary_loops, 0);
+        assert_eq!(meta.non_manifold_edges, 0);
+        assert!(!loaded.has_self_intersections());
+
+        let bvh = Bvh::build(&loaded);
+        for crown in [&c14, &c16] {
+            for &v in &crown.margin_vertices {
+                let p = crown.mesh.positions[v as usize];
+                let d = bvh.closest_point(&loaded, p).unwrap().distance;
+                assert!(
+                    d <= MAX_MARGIN_DEVIATION_MM,
+                    "margin vertex {v} shifted by {d:.6} mm"
+                );
+            }
+        }
+
+        // Disconnected parts (abutments alone, without pontic/connectors) are rejected.
+        let err = run(Command::Bridge {
+            command: BridgeCommand::Export {
+                parts: vec![part_paths[0].clone(), part_paths[1].clone()],
+                output: dir.join("disconnected.stl"),
+                simplify: false,
+                max_error: 0.002,
+            },
+        })
+        .unwrap_err();
+        assert!(err.contains("2 separate components"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

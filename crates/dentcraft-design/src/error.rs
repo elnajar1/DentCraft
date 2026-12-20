@@ -73,4 +73,24 @@ pub enum DesignError {
     /// Adaptive sampling or clearance correction exceeded its bounded work budget.
     #[error("inner surface refinement or clearance correction did not converge")]
     RefinementLimit,
+    /// Bridge merge requires at least one restoration part.
+    #[error("bridge merge requires at least one part")]
+    EmptyBridge,
+    /// A bridge part is not a valid closed, outward-facing manifold mesh.
+    #[error("bridge part is not a closed, outward-facing manifold: {0}")]
+    InvalidBridgePart(String),
+    /// Merging the bridge parts failed to resolve overlapping surfaces.
+    #[error("could not merge bridge parts into one watertight mesh: {0}")]
+    BridgeMergeFailed(String),
+    /// The merged bridge is still in separate pieces (units and connectors do not overlap).
+    #[error("bridge parts do not form one connected body ({components} separate components)")]
+    BridgeDisconnected { components: usize },
+    /// The merged bridge still contains self-intersecting faces.
+    #[error("merged bridge contains self-intersecting triangles")]
+    BridgeSelfIntersection,
+    /// Merging shifted an abutment margin beyond the allowed tolerance.
+    #[error(
+        "bridge merge shifted an abutment margin by {deviation_mm:.4} mm (limit {limit_mm:.3} mm)"
+    )]
+    BridgeMarginDeviation { deviation_mm: f64, limit_mm: f64 },
 }

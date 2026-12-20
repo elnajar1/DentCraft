@@ -183,6 +183,37 @@ impl Bvh {
             distance: best_distance_squared.sqrt(),
         })
     }
+
+    /// Visits every triangle whose padded bounding box overlaps `query`.
+    pub fn query_aabb(&self, query: Aabb, mut visit: impl FnMut(u32)) {
+        if self.nodes.is_empty() || !boxes_overlap(&self.nodes[0].bounds, &query) {
+            return;
+        }
+        let mut stack = vec![0u32];
+        while let Some(index) = stack.pop() {
+            let node = &self.nodes[index as usize];
+            if node.count > 0 {
+                for &triangle in self.leaf(node) {
+                    visit(triangle);
+                }
+                continue;
+            }
+            for child in [node.first, node.first + 1] {
+                if boxes_overlap(&self.nodes[child as usize].bounds, &query) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+}
+
+fn boxes_overlap(a: &Aabb, b: &Aabb) -> bool {
+    a.min.x <= b.max.x
+        && a.max.x >= b.min.x
+        && a.min.y <= b.max.y
+        && a.max.y >= b.min.y
+        && a.min.z <= b.max.z
+        && a.max.z >= b.min.z
 }
 
 fn triangle_bounds([a, b, c]: [DVec3; 3]) -> Aabb {
@@ -542,5 +573,39 @@ mod tests {
             bvh.raycast(&mesh, DVec3::new(0.5, 0.0, 1.0), -DVec3::Z)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn bvh_query_aabb_finds_every_overlapping_triangle() {
+        let mesh = sphere();
+        let bvh = Bvh::build(&mesh);
+        let query = Aabb {
+            min: DVec3::new(2.0, -3.0, 1.0),
+            max: DVec3::new(11.0, 3.0, 9.0),
+        };
+        let mut got = Vec::new();
+        bvh.query_aabb(query, |t| got.push(t));
+        got.sort_unstable();
+        got.dedup();
+        for i in 0..mesh.triangle_count() as u32 {
+            let b = triangle_bounds(mesh.triangle(i as usize));
+            if boxes_overlap(&b, &query) {
+                assert!(got.binary_search(&i).is_ok(), "missed triangle {i}");
+            }
+        }
+        let mut far = Vec::new();
+        bvh.query_aabb(
+            Aabb {
+                min: DVec3::splat(50.0),
+                max: DVec3::splat(60.0),
+            },
+            |t| far.push(t),
+        );
+        assert!(far.is_empty());
+        let empty = TriMesh::default();
+        let empty_bvh = Bvh::build(&empty);
+        let mut none = Vec::new();
+        empty_bvh.query_aabb(query, |t| none.push(t));
+        assert!(none.is_empty());
     }
 }
