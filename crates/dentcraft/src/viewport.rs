@@ -171,6 +171,7 @@ pub struct Viewport {
     /// The scan surface under the pointer, with the object it belongs to.
     hit: Option<SurfaceHit>,
     last_pointer: Option<Pos2>,
+    last_ctrl: bool,
     gpu: bool,
 }
 
@@ -184,6 +185,7 @@ impl Viewport {
             hover: None,
             hit: None,
             last_pointer: None,
+            last_ctrl: false,
             gpu,
         }
     }
@@ -239,7 +241,8 @@ impl Viewport {
         let min = Vec2::new(rect.left(), rect.top());
         let size = Vec2::new(rect.width(), rect.height());
         let px = |p: Pos2| Vec2::new(p.x, p.y);
-        let additive = select_objects && ui.input(|i| i.modifiers.ctrl);
+        let ctrl = ui.input(|i| i.modifiers.ctrl);
+        let additive = select_objects && ctrl;
         let selecting = select_objects && (additive || !tools.picks_surface());
 
         // A primary drag that starts on a tool handle moves the handle instead of orbiting.
@@ -255,7 +258,15 @@ impl Viewport {
             let pixel = px(origin);
             let hit = tools::surface_hit(objects, &self.camera, pixel, min, size);
             let ray = Some(ray_at(&self.camera, pixel, min, size));
-            tools.drag_start(handle, &Pointer { pixel, hit, ray });
+            tools.drag_start(
+                handle,
+                &Pointer {
+                    pixel,
+                    hit,
+                    ray,
+                    ctrl,
+                },
+            );
         }
         let handle_drag = tools.dragging().is_some();
 
@@ -309,8 +320,9 @@ impl Viewport {
         } else {
             response.hover_pos().filter(|_| !orbiting)
         };
-        if pointer != self.last_pointer || moved || animating {
+        if pointer != self.last_pointer || ctrl != self.last_ctrl || moved || animating {
             self.last_pointer = pointer;
+            self.last_ctrl = ctrl;
             self.hit =
                 pointer.and_then(|p| tools::surface_hit(objects, &self.camera, px(p), min, size));
             self.hover = self.hit.map(|h| h.point);
@@ -318,6 +330,7 @@ impl Viewport {
                 pixel: px(p),
                 hit: self.hit,
                 ray: Some(ray_at(&self.camera, px(p), min, size)),
+                ctrl,
             });
             match (&now, handle_drag) {
                 (Some(p), true) => tools.drag(p),
@@ -330,6 +343,7 @@ impl Viewport {
                 pixel: pointer.map_or(Vec2::ZERO, px),
                 hit: self.hit,
                 ray: None,
+                ctrl,
             });
         } else if !handle_drag
             && !selecting
@@ -339,7 +353,12 @@ impl Viewport {
             let pixel = px(p);
             let hit = tools::surface_hit(objects, &self.camera, pixel, min, size);
             let ray = Some(ray_at(&self.camera, pixel, min, size));
-            tools.click(&Pointer { pixel, hit, ray });
+            tools.click(&Pointer {
+                pixel,
+                hit,
+                ray,
+                ctrl,
+            });
         }
 
         let context = response.clicked_by(PointerButton::Secondary);

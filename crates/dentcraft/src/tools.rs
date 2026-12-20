@@ -30,14 +30,16 @@ pub struct SurfaceHit {
     pub point: DVec3,
 }
 
-/// Where the pointer is: its position in the viewport (points, egui coordinates) and the scan
-/// surface under it, if any.
+/// Where the pointer is: its position in the viewport (points, egui coordinates), the scan
+/// surface under it, if any, and whether Ctrl is held to suspend snapping.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pointer {
     pub pixel: Vec2,
     pub hit: Option<SurfaceHit>,
     /// The world ray under the pointer (origin, unit direction), when the viewport knows it.
     pub ray: Option<(DVec3, DVec3)>,
+    /// Ctrl (or Command) modifier held; magnetic margin tracing uses it to suspend snapping.
+    pub ctrl: bool,
 }
 
 /// Text drawn in a pill next to a world point.
@@ -411,6 +413,7 @@ mod tests {
             pixel: Vec2::ZERO,
             hit: Some(SurfaceHit { object: 0, point }),
             ray: None,
+            ctrl: false,
         }
     }
 
@@ -489,6 +492,7 @@ mod tests {
             pixel: Vec2::ZERO,
             hit: None,
             ray: None,
+            ctrl: false,
         });
         tools.drag_end(&pointer_at(DVec3::new(0.0, 0.0, 2.5)));
         assert_eq!(tools.dragging(), None);
@@ -513,6 +517,7 @@ mod tests {
             pixel: Vec2::ZERO,
             hit: None,
             ray: None,
+            ctrl: false,
         });
         assert_eq!(m.labels()[0].text, "1.00 mm");
         let p = Palette::DARK;

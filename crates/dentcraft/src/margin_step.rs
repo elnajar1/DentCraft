@@ -11,24 +11,35 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use dentcraft_case::{Arch, Design, Fdi, ScanRole, ToothDesign};
-use dentcraft_design::{DesignError, Margin, MarginTracer};
+use dentcraft_design::{
+    DesignError, Margin, MarginSection, MarginTracer, RIDGE_SNAP_RADIUS_MM, TraceWaypoint,
+    margin_section,
+};
 use dentcraft_mesh::TriMesh;
 use dentcraft_render::{MeshId, Overlay};
 use eframe::egui;
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 
 use crate::history::{EditGroup, History};
 use crate::i18n::tr;
 use crate::margin_edit::{control_points, curve_length, default_control_count, insertion_index};
 use crate::objects::SceneObject;
-use crate::theme::Palette;
-use crate::tools::{Pointer, Tool, rgb};
+use crate::theme::{Palette, RADIUS_LG, SIZE_SMALL};
+use crate::tools::{Pointer, SurfaceHit, Tool, rgb};
+use crate::widgets;
 use crate::workflow_panel::MarginCard;
 
 /// Name of the margin tool.
 pub const MARGIN: &str = "Margin";
 /// World distance, in millimetres, within which the pointer is on a control point or the curve.
 const NEAR: f64 = 0.5;
+/// Tighter distance to the curve when extra clicks elsewhere on the scan add detection guide
+/// points (`G1b`).
+const CURVE_INSERT_NEAR: f64 = 0.25;
+/// Half-width of the 2D section bubble window in millimetres (`G1a`, 3.0 mm total span).
+const SECTION_HALF_EXTENT_MM: f64 = 1.5;
+/// Maximum chord (mm) for synchronous hover preview of magnetic segments (`G1c`).
+const PREVIEW_MAX_CHORD_MM: f64 = 15.0;
 /// A margin keeps at least this many control points.
 const MIN_CONTROLS: usize = 3;
 /// Step size, in millimetres, when nudging the whole margin up or down (`G1e`).
@@ -38,6 +49,8 @@ pub const MARGIN_NUDGE_MM: f64 = 0.05;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edit {
     Detect,
+    /// Re-detection constrained through one or more user guide points (`G1b`).
+    Guide,
     Move,
     Nudge,
     Insert,
@@ -139,6 +152,7 @@ impl Edit {
     pub fn label(self, tooth: Fdi) -> String {
         match self {
             Self::Detect => format!("Detect margin {tooth}"),
+            Self::Guide => format!("Guide margin {tooth}"),
             Self::Move => "Move margin point".to_owned(),
             Self::Nudge => format!("Shift margin {tooth}"),
             Self::Insert => "Insert margin point".to_owned(),
@@ -167,10 +181,18 @@ pub fn nudge_controls(controls: &[DVec3], axis: DVec3, delta_mm: f64) -> Option<
 pub enum Request {
     /// Propose a margin around the preparation clicked at `seed` on scene object `object`.
     Propose { object: usize, seed: DVec3 },
+    /// Re-run automatic detection through all accumulated guide points (`G1b`).
+    ProposeGuides { object: usize, guides: Vec<DVec3> },
     /// Trace the margin through `controls`.
     Trace {
         object: Option<usize>,
         controls: Vec<DVec3>,
+        edit: Edit,
+    },
+    /// Trace the margin through waypoints with per-waypoint magnetic/free snapping (`G1c`).
+    TraceMixed {
+        object: Option<usize>,
+        waypoints: Vec<TraceWaypoint>,
         edit: Edit,
     },
     /// A handle drag ended.
@@ -188,14 +210,36 @@ pub struct Shared {
     selected: Option<usize>,
     requests: Vec<Request>,
     mode: Mode,
+    /// Seed that produced the current detected margin; enables extra clicks to add guide
+    /// points and re-run detection (`G1b`).
+    detect_seed: Option<DVec3>,
+    /// Extra guide points added after a detection (`G1b`).
+    guides: Vec<DVec3>,
+    /// Manual mode: whether magnetic ridge snapping is active (`G1c`; Ctrl suspends it).
+    magnetic: bool,
     /// Manual mode: the clicked points, in loop order.
     waypoints: Vec<DVec3>,
+    /// Manual mode: whether each waypoint and incoming segment snaps to the ridge (`G1c`).
+    waypoint_magnetic: Vec<bool>,
     /// Manual mode: the loop traced through the waypoints, not yet stored.
     manual_curve: Vec<DVec3>,
     /// Manual mode: the clicked waypoints in click order, which Undo removes from the end.
     placed: Vec<DVec3>,
     /// Done was asked for; the step stores the trace once the worker is idle.
     finish_requested: bool,
+    /// Live pointer position in viewport coordinates, for the 2D section bubble (`G1a`).
+    hover_pixel: Option<glam::Vec2>,
+    /// Live surface hit under the pointer (hovering or dragging), for the section bubble and
+    /// magnetic preview (`G1a`/`G1c`).
+    hover_hit: Option<SurfaceHit>,
+    /// Whether Ctrl is currently held (suspends magnetic snapping).
+    hover_ctrl: bool,
+    /// Whether an existing margin handle is currently being dragged along the surface.
+    dragging_handle: bool,
+    /// Live ridge-snapped target under the cursor in magnetic trace mode (`G1c`).
+    hover_snap: Option<DVec3>,
+    /// Live preview segment(s) from neighbouring waypoints to the cursor in magnetic trace mode.
+    live_preview: Vec<Vec<DVec3>>,
 }
 
 impl Shared {
@@ -204,18 +248,25 @@ impl Shared {
         self.curve.len() >= 3
     }
 
-    /// Starts a manual trace through `waypoints`.
-    fn enter_manual(&mut self, waypoints: Vec<DVec3>) {
+    /// Starts a manual trace through `waypoints` (with magnetic ridge snapping enabled when
+    /// `magnetic` is true).
+    fn enter_manual_with(&mut self, waypoints: Vec<DVec3>, magnetic: bool) {
         self.leave_manual(Mode::Manual);
+        self.magnetic = magnetic;
+        self.waypoint_magnetic = vec![magnetic; waypoints.len()];
         self.waypoints = waypoints;
     }
 
     /// Sets `mode` and drops the manual trace state.
     fn leave_manual(&mut self, mode: Mode) {
         self.mode = mode;
+        self.magnetic = false;
         self.waypoints.clear();
+        self.waypoint_magnetic.clear();
         self.manual_curve.clear();
         self.placed.clear();
+        self.live_preview.clear();
+        self.hover_snap = None;
         self.finish_requested = false;
         self.selected = None;
         self.hovered = None;
@@ -233,10 +284,26 @@ impl Shared {
     /// Asks for a trace through the waypoints; fewer than three have no loop yet.
     fn trace_waypoints(&mut self, object: Option<usize>) {
         if self.waypoints.len() >= 3 {
-            let controls = self.waypoints.clone();
-            self.requests.push(Request::Trace {
+            let waypoints: Vec<TraceWaypoint> = self
+                .waypoints
+                .iter()
+                .enumerate()
+                .map(|(i, &point)| {
+                    let snap = self
+                        .waypoint_magnetic
+                        .get(i)
+                        .copied()
+                        .unwrap_or(self.magnetic);
+                    TraceWaypoint {
+                        point,
+                        snap_point: snap,
+                        snap_segment: snap,
+                    }
+                })
+                .collect();
+            self.requests.push(Request::TraceMixed {
                 object,
-                controls,
+                waypoints,
                 edit: Edit::Manual,
             });
         } else {
@@ -246,9 +313,18 @@ impl Shared {
 
     /// A surface click in manual mode: on the first waypoint of a loop it closes the margin
     /// (stores the trace); on another waypoint it selects it; elsewhere it adds one: appended
-    /// up to three, then at the best position along the loop.
-    fn click_manual(&mut self, object: usize, p: DVec3) {
-        if let Some(i) = nearest(&self.waypoints, p, NEAR) {
+    /// up to three, then at the best position along the loop. When magnetic tracing is active
+    /// and `ctrl` is not held, the waypoint snaps to the strongest ridge nearby (`G1c`).
+    fn click_manual(&mut self, object: usize, p: DVec3, ctrl: bool) {
+        let snap = self.magnetic && !ctrl;
+        let placed_pt = if snap {
+            self.hover_snap.unwrap_or(p)
+        } else {
+            p
+        };
+        if let Some(i) =
+            nearest(&self.waypoints, p, NEAR).or_else(|| nearest(&self.waypoints, placed_pt, NEAR))
+        {
             if i == 0 && self.waypoints.len() >= 3 {
                 self.finish_requested = true;
             }
@@ -258,11 +334,17 @@ impl Shared {
         let i = if self.waypoints.len() < 3 {
             self.waypoints.len()
         } else {
-            insertion_index(&self.waypoints, p)
+            insertion_index(&self.waypoints, placed_pt)
         };
-        self.waypoints.insert(i, p);
-        self.placed.push(p);
+        self.waypoints.insert(i, placed_pt);
+        if self.waypoint_magnetic.len() < self.waypoints.len() - 1 {
+            self.waypoint_magnetic
+                .resize(self.waypoints.len() - 1, self.magnetic);
+        }
+        self.waypoint_magnetic.insert(i, snap);
+        self.placed.push(placed_pt);
         self.selected = Some(i);
+        self.live_preview.clear();
         self.trace_waypoints(Some(object));
     }
 
@@ -283,6 +365,10 @@ impl Shared {
             }
         };
         self.waypoints.remove(i);
+        if i < self.waypoint_magnetic.len() {
+            self.waypoint_magnetic.remove(i);
+        }
+        self.live_preview.clear();
         self.hovered = None;
         self.selected = None;
         self.finish_requested = false;
@@ -298,10 +384,39 @@ impl Shared {
         }
         let i = self.hovered.or(self.selected).unwrap_or(n - 1).min(n - 1);
         self.waypoints.remove(i);
+        if i < self.waypoint_magnetic.len() {
+            self.waypoint_magnetic.remove(i);
+        }
+        self.live_preview.clear();
         self.hovered = None;
         self.selected = None;
         self.trace_waypoints(None);
     }
+}
+
+/// Shortest 3D distance from `p` to a closed polyline `curve`, or infinity for fewer than two points.
+fn distance_to_closed_curve(curve: &[DVec3], p: DVec3) -> f64 {
+    if curve.len() < 2 {
+        return f64::INFINITY;
+    }
+    let n = curve.len();
+    let mut best2 = f64::INFINITY;
+    for i in 0..n {
+        let a = curve[i];
+        let b = curve[(i + 1) % n];
+        let ab = b - a;
+        let len2 = ab.length_squared();
+        let t = if len2 > 0.0 {
+            ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let d2 = p.distance_squared(a + ab * t);
+        if d2 < best2 {
+            best2 = d2;
+        }
+    }
+    best2.sqrt()
 }
 
 /// Index of the point of `points` nearest to `p` within `radius`.
@@ -327,6 +442,13 @@ impl Tool for MarginTool {
 
     fn hover(&mut self, pointer: Option<&Pointer>) {
         let mut s = self.shared.borrow_mut();
+        s.hover_pixel = pointer.map(|p| p.pixel);
+        s.hover_hit = pointer.and_then(|p| p.hit);
+        s.hover_ctrl = pointer.is_some_and(|p| p.ctrl);
+        if pointer.is_none() {
+            s.hover_snap = None;
+            s.live_preview.clear();
+        }
         let points = if s.mode == Mode::Manual {
             &s.waypoints
         } else {
@@ -344,7 +466,7 @@ impl Tool for MarginTool {
             return;
         }
         if s.mode == Mode::Manual {
-            s.click_manual(hit.object, hit.point);
+            s.click_manual(hit.object, hit.point, pointer.ctrl);
         } else if s.controls.is_empty() {
             s.requests.push(Request::Propose {
                 object: hit.object,
@@ -352,16 +474,32 @@ impl Tool for MarginTool {
             });
         } else if let Some(i) = nearest(&s.controls, hit.point, NEAR) {
             s.selected = Some(i);
-        } else if nearest(&s.curve, hit.point, NEAR).is_some() {
-            let i = insertion_index(&s.controls, hit.point);
-            s.controls.insert(i, hit.point);
-            s.selected = Some(i);
-            let controls = s.controls.clone();
-            s.requests.push(Request::Trace {
-                object: Some(hit.object),
-                controls,
-                edit: Edit::Insert,
-            });
+        } else {
+            let curve_radius = if s.detect_seed.is_some() {
+                CURVE_INSERT_NEAR
+            } else {
+                NEAR
+            };
+            if distance_to_closed_curve(&s.curve, hit.point) <= curve_radius {
+                let i = insertion_index(&s.controls, hit.point);
+                s.controls.insert(i, hit.point);
+                s.selected = Some(i);
+                let controls = s.controls.clone();
+                s.requests.push(Request::Trace {
+                    object: Some(hit.object),
+                    controls,
+                    edit: Edit::Insert,
+                });
+            } else if s.detect_seed.is_some() {
+                // After a detection, extra clicks on the scan add guide points and re-run
+                // detection through all guide points (`G1b`).
+                s.guides.push(hit.point);
+                let guides = s.guides.clone();
+                s.requests.push(Request::ProposeGuides {
+                    object: hit.object,
+                    guides,
+                });
+            }
         }
     }
 
@@ -374,18 +512,31 @@ impl Tool for MarginTool {
         }
     }
 
-    fn drag_start(&mut self, handle: usize, _pointer: &Pointer) {
-        self.shared.borrow_mut().selected = Some(handle);
+    fn drag_start(&mut self, handle: usize, pointer: &Pointer) {
+        let mut s = self.shared.borrow_mut();
+        s.selected = Some(handle);
+        s.dragging_handle = true;
+        s.hover_pixel = Some(pointer.pixel);
+        s.hover_hit = pointer.hit;
+        s.hover_ctrl = pointer.ctrl;
     }
 
     fn drag(&mut self, handle: usize, pointer: &Pointer) {
-        let Some(hit) = pointer.hit else { return };
         let mut s = self.shared.borrow_mut();
+        s.hover_pixel = Some(pointer.pixel);
+        s.hover_hit = pointer.hit;
+        s.hover_ctrl = pointer.ctrl;
+        let Some(hit) = pointer.hit else { return };
         if s.mode == Mode::Manual {
+            let snap = s.magnetic && !pointer.ctrl;
             match s.waypoints.get_mut(handle) {
                 Some(w) if *w != hit.point => *w = hit.point,
                 _ => return,
             }
+            if handle < s.waypoint_magnetic.len() {
+                s.waypoint_magnetic[handle] = snap;
+            }
+            s.live_preview.clear();
             s.trace_waypoints(Some(hit.object));
             return;
         }
@@ -396,16 +547,32 @@ impl Tool for MarginTool {
             return;
         }
         *c = hit.point;
-        let controls = s.controls.clone();
-        s.requests.push(Request::Trace {
+        let n = s.controls.len();
+        let next = (handle + 1) % n;
+        // Keep control points anchored at their surface positions while dragging so ridge
+        // capture never fights the cursor; Ctrl also suspends ridge attraction on the two
+        // adjacent segments.
+        let waypoints: Vec<TraceWaypoint> = s
+            .controls
+            .iter()
+            .enumerate()
+            .map(|(i, &point)| TraceWaypoint {
+                point,
+                snap_point: false,
+                snap_segment: !(pointer.ctrl && (i == handle || i == next)),
+            })
+            .collect();
+        s.requests.push(Request::TraceMixed {
             object: Some(hit.object),
-            controls,
+            waypoints,
             edit: Edit::Move,
         });
     }
 
     fn drag_end(&mut self, _handle: usize, _pointer: &Pointer) {
-        self.shared.borrow_mut().requests.push(Request::DragEnd);
+        let mut s = self.shared.borrow_mut();
+        s.dragging_handle = false;
+        s.requests.push(Request::DragEnd);
     }
 
     fn cancel(&mut self) -> bool {
@@ -452,6 +619,16 @@ impl Tool for MarginTool {
                     width_px: 2.5,
                 });
             }
+            for seg in &s.live_preview {
+                if seg.len() >= 2 {
+                    out.push(Overlay::Polyline {
+                        points: seg.iter().map(|p| p.as_vec3()).collect(),
+                        closed: false,
+                        color: accent,
+                        width_px: 2.0,
+                    });
+                }
+            }
             if s.waypoints.len() >= 2 {
                 out.push(Overlay::Polyline {
                     points: s.waypoints.iter().map(|p| p.as_vec3()).collect(),
@@ -466,6 +643,14 @@ impl Tool for MarginTool {
                     color: accent,
                     radius_px: 5.0,
                     outline: Some([1.0; 3]),
+                });
+            }
+            if let Some(snap) = s.hover_snap {
+                out.push(Overlay::Points {
+                    points: vec![snap.as_vec3()],
+                    color: [1.0; 3],
+                    radius_px: 5.5,
+                    outline: Some(accent),
                 });
             }
             if let Some(p) = s.hovered.or(s.selected).and_then(|i| s.waypoints.get(i)) {
@@ -492,6 +677,14 @@ impl Tool for MarginTool {
                 color: accent,
                 radius_px: 5.0,
                 outline: Some([1.0; 3]),
+            });
+        }
+        if !s.guides.is_empty() {
+            out.push(Overlay::Points {
+                points: s.guides.iter().map(|p| p.as_vec3()).collect(),
+                color: [1.0, 0.85, 0.25],
+                radius_px: 6.0,
+                outline: Some([0.1, 0.1, 0.1]),
             });
         }
         if let Some(p) = s.hovered.or(s.selected).and_then(|i| s.controls.get(i)) {
@@ -581,7 +774,15 @@ enum JobKind {
         seed: DVec3,
         axis: Option<DVec3>,
     },
+    /// Automatic detection constrained to pass through every guide point (`G1b`).
+    ProposeGuides {
+        seed: DVec3,
+        guides: Vec<DVec3>,
+        axis: Option<DVec3>,
+    },
     Trace(Vec<DVec3>),
+    /// Mixed magnetic / free waypoint trace (`G1c`).
+    TraceMixed(Vec<TraceWaypoint>),
 }
 
 #[derive(Clone, Debug)]
@@ -611,6 +812,11 @@ pub struct StepFrame<'a> {
     pub axis: Option<DVec3>,
 }
 
+/// Cache key for the live magnetic hover preview (`G1c`).
+type PreviewKey = (MeshId, [u64; 3], bool, usize);
+/// Cache key for the 2D section bubble (`G1a`).
+type SectionKey = (MeshId, [u64; 3], usize, bool, bool);
+
 /// The app side of the Margin step: tracers, worker jobs and undoable edits.
 pub struct MarginStep {
     shared: Rc<RefCell<Shared>>,
@@ -639,6 +845,10 @@ pub struct MarginStep {
     drag: Option<(EditGroup, bool)>,
     error: Option<String>,
     repaint: Option<egui::Context>,
+    /// Last live hover preview key so stationary frames skip re-tracing.
+    preview_key: Option<PreviewKey>,
+    /// Cached 2D section profile for the pointer bubble (`G1a`).
+    section_cache: Option<(SectionKey, Option<MarginSection>)>,
 }
 
 impl MarginStep {
@@ -662,6 +872,8 @@ impl MarginStep {
             drag: None,
             error: None,
             repaint,
+            preview_key: None,
+            section_cache: None,
         }
     }
 
@@ -721,6 +933,13 @@ impl MarginStep {
                 .then(|| self.note.clone())
                 .flatten(),
             can_undo_point: s.mode == Mode::Manual && !s.waypoints.is_empty(),
+            magnetic: s.mode == Mode::Manual && s.magnetic,
+            guides: if s.tooth == Some(tooth) && s.mode != Mode::Manual {
+                s.guides.len()
+            } else {
+                0
+            },
+            can_guide: s.tooth == Some(tooth) && s.mode == Mode::Edit && s.detect_seed.is_some(),
         }
     }
 
@@ -734,14 +953,39 @@ impl MarginStep {
     /// Undo while tracing by hand: removes the last waypoint. False outside manual tracing or
     /// without waypoints, when Undo goes to the case history instead.
     pub fn undo_point(&mut self) -> bool {
+        self.preview_key = None;
         self.shared.borrow_mut().undo_manual()
     }
 
     /// Starts tracing the margin by hand (the "Trace by hand" button).
     pub fn trace_by_hand(&mut self) {
         self.waiting.retain(|j| j.edit != Edit::Manual);
-        self.shared.borrow_mut().enter_manual(Vec::new());
+        self.preview_key = None;
+        self.shared
+            .borrow_mut()
+            .enter_manual_with(Vec::new(), false);
         self.error = None;
+    }
+
+    /// Starts magnetic tracing, where each segment snaps to the strongest curvature ridge nearby
+    /// and holding Ctrl suspends snapping (`G1c`).
+    pub fn magnetic_trace(&mut self) {
+        self.waiting.retain(|j| j.edit != Edit::Manual);
+        self.preview_key = None;
+        self.shared.borrow_mut().enter_manual_with(Vec::new(), true);
+        self.error = None;
+        self.note = None;
+    }
+
+    /// Toggles magnetic ridge snapping during manual tracing (`G1c`).
+    pub fn set_magnetic(&mut self, on: bool) {
+        self.preview_key = None;
+        let mut s = self.shared.borrow_mut();
+        s.magnetic = on;
+        if !on {
+            s.hover_snap = None;
+            s.live_preview.clear();
+        }
     }
 
     /// Starts a manual trace of `tooth` through `points` on `scan` (the `--margin-points` flag).
@@ -798,6 +1042,8 @@ impl MarginStep {
         self.note = None;
         let mode = s.mode.done();
         s.leave_manual(mode);
+        s.detect_seed = None;
+        s.guides.clear();
         s.controls = control_points(&curve, default_control_count(curve_length(&curve)));
         s.curve = curve.clone();
         self.synced = (Some(tooth), Some(curve));
@@ -810,7 +1056,11 @@ impl MarginStep {
         self.error = None;
         self.note = None;
         self.waiting.retain(|j| j.edit != Edit::Manual);
-        self.shared.borrow_mut().leave_manual(Mode::Auto);
+        {
+            let mut s = self.shared.borrow_mut();
+            s.leave_manual(Mode::Auto);
+            s.guides.clear();
+        }
         self.push(Job {
             tooth,
             scan,
@@ -820,10 +1070,41 @@ impl MarginStep {
         });
     }
 
-    /// Proposes again from the last seed of `tooth`.
+    /// Re-runs automatic margin detection for `tooth` constrained through `guides` (`G1b`).
+    pub fn propose_guides(
+        &mut self,
+        tooth: Fdi,
+        scan: MeshId,
+        guides: Vec<DVec3>,
+        axis: Option<DVec3>,
+    ) {
+        let seed = self
+            .seeds
+            .get(&tooth)
+            .map(|&(_, s)| s)
+            .or_else(|| self.shared.borrow().detect_seed);
+        let Some(seed) = seed else {
+            return;
+        };
+        self.error = None;
+        self.note = None;
+        self.push(Job {
+            tooth,
+            scan,
+            kind: JobKind::ProposeGuides { seed, guides, axis },
+            edit: Edit::Guide,
+            group: None,
+        });
+    }
+
+    /// Proposes again from the last seed of `tooth` (clearing any extra guide points).
     pub fn detect_again(&mut self, tooth: Fdi, axis: Option<DVec3>) {
         self.waiting.retain(|j| j.edit != Edit::Manual);
-        self.shared.borrow_mut().leave_manual(Mode::Auto);
+        {
+            let mut s = self.shared.borrow_mut();
+            s.leave_manual(Mode::Auto);
+            s.guides.clear();
+        }
         self.error = None;
         if let Some(&(scan, seed)) = self.seeds.get(&tooth) {
             self.propose(tooth, scan, seed, axis);
@@ -882,6 +1163,13 @@ impl MarginStep {
             &Edit::Clear.label(tooth),
             None,
         );
+        {
+            let mut s = self.shared.borrow_mut();
+            if s.tooth == Some(tooth) {
+                s.detect_seed = None;
+                s.guides.clear();
+            }
+        }
         self.error = None;
     }
 
@@ -905,18 +1193,26 @@ impl MarginStep {
             self.error = None;
             self.note = None;
             self.scan = None;
+            self.preview_key = None;
+            self.section_cache = None;
+            s.detect_seed = None;
+            s.guides.clear();
             s.leave_manual(Mode::settled(stored.is_some()));
             // A tooth waiting for its hand trace opens straight in tracing mode.
             if let Some(start) = tooth
                 .filter(|_| stored.is_none())
                 .and_then(|t| self.needs_trace.get(&t))
             {
-                s.enter_manual(start.clone());
+                s.enter_manual_with(start.clone(), true);
                 s.trace_waypoints(None);
                 self.note = Some(trace_note_for(start.len()));
             }
         } else if s.mode != Mode::Manual {
             s.mode = Mode::settled(stored.is_some());
+            if stored.is_none() {
+                s.detect_seed = None;
+                s.guides.clear();
+            }
         }
         s.tooth = tooth;
         s.curve = stored.clone().unwrap_or_default();
@@ -939,6 +1235,14 @@ impl MarginStep {
                 Request::Propose { object, seed } => {
                     if let Some(scan) = object_id(Some(object)) {
                         self.propose(tooth, scan, seed, f.axis);
+                    }
+                }
+                Request::ProposeGuides { object, guides } => {
+                    if let Some(scan) = object_id(Some(object))
+                        .or(self.scan)
+                        .or_else(|| arch_scan(f.objects, tooth))
+                    {
+                        self.propose_guides(tooth, scan, guides, f.axis);
                     }
                 }
                 Request::Trace {
@@ -969,6 +1273,34 @@ impl MarginStep {
                         group,
                     });
                 }
+                Request::TraceMixed {
+                    object,
+                    waypoints,
+                    edit,
+                } => {
+                    let Some(scan) = object_id(object)
+                        .or(self.scan)
+                        .or_else(|| arch_scan(f.objects, tooth))
+                    else {
+                        continue;
+                    };
+                    let group = (edit == Edit::Move).then(|| match self.drag {
+                        Some((g, false)) => g,
+                        _ => {
+                            let g = EditGroup(self.next_group);
+                            self.next_group += 1;
+                            self.drag = Some((g, false));
+                            g
+                        }
+                    });
+                    self.push(Job {
+                        tooth,
+                        scan,
+                        kind: JobKind::TraceMixed(waypoints),
+                        edit,
+                        group,
+                    });
+                }
                 Request::DragEnd => {
                     if let Some((_, ended)) = &mut self.drag {
                         *ended = true;
@@ -987,6 +1319,8 @@ impl MarginStep {
                         Err(e) => Slot::Failed(e),
                     };
                     self.tracers.insert(scan, slot);
+                    self.preview_key = None;
+                    self.section_cache = None;
                 }
                 Message::Job(job, result) => {
                     self.running = false;
@@ -994,9 +1328,178 @@ impl MarginStep {
                 }
             }
         }
+        self.update_hover_preview(f.objects);
         self.start_next(f.objects);
         self.commit_manual(f.design, f.history);
         self.close_drag(f.history);
+    }
+
+    /// Updates the live magnetic snap point and preview segment under the cursor (`G1c`).
+    fn update_hover_preview(&mut self, objects: &[SceneObject]) {
+        let (mode, magnetic, hit, ctrl, waypoints) = {
+            let s = self.shared.borrow();
+            (
+                s.mode,
+                s.magnetic,
+                s.hover_hit,
+                s.hover_ctrl,
+                s.waypoints.clone(),
+            )
+        };
+        if mode != Mode::Manual {
+            return;
+        }
+        let Some(hit) = hit else {
+            return;
+        };
+        let Some(scan) = objects.get(hit.object).map(|o| o.id) else {
+            return;
+        };
+        let snap_active = magnetic && !ctrl;
+        let key: PreviewKey = (
+            scan,
+            [
+                hit.point.x.to_bits(),
+                hit.point.y.to_bits(),
+                hit.point.z.to_bits(),
+            ],
+            snap_active,
+            waypoints.len(),
+        );
+        if self.preview_key == Some(key) {
+            return;
+        }
+        let Some(Slot::Ready(tracer, _)) = self.tracers.get(&scan) else {
+            return;
+        };
+        self.preview_key = Some(key);
+        let snapped = if snap_active {
+            tracer.snap_to_ridge(hit.point, RIDGE_SNAP_RADIUS_MM).ok()
+        } else {
+            None
+        };
+        let target = snapped.unwrap_or(hit.point);
+        let mut preview = Vec::new();
+        if !waypoints.is_empty() {
+            let anchors: Vec<DVec3> = if waypoints.len() < 3 {
+                vec![*waypoints.last().unwrap()]
+            } else {
+                let idx = insertion_index(&waypoints, target);
+                let prev = waypoints[(idx + waypoints.len() - 1) % waypoints.len()];
+                let next = waypoints[idx % waypoints.len()];
+                vec![prev, next]
+            };
+            for anchor in anchors {
+                if anchor.distance(target) <= PREVIEW_MAX_CHORD_MM {
+                    if let Ok(seg) = tracer.trace_segment(anchor, target, snap_active) {
+                        preview.push(seg);
+                    }
+                } else {
+                    preview.push(vec![anchor, target]);
+                }
+            }
+        }
+        let mut s = self.shared.borrow_mut();
+        s.hover_snap = snapped;
+        s.live_preview = preview;
+    }
+
+    /// Paints the small 2D cross-section bubble near the pointer showing the scan profile across
+    /// the margin under the cursor, with the current margin point marked (`G1a`).
+    pub fn paint_section_bubble(
+        &mut self,
+        ui: &egui::Ui,
+        viewport: egui::Rect,
+        objects: &[SceneObject],
+        axis: Option<DVec3>,
+    ) {
+        let (pixel, hit, mode, magnetic, ctrl, dragging, curve) = {
+            let s = self.shared.borrow();
+            if s.tooth.is_none() {
+                return;
+            }
+            let curve = if s.mode == Mode::Manual {
+                s.manual_curve.clone()
+            } else {
+                s.curve.clone()
+            };
+            (
+                s.hover_pixel,
+                s.hover_hit,
+                s.mode,
+                s.magnetic,
+                s.hover_ctrl,
+                s.dragging_handle,
+                curve,
+            )
+        };
+        let (Some(pixel), Some(hit)) = (pixel, hit) else {
+            return;
+        };
+        let Some(obj) = objects.get(hit.object) else {
+            return;
+        };
+        let Some(loaded) = obj.loaded() else {
+            return;
+        };
+        let scan = obj.id;
+        let show_snap = mode == Mode::Manual && magnetic && !ctrl;
+        let key: SectionKey = (
+            scan,
+            [
+                hit.point.x.to_bits(),
+                hit.point.y.to_bits(),
+                hit.point.z.to_bits(),
+            ],
+            curve.len(),
+            show_snap,
+            dragging,
+        );
+        let section = if let Some((k, cached)) = &self.section_cache
+            && *k == key
+        {
+            cached.clone()
+        } else {
+            let up = axis
+                .filter(|a| a.is_finite() && a.length_squared() > 1e-24)
+                .or_else(|| match self.tracers.get(&scan) {
+                    Some(Slot::Ready(_, Some(o))) => Some(*o),
+                    _ => None,
+                })
+                .unwrap_or(DVec3::Z);
+            let mut computed = match self.tracers.get(&scan) {
+                Some(Slot::Ready(tracer, _)) => {
+                    tracer.section_at(hit.point, up, &curve, SECTION_HALF_EXTENT_MM, show_snap)
+                }
+                _ => margin_section(
+                    &loaded.mesh,
+                    &loaded.bvh,
+                    hit.point,
+                    up,
+                    &curve,
+                    SECTION_HALF_EXTENT_MM,
+                ),
+            };
+            if dragging && let Some(sec) = &mut computed {
+                sec.margin_point = Some(DVec2::ZERO);
+            }
+            self.section_cache = Some((key, computed.clone()));
+            computed
+        };
+        let Some(section) = section else {
+            return;
+        };
+        if section.segments.is_empty() {
+            return;
+        }
+        paint_bubble(
+            ui,
+            viewport,
+            egui::pos2(pixel.x, pixel.y),
+            &section,
+            mode == Mode::Manual && magnetic,
+            ctrl,
+        );
     }
 
     /// Finishes a job (`finish`) and remembers whether a stored detection came from a fallback
@@ -1010,7 +1513,9 @@ impl MarginStep {
     ) {
         let tooth = job.tooth;
         let proposed = match (&job.kind, &result) {
-            (JobKind::Propose { .. }, Ok((m, pass))) => Some((m.points.clone(), *pass > 0)),
+            (JobKind::Propose { .. } | JobKind::ProposeGuides { .. }, Ok((m, pass))) => {
+                Some((m.points.clone(), *pass > 0))
+            }
             _ => None,
         };
         self.finish(job, result.map(|(m, _)| m), design, history);
@@ -1059,6 +1564,7 @@ impl MarginStep {
                 Ok(m) if m.points.len() >= 3 => {
                     s.manual_curve = m.points;
                     self.scan = Some(job.scan);
+                    self.section_cache = None;
                     self.error = None;
                 }
                 Ok(_) => {
@@ -1096,8 +1602,24 @@ impl MarginStep {
                 if self.synced.0 == Some(job.tooth) {
                     self.scan = Some(job.scan);
                     let mut s = self.shared.borrow_mut();
-                    s.enter_manual(start);
+                    s.enter_manual_with(start, true);
                     s.trace_waypoints(None);
+                }
+                return;
+            }
+        }
+        if let JobKind::ProposeGuides { seed, guides, .. } = &job.kind {
+            let found = result.as_ref().is_ok_and(|m| plausible(&m.points, *seed));
+            if !found {
+                // Keep the existing margin intact and roll back the guide point that failed.
+                let msg = match result {
+                    Err(e) => e,
+                    Ok(_) => user_message(&job.kind, &DesignError::InvalidMargin),
+                };
+                self.error = Some(msg);
+                let mut s = self.shared.borrow_mut();
+                if s.tooth == Some(job.tooth) && s.guides.len() >= guides.len() {
+                    s.guides.pop();
                 }
                 return;
             }
@@ -1116,6 +1638,7 @@ impl MarginStep {
         self.error = None;
         self.note = None;
         self.needs_trace.remove(&job.tooth);
+        self.section_cache = None;
         let label = job.edit.label(job.tooth);
         set_margin(
             design,
@@ -1130,10 +1653,24 @@ impl MarginStep {
             let mut s = self.shared.borrow_mut();
             s.curve = margin.clone();
             s.mode = Mode::Edit;
-            if matches!(job.kind, JobKind::Propose { .. }) {
-                s.controls = control_points(&margin, default_control_count(curve_length(&margin)));
-                s.selected = None;
-                s.hovered = None;
+            match &job.kind {
+                JobKind::Propose { seed, .. } => {
+                    s.detect_seed = Some(*seed);
+                    s.guides.clear();
+                    s.controls =
+                        control_points(&margin, default_control_count(curve_length(&margin)));
+                    s.selected = None;
+                    s.hovered = None;
+                }
+                JobKind::ProposeGuides { seed, guides, .. } => {
+                    s.detect_seed = Some(*seed);
+                    s.guides = guides.clone();
+                    s.controls =
+                        control_points(&margin, default_control_count(curve_length(&margin)));
+                    s.selected = None;
+                    s.hovered = None;
+                }
+                JobKind::Trace(_) | JobKind::TraceMixed(_) => {}
             }
             self.synced.1 = Some(margin);
         }
@@ -1244,7 +1781,23 @@ impl MarginStep {
                         None => Err(DesignError::InvalidAxis),
                     }
                 }
+                JobKind::ProposeGuides { seed, guides, axis } => {
+                    match proposal_axis(tracer.mesh(), *axis, occlusal, *seed) {
+                        Some(axis) => tracer
+                            .propose_pass_with_guides(*seed, guides, axis)
+                            .inspect(|(_, pass)| {
+                                if *pass > 0 {
+                                    eprintln!(
+                                        "dentcraft: margin {:?} on {}: found by pass {pass}",
+                                        job.edit, job.tooth
+                                    );
+                                }
+                            }),
+                        None => Err(DesignError::InvalidAxis),
+                    }
+                }
                 JobKind::Trace(controls) => tracer.trace(controls).map(|m| (m, 0)),
+                JobKind::TraceMixed(waypoints) => tracer.trace_mixed(waypoints).map(|m| (m, 0)),
             };
             traced.map_err(|e| {
                 // The technical reason goes to the log; the panel shows what to do next.
@@ -1300,11 +1853,130 @@ fn user_message(kind: &JobKind, error: &DesignError) -> String {
                 .to_owned()
         }
         (JobKind::Propose { .. }, _) => trace_note(),
-        (JobKind::Trace(_), _) => {
+        (JobKind::ProposeGuides { .. }, _) => {
+            "Couldn't include that guide point. Click closer to the finish line, or drag a handle."
+                .to_owned()
+        }
+        (JobKind::Trace(_) | JobKind::TraceMixed(_), _) => {
             "Couldn't run the margin through these points. Move the handles onto the finish \
              line, or click Detect again."
                 .to_owned()
         }
+    }
+}
+
+/// Computes the screen rectangle of the 2D section bubble next to `pointer`, flipped away from
+/// viewport edges so it stays inside `viewport` without covering the cursor (`G1a`).
+pub fn bubble_rect(pointer: egui::Pos2, viewport: egui::Rect, size: egui::Vec2) -> egui::Rect {
+    let margin = 8.0;
+    let gap = 20.0;
+    let mut x = pointer.x + gap;
+    if x + size.x > viewport.right() - margin {
+        x = pointer.x - gap - size.x;
+    }
+    let mut y = pointer.y - size.y - gap;
+    if y < viewport.top() + margin {
+        y = pointer.y + gap;
+    }
+    let min_x = viewport.left() + margin;
+    let max_x = (viewport.right() - margin - size.x).max(min_x);
+    let min_y = viewport.top() + margin;
+    let max_y = (viewport.bottom() - margin - size.y).max(min_y);
+    egui::Rect::from_min_size(
+        egui::pos2(x.clamp(min_x, max_x), y.clamp(min_y, max_y)),
+        size,
+    )
+}
+
+/// Draws the 2D cross-section bubble near `pointer` (`G1a`).
+fn paint_bubble(
+    ui: &egui::Ui,
+    viewport: egui::Rect,
+    pointer: egui::Pos2,
+    section: &MarginSection,
+    magnetic_mode: bool,
+    ctrl: bool,
+) {
+    let p = widgets::palette(ui);
+    let size = egui::vec2(146.0, 158.0);
+    let rect = bubble_rect(pointer, viewport, size);
+    let painter = ui.painter_at(viewport);
+    let snap_active = magnetic_mode && !ctrl;
+    let border = if snap_active { p.accent } else { p.border };
+    painter.rect(
+        rect,
+        egui::CornerRadius::same(RADIUS_LG),
+        p.panel_header.gamma_multiply(0.95),
+        egui::Stroke::new(1.25, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let plot = egui::Rect::from_min_size(rect.min + egui::vec2(9.0, 8.0), egui::vec2(128.0, 124.0));
+    painter.rect_filled(plot, egui::CornerRadius::same(6), p.panel);
+    // Faint centre crosshair at the cursor position (0, 0).
+    let cross_stroke = egui::Stroke::new(0.75, p.border);
+    painter.line_segment(
+        [
+            egui::pos2(plot.left(), plot.center().y),
+            egui::pos2(plot.right(), plot.center().y),
+        ],
+        cross_stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(plot.center().x, plot.top()),
+            egui::pos2(plot.center().x, plot.bottom()),
+        ],
+        cross_stroke,
+    );
+
+    let half = section.half_extent_mm as f32;
+    let to_screen = |q: DVec2| {
+        egui::pos2(
+            plot.center().x + (q.x as f32 / half) * (plot.width() * 0.5),
+            plot.center().y - (q.y as f32 / half) * (plot.height() * 0.5),
+        )
+    };
+    let profile_stroke = egui::Stroke::new(1.75, p.text);
+    let plot_painter = painter.with_clip_rect(plot);
+    for &[a, b] in &section.segments {
+        plot_painter.line_segment([to_screen(a), to_screen(b)], profile_stroke);
+    }
+    // Subtle ring at the pointer position (0, 0).
+    plot_painter.circle_stroke(plot.center(), 3.5, egui::Stroke::new(1.1, p.text_dim));
+    // Snapped ridge target when magnetic snapping is active.
+    if let Some(sp) = section.snapped_point {
+        plot_painter.circle_stroke(to_screen(sp), 4.5, egui::Stroke::new(1.5, p.accent));
+    }
+    // Current margin point marked prominently.
+    if let Some(mp) = section.margin_point {
+        let pos = to_screen(mp);
+        plot_painter.circle_filled(pos, 5.0, p.accent);
+        plot_painter.circle_stroke(pos, 5.0, egui::Stroke::new(1.5, egui::Color32::WHITE));
+    }
+
+    let font = egui::FontId::proportional(SIZE_SMALL - 1.0);
+    let scale_text = format!("Section · {:.1} mm", 2.0 * section.half_extent_mm);
+    painter.text(
+        egui::pos2(rect.left() + 10.0, rect.bottom() - 12.0),
+        egui::Align2::LEFT_CENTER,
+        scale_text,
+        font.clone(),
+        p.text_dim,
+    );
+    if magnetic_mode {
+        let (badge, color) = if ctrl {
+            ("Free (Ctrl)", p.text_dim)
+        } else {
+            ("Snap", p.accent)
+        };
+        painter.text(
+            egui::pos2(rect.right() - 10.0, rect.bottom() - 12.0),
+            egui::Align2::RIGHT_CENTER,
+            badge,
+            font,
+            color,
+        );
     }
 }
 
@@ -1525,6 +2197,7 @@ mod tests {
             pixel: glam::Vec2::ZERO,
             hit: Some(SurfaceHit { object: 0, point }),
             ray: None,
+            ctrl: false,
         };
         let seed = DVec3::new(0.0, 0.0, 12.0);
         // No tooth: clicks do nothing.
@@ -1574,6 +2247,17 @@ mod tests {
             pixel: glam::Vec2::ZERO,
             hit: Some(SurfaceHit { object: 0, point }),
             ray: None,
+            ctrl: false,
+        }
+    }
+
+    fn pointer_ctrl(point: DVec3, ctrl: bool) -> Pointer {
+        use crate::tools::SurfaceHit;
+        Pointer {
+            pixel: glam::Vec2::ZERO,
+            hit: Some(SurfaceHit { object: 0, point }),
+            ray: None,
+            ctrl,
         }
     }
 
@@ -1952,5 +2636,164 @@ mod tests {
         // Manual mode ignores nudge.
         step.trace_by_hand();
         assert!(!step.nudge(t(33), MARGIN_NUDGE_MM, Some(DVec3::Z), &[]));
+    }
+
+    #[test]
+    fn extra_clicks_after_detection_add_guide_points_and_rerun_detection() {
+        let mut design = Design::default();
+        let mut history = History::default();
+        let mut step = MarginStep::new(None);
+        step.sync(&design, Some(t(33)));
+        let mut tool = step.tool();
+
+        // First detection succeeds.
+        step.finish(
+            propose_job(),
+            margin_of(ring(4.0, 40)),
+            &mut design,
+            &mut history,
+        );
+        assert_eq!(step.shared.borrow().mode, Mode::Edit);
+        assert!(step.card(t(33)).can_guide);
+        assert_eq!(step.card(t(33)).guides, 0);
+
+        // An extra click off the curve adds a guide point and requests guided re-detection.
+        let g1 = DVec3::new(4.8, 0.0, 7.6);
+        tool.click(&pointer(g1));
+        assert_eq!(
+            step.shared.borrow_mut().requests.pop(),
+            Some(Request::ProposeGuides {
+                object: 0,
+                guides: vec![g1],
+            })
+        );
+
+        // A second click accumulates both guide points.
+        let g2 = DVec3::new(-4.8, 0.0, 7.6);
+        tool.click(&pointer(g2));
+        assert_eq!(
+            step.shared.borrow_mut().requests.pop(),
+            Some(Request::ProposeGuides {
+                object: 0,
+                guides: vec![g1, g2],
+            })
+        );
+        assert_eq!(step.card(t(33)).guides, 2);
+
+        // If a guided re-detection fails, the existing margin stays intact and the bad guide
+        // is rolled back.
+        let seed = DVec3::new(0.0, 0.0, 12.0);
+        let fail_job = job(
+            JobKind::ProposeGuides {
+                seed,
+                guides: vec![g1, g2],
+                axis: None,
+            },
+            Edit::Guide,
+        );
+        step.finish(
+            fail_job,
+            Err("guide failed".to_owned()),
+            &mut design,
+            &mut history,
+        );
+        assert_eq!(design.teeth[&t(33)].margin, Some(ring(4.0, 40)));
+        assert_eq!(step.card(t(33)).guides, 1);
+
+        // A successful guided detection records an undoable Guide edit.
+        let ok_job = job(
+            JobKind::ProposeGuides {
+                seed,
+                guides: vec![g1],
+                axis: None,
+            },
+            Edit::Guide,
+        );
+        step.finish(ok_job, margin_of(ring(4.1, 40)), &mut design, &mut history);
+        assert_eq!(history.undo_label(), Some("Guide margin 33"));
+        assert_eq!(step.card(t(33)).guides, 1);
+    }
+
+    #[test]
+    fn magnetic_trace_records_per_segment_snapping_and_ctrl_suspends_it() {
+        let mut step = MarginStep::new(None);
+        step.sync(&Design::default(), Some(t(33)));
+        let mut tool = step.tool();
+        step.magnetic_trace();
+        assert!(step.card(t(33)).magnetic);
+
+        let p = |x, y| DVec3::new(x, y, 8.0);
+        tool.click(&pointer_ctrl(p(4.0, 0.0), false));
+        tool.click(&pointer_ctrl(p(0.0, 4.0), true)); // Ctrl suspends snapping on this waypoint/segment
+        tool.click(&pointer_ctrl(p(-4.0, 0.0), false));
+
+        match step.shared.borrow_mut().requests.pop() {
+            Some(Request::TraceMixed {
+                waypoints, edit, ..
+            }) => {
+                assert_eq!(edit, Edit::Manual);
+                assert_eq!(waypoints.len(), 3);
+                assert!(waypoints[0].snap_point && waypoints[0].snap_segment);
+                assert!(!waypoints[1].snap_point && !waypoints[1].snap_segment);
+                assert!(waypoints[2].snap_point && waypoints[2].snap_segment);
+            }
+            other => panic!("expected TraceMixed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dragging_an_existing_margin_point_keeps_it_anchored_and_respects_ctrl() {
+        let mut design = Design::default();
+        let mut history = History::default();
+        let mut step = MarginStep::new(None);
+        set_margin(
+            &mut design,
+            &mut history,
+            t(33),
+            Some(ring(4.0, 40)),
+            "init",
+            None,
+        );
+        step.sync(&design, Some(t(33)));
+        let mut tool = step.tool();
+        let target = DVec3::new(4.3, 0.2, 7.8);
+        tool.drag_start(0, &pointer_ctrl(target, false));
+        tool.drag(0, &pointer_ctrl(target, true));
+        match step.shared.borrow_mut().requests.pop() {
+            Some(Request::TraceMixed {
+                waypoints, edit, ..
+            }) => {
+                assert_eq!(edit, Edit::Move);
+                assert_eq!(waypoints[0].point, target);
+                assert!(!waypoints[0].snap_point);
+                // With Ctrl held, segments entering handle 0 and leaving handle 0 (index 1)
+                // suspend ridge snapping while distant segments stay magnetic.
+                assert!(!waypoints[0].snap_segment);
+                assert!(!waypoints[1].snap_segment);
+                assert!(waypoints[2].snap_segment);
+            }
+            other => panic!("expected TraceMixed, got {other:?}"),
+        }
+        tool.drag_end(0, &pointer_ctrl(target, false));
+        assert!(!step.shared.borrow().dragging_handle);
+    }
+
+    #[test]
+    fn section_bubble_stays_inside_viewport_without_covering_pointer() {
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 32.0), egui::vec2(960.0, 546.0));
+        let size = egui::vec2(146.0, 158.0);
+        for ptr in [
+            egui::pos2(480.0, 300.0),
+            egui::pos2(940.0, 50.0),
+            egui::pos2(20.0, 560.0),
+            egui::pos2(940.0, 560.0),
+        ] {
+            let rect = bubble_rect(ptr, viewport, size);
+            assert!(viewport.contains_rect(rect), "ptr {ptr:?}: rect {rect:?}");
+            assert!(
+                !rect.contains(ptr),
+                "bubble covered pointer {ptr:?}: {rect:?}"
+            );
+        }
     }
 }

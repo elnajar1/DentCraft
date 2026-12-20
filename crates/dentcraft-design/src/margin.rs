@@ -5,8 +5,27 @@ use glam::DVec3;
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
+#[path = "margin_section.rs"]
+mod section;
 #[path = "margin_smooth.rs"]
 mod smooth;
+
+pub use section::{MarginSection, margin_section};
+
+/// Default search radius, in millimetres, for magnetic ridge snapping (`G1c`).
+pub const RIDGE_SNAP_RADIUS_MM: f64 = 0.5;
+
+/// One waypoint of a mixed magnetic / free margin trace (`G1c`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TraceWaypoint {
+    /// Clicked or dragged surface point, in millimetres.
+    pub point: DVec3,
+    /// Snap this waypoint onto the strongest convex curvature ridge within 0.45 mm.
+    pub snap_point: bool,
+    /// Follow convex curvature ridges along the segment arriving at this waypoint
+    /// (`false` uses the shortest surface geodesic, e.g. when Ctrl suspends snapping).
+    pub snap_segment: bool,
+}
 
 /// Plausible 3D perimeter range (in millimetres) for a single-tooth preparation
 /// margin. Large scalloped maxillary molars routinely reach 46–52 mm in 3D,
@@ -178,6 +197,385 @@ impl MarginTracer {
         &self.mesh
     }
 
+    /// Computes a local 2D cross-section of the scan across `margin` at `cursor` (`G1a`).
+    /// When `show_snap` is true, also projects the magnetic ridge snap candidate at `cursor`
+    /// into the section window.
+    pub fn section_at(
+        &self,
+        cursor: DVec3,
+        axis: DVec3,
+        margin: &[DVec3],
+        half_extent_mm: f64,
+        show_snap: bool,
+    ) -> Option<MarginSection> {
+        let mut sec = margin_section(&self.mesh, &self.bvh, cursor, axis, margin, half_extent_mm)?;
+        if show_snap && let Ok(snapped) = self.snap_to_ridge(cursor, RIDGE_SNAP_RADIUS_MM) {
+            sec.snapped_point = sec.project_in_window(cursor, snapped);
+        }
+        Some(sec)
+    }
+
+    /// Centres a ridge vertex across a broad plateau within one short edge, avoiding a full
+    /// mesh-row jump when adjacent vertices carry indistinguishable ridge evidence.
+    fn center_on_ridge_plateau(&self, v: u32) -> DVec3 {
+        let neighbors = self.adjacency.neighbors(v);
+        let peak = std::iter::once(v)
+            .chain(neighbors.iter().copied())
+            .map(|i| self.ridge_strength[i as usize])
+            .fold(0.0, f64::max);
+        let mut sum = DVec3::ZERO;
+        let mut weight = 0.0;
+        for i in std::iter::once(v).chain(neighbors.iter().copied()) {
+            let strength = self.ridge_strength[i as usize];
+            if strength >= 0.85 * peak
+                && strength > 0.0
+                && !self.adjacency.is_boundary(i)
+                && self.mesh.positions[i as usize].distance_squared(self.mesh.positions[v as usize])
+                    < 0.2 * 0.2
+            {
+                sum += self.mesh.positions[i as usize] * strength;
+                weight += strength;
+            }
+        }
+        if weight > 0.0 {
+            sum / weight
+        } else {
+            self.mesh.positions[v as usize]
+        }
+    }
+
+    /// Snaps `point` to the strongest convex curvature ridge on the same connected surface
+    /// patch within `radius_mm`, ignoring scan boundaries (`G1c`). Returns the snapped 3D
+    /// surface point, or the closest surface point when no positive convex ridge lies within
+    /// `radius_mm`.
+    pub fn snap_to_ridge(&self, point: DVec3, radius_mm: f64) -> Result<DVec3, DesignError> {
+        if !point.is_finite() || !radius_mm.is_finite() || radius_mm < 0.0 {
+            return Err(DesignError::InvalidMargin);
+        }
+        let hit = self
+            .bvh
+            .closest_point(&self.mesh, point)
+            .ok_or(DesignError::InvalidMargin)?;
+        if radius_mm == 0.0 {
+            return Ok(hit.point);
+        }
+        let seed_v = self.snap(hit.point)?;
+        let r2 = radius_mm * radius_mm;
+        let mut stack = vec![seed_v];
+        let mut seen = std::collections::HashSet::with_capacity(64);
+        seen.insert(seed_v);
+        let mut candidates = Vec::with_capacity(64);
+        let mut peak = 0.0_f64;
+        while let Some(a) = stack.pop() {
+            if !self.adjacency.is_boundary(a) {
+                let s = self.ridge_strength[a as usize];
+                if s > 0.0 {
+                    if s > peak {
+                        peak = s;
+                    }
+                    candidates.push(a);
+                }
+            }
+            for &b in self.adjacency.neighbors(a) {
+                if self.mesh.positions[b as usize].distance_squared(hit.point) <= r2
+                    && seen.insert(b)
+                {
+                    stack.push(b);
+                }
+            }
+        }
+        if peak <= 0.0 || candidates.is_empty() {
+            return Ok(hit.point);
+        }
+        // Among crest vertices virtually tied with the peak, pick the one closest to the
+        // cursor so symmetric circular ridges glide smoothly without jumping sideways.
+        let v_best = candidates
+            .into_iter()
+            .filter(|&a| self.ridge_strength[a as usize] >= 0.97 * peak)
+            .min_by(|&a, &b| {
+                self.mesh.positions[a as usize]
+                    .distance_squared(hit.point)
+                    .total_cmp(&self.mesh.positions[b as usize].distance_squared(hit.point))
+            })
+            .unwrap();
+        let centered = self.center_on_ridge_plateau(v_best);
+        Ok(self
+            .bvh
+            .closest_point(&self.mesh, centered)
+            .map_or(centered, |h| h.point))
+    }
+
+    /// Traces a single open surface segment from `from` to `to` (`G1c`).
+    ///
+    /// When `magnetic` is true, both endpoints snap to the strongest nearby convex ridge
+    /// within [`RIDGE_SNAP_RADIUS_MM`] and the path follows the curvature ridge inside a
+    /// local surface corridor (falling back to the geodesic if a ridge detour exceeds
+    /// `1.4 × geodesic + 0.3 mm`). When `magnetic` is false (Ctrl suspended), endpoints stay
+    /// at their exact surface projections and the segment follows the shortest geodesic.
+    pub fn trace_segment(
+        &self,
+        from: DVec3,
+        to: DVec3,
+        magnetic: bool,
+    ) -> Result<Vec<DVec3>, DesignError> {
+        if !from.is_finite() || !to.is_finite() {
+            return Err(DesignError::InvalidMargin);
+        }
+        let (from_pt, to_pt) = if magnetic {
+            (
+                self.snap_to_ridge(from, RIDGE_SNAP_RADIUS_MM)?,
+                self.snap_to_ridge(to, RIDGE_SNAP_RADIUS_MM)?,
+            )
+        } else {
+            (
+                self.bvh
+                    .closest_point(&self.mesh, from)
+                    .ok_or(DesignError::InvalidMargin)?
+                    .point,
+                self.bvh
+                    .closest_point(&self.mesh, to)
+                    .ok_or(DesignError::InvalidMargin)?
+                    .point,
+            )
+        };
+        let a = self.snap(from_pt)?;
+        let b = self.snap(to_pt)?;
+        if a == b {
+            return Ok(vec![from_pt]);
+        }
+        let pa = self.mesh.positions[a as usize];
+        let pb = self.mesh.positions[b as usize];
+        let width = (0.6 * pa.distance(pb)).max(1.5);
+        let width2 = width * width;
+        // Collect only vertices inside the local 3D capsule so the query stays O(corridor)
+        // regardless of total scan size.
+        let mut corridor = vec![a];
+        let mut index_of = std::collections::HashMap::with_capacity(256);
+        index_of.insert(a, 0usize);
+        let mut head = 0usize;
+        while head < corridor.len() {
+            let v = corridor[head];
+            head += 1;
+            for &w in self.adjacency.neighbors(v) {
+                if index_of.contains_key(&w) {
+                    continue;
+                }
+                let allowed = w == b
+                    || (!self.adjacency.is_boundary(w)
+                        && segment_distance_squared(self.mesh.positions[w as usize], pa, pb)
+                            <= width2);
+                if allowed {
+                    let idx = corridor.len();
+                    index_of.insert(w, idx);
+                    corridor.push(w);
+                }
+            }
+        }
+        let Some(&target_idx) = index_of.get(&b) else {
+            return Err(DesignError::InvalidMargin);
+        };
+        let sharpness = if magnetic {
+            // Normalize against the local 0.45 mm patches around the endpoints (matching `trace`),
+            // so a wide corridor's flat background never pushes the 95th percentile down onto the
+            // ridge flanks and saturates adjacent rings at the 1e-6 cost floor.
+            let near2 = 0.45_f64.powi(2);
+            let mut local: Vec<f64> = corridor
+                .iter()
+                .filter(|&&v| {
+                    !self.adjacency.is_boundary(v) && {
+                        let p = self.mesh.positions[v as usize];
+                        p.distance_squared(pa) <= near2 || p.distance_squared(pb) <= near2
+                    }
+                })
+                .map(|&v| self.ridge_strength[v as usize].max(0.0))
+                .collect();
+            local.sort_by(f64::total_cmp);
+            let mut scale = local.get(local.len() * 95 / 100).copied().unwrap_or(0.0);
+            if scale <= 1e-9 {
+                scale = corridor
+                    .iter()
+                    .filter(|&&v| !self.adjacency.is_boundary(v))
+                    .map(|&v| self.ridge_strength[v as usize].max(0.0))
+                    .fold(0.0, f64::max);
+            }
+            if scale > 1e-9 { 8.0 / scale } else { 0.0 }
+        } else {
+            0.0
+        };
+        let vertex_cost = |v: u32| -> f64 {
+            if self.adjacency.is_boundary(v) {
+                1.0
+            } else {
+                (-sharpness * self.ridge_strength[v as usize].max(0.0))
+                    .exp()
+                    .max(1e-6)
+            }
+        };
+        let run_dijkstra = |use_ridge: bool| -> Option<Vec<u32>> {
+            use std::cmp::Reverse;
+            use std::collections::BinaryHeap;
+            let n = corridor.len();
+            let mut dist = vec![f64::INFINITY; n];
+            let mut prev = vec![usize::MAX; n];
+            let mut heap = BinaryHeap::new();
+            dist[0] = 0.0;
+            heap.push(Reverse((0u64, 0usize)));
+            while let Some(Reverse((bits, ci))) = heap.pop() {
+                let d = f64::from_bits(bits);
+                if d > dist[ci] {
+                    continue;
+                }
+                if ci == target_idx {
+                    let mut out = vec![corridor[ci]];
+                    let mut cur = ci;
+                    while cur != 0 {
+                        cur = prev[cur];
+                        out.push(corridor[cur]);
+                    }
+                    out.reverse();
+                    return Some(out);
+                }
+                let v = corridor[ci];
+                let pv = self.mesh.positions[v as usize];
+                let cv = if use_ridge { vertex_cost(v) } else { 1.0 };
+                for &w in self.adjacency.neighbors(v) {
+                    let Some(&wi) = index_of.get(&w) else {
+                        continue;
+                    };
+                    let length = pv.distance(self.mesh.positions[w as usize]);
+                    let weight = if use_ridge {
+                        length * (0.02 + 0.5 * (cv + vertex_cost(w)))
+                    } else {
+                        length
+                    };
+                    let next = d + weight;
+                    if next < dist[wi] {
+                        dist[wi] = next;
+                        prev[wi] = ci;
+                        heap.push(Reverse((next.to_bits(), wi)));
+                    }
+                }
+            }
+            None
+        };
+        let mut path = run_dijkstra(magnetic).ok_or(DesignError::InvalidMargin)?;
+        if magnetic && let Some(short) = run_dijkstra(false) {
+            let geom_len = |p: &[u32]| -> f64 {
+                p.windows(2)
+                    .map(|e| {
+                        self.mesh.positions[e[0] as usize]
+                            .distance(self.mesh.positions[e[1] as usize])
+                    })
+                    .sum()
+            };
+            if geom_len(&path) > 1.4 * geom_len(&short) + 0.3 {
+                path = short;
+            }
+        }
+        let mut points: Vec<DVec3> = path
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                if i == 0 {
+                    from_pt
+                } else if i + 1 == path.len() {
+                    to_pt
+                } else if magnetic {
+                    self.center_on_ridge_plateau(v)
+                } else {
+                    self.mesh.positions[v as usize]
+                }
+            })
+            .collect();
+        // One open Laplacian pass keeping endpoints fixed, projected back onto the surface.
+        if points.len() >= 3 {
+            let prev = points.clone();
+            for (i, slot) in points.iter_mut().enumerate().take(prev.len() - 1).skip(1) {
+                let candidate = (prev[i] * 2.0 + prev[i - 1] + prev[i + 1]) * 0.25;
+                *slot = self
+                    .bvh
+                    .closest_point(&self.mesh, candidate)
+                    .map_or(candidate, |h| h.point);
+            }
+        }
+        let mut resampled = resample_open(&points, 0.1);
+        let last = resampled.len().saturating_sub(1);
+        for p in &mut resampled[1..last] {
+            if let Some(hit) = self.bvh.closest_point(&self.mesh, *p) {
+                *p = hit.point;
+            }
+        }
+        Ok(resampled)
+    }
+
+    /// Traces a closed margin through `waypoints` where each waypoint and incoming segment
+    /// independently chooses magnetic ridge snapping or exact surface/geodesic routing (`G1c`).
+    pub fn trace_mixed(&self, waypoints: &[TraceWaypoint]) -> Result<Margin, DesignError> {
+        if waypoints.len() < 3 {
+            return Err(DesignError::InvalidMargin);
+        }
+        let component = self.component(self.snap(waypoints[0].point)?);
+        for w in waypoints {
+            if !component[self.snap(w.point)? as usize] {
+                return Err(DesignError::InvalidMargin);
+            }
+        }
+        let mut resolved = Vec::with_capacity(waypoints.len());
+        let mut pinned_vertices = std::collections::HashSet::new();
+        let mut neighborhood = std::collections::HashSet::new();
+        for w in waypoints {
+            let v = self.snap(w.point)?;
+            let center = self.mesh.positions[v as usize];
+            let mut stack = vec![v];
+            let mut seen = std::collections::HashSet::with_capacity(64);
+            seen.insert(v);
+            let mut candidates = Vec::with_capacity(64);
+            let mut peak = 0.0_f64;
+            while let Some(a) = stack.pop() {
+                if !self.adjacency.is_boundary(a) {
+                    neighborhood.insert(a);
+                    let s = self.ridge_strength[a as usize];
+                    if s > peak {
+                        peak = s;
+                    }
+                    candidates.push(a);
+                }
+                for &b in self.adjacency.neighbors(a) {
+                    if self.mesh.positions[b as usize].distance_squared(center) <= 0.45_f64.powi(2)
+                        && seen.insert(b)
+                    {
+                        stack.push(b);
+                    }
+                }
+            }
+            if w.snap_point {
+                let chosen = if peak > 0.0 {
+                    candidates
+                        .into_iter()
+                        .filter(|&a| self.ridge_strength[a as usize] >= 0.97 * peak)
+                        .min_by(|&a, &b| {
+                            self.mesh.positions[a as usize]
+                                .distance_squared(w.point)
+                                .total_cmp(
+                                    &self.mesh.positions[b as usize].distance_squared(w.point),
+                                )
+                        })
+                } else {
+                    candidates.into_iter().next()
+                };
+                resolved.push(chosen.ok_or(DesignError::InvalidMargin)?);
+            } else {
+                pinned_vertices.insert(v);
+                resolved.push(v);
+            }
+        }
+        let cost = self.local_cost(neighborhood.into_iter());
+        let leg_magnetic: Vec<bool> = (0..waypoints.len())
+            .map(|leg| waypoints[(leg + 1) % waypoints.len()].snap_segment)
+            .collect();
+        self.connect_mixed(&resolved, &cost, &leg_magnetic, &pinned_vertices)
+    }
+
     fn snap(&self, point: DVec3) -> Result<u32, DesignError> {
         if !point.is_finite() {
             return Err(DesignError::InvalidMargin);
@@ -282,6 +680,16 @@ impl MarginTracer {
         waypoints: &[u32],
         cost: &[f64],
     ) -> Result<(Vec<u32>, Vec<usize>, crate::geometry::Frame), DesignError> {
+        let all_magnetic = vec![true; waypoints.len()];
+        self.route_with_legs(waypoints, cost, &all_magnetic)
+    }
+
+    fn route_with_legs(
+        &self,
+        waypoints: &[u32],
+        cost: &[f64],
+        leg_magnetic: &[bool],
+    ) -> Result<(Vec<u32>, Vec<usize>, crate::geometry::Frame), DesignError> {
         if waypoints.len() < 3 {
             return Err(DesignError::InvalidMargin);
         }
@@ -301,12 +709,14 @@ impl MarginTracer {
         for leg in 0..waypoints.len() {
             let a = waypoints[leg];
             let b = waypoints[(leg + 1) % waypoints.len()];
+            let use_ridge = leg_magnetic.get(leg).copied().unwrap_or(true);
+            let leg_cost = if use_ridge { cost } else { &geodesic_cost };
             let mut path = self
                 .corridor_path(
                     a,
                     b,
                     crate::geometry::Frame::new(center, axis),
-                    cost,
+                    leg_cost,
                     &blocked,
                     true,
                 )
@@ -315,7 +725,7 @@ impl MarginTracer {
                         a,
                         b,
                         crate::geometry::Frame::new(center, axis),
-                        cost,
+                        leg_cost,
                         &blocked,
                         false,
                     )
@@ -324,14 +734,16 @@ impl MarginTracer {
                     leg: leg + 1,
                     reason: "no surface path inside the waypoint corridor",
                 })?;
-            if let Some(short) = self.corridor_path(
-                a,
-                b,
-                crate::geometry::Frame::new(center, axis),
-                &geodesic_cost,
-                &blocked,
-                false,
-            ) {
+            if use_ridge
+                && let Some(short) = self.corridor_path(
+                    a,
+                    b,
+                    crate::geometry::Frame::new(center, axis),
+                    &geodesic_cost,
+                    &blocked,
+                    false,
+                )
+            {
                 let length = |p: &[u32]| {
                     p.windows(2)
                         .map(|e| {
@@ -361,6 +773,47 @@ impl MarginTracer {
         let frame = crate::geometry::Frame::new(center, axis);
         validate_trace_curve(&raw, frame, &raw, &edge_legs)?;
         Ok((vertices, edge_legs, frame))
+    }
+
+    fn connect_mixed(
+        &self,
+        waypoints: &[u32],
+        cost: &[f64],
+        leg_magnetic: &[bool],
+        pinned: &std::collections::HashSet<u32>,
+    ) -> Result<Margin, DesignError> {
+        let (vertices, edge_legs, frame) = self.route_with_legs(waypoints, cost, leg_magnetic)?;
+        let raw: Vec<_> = vertices
+            .iter()
+            .map(|&i| self.mesh.positions[i as usize])
+            .collect();
+        let points: Vec<_> = vertices
+            .iter()
+            .enumerate()
+            .map(|(idx, &v)| {
+                let leg = edge_legs[idx].saturating_sub(1);
+                if !pinned.contains(&v) && leg_magnetic.get(leg).copied().unwrap_or(true) {
+                    self.center_on_ridge_plateau(v)
+                } else {
+                    self.mesh.positions[v as usize]
+                }
+            })
+            .collect();
+        let mut smooth = smooth_polyline_on_surface(&self.mesh, &self.bvh, &points, 1);
+        // Keep explicitly pinned (non-snapped) waypoints anchored at their exact position.
+        for (i, &v) in vertices.iter().enumerate() {
+            if pinned.contains(&v) {
+                smooth[i] = self.mesh.positions[v as usize];
+            }
+        }
+        let mut points = resample(&smooth, 0.1);
+        for p in &mut points {
+            if let Some(hit) = self.bvh.closest_point(&self.mesh, *p) {
+                *p = hit.point;
+            }
+        }
+        validate_trace_curve(&points, frame, &raw, &edge_legs)?;
+        Ok(Margin { points, vertices })
     }
 
     fn connect(&self, waypoints: &[u32], cost: &[f64]) -> Result<Margin, DesignError> {
@@ -414,23 +867,51 @@ impl MarginTracer {
 
     /// Join a detected ring of ridge waypoints. A leg that finds no surface path
     /// in its corridor, or crosses another leg, starts or ends at a waypoint the
-    /// ring took from a fold or a frayed scan edge: drop the leg's end waypoint,
-    /// or its start when the same start fails again, and retry a few times.
-    /// Unlike clicked waypoints, ring waypoints are only evidence.
-    fn connect_ring(&self, ring: &[u32], cost: &[f64]) -> Result<Margin, DesignError> {
+    /// ring took from a fold or a frayed scan edge: drop a non-guide endpoint and
+    /// retry a few times. User guide vertices in `guides` are never dropped.
+    fn connect_ring_with_guides(
+        &self,
+        ring: &[u32],
+        cost: &[f64],
+        guides: &[u32],
+    ) -> Result<Margin, DesignError> {
         let mut ring = ring.to_vec();
+        let pinned: std::collections::HashSet<u32> = guides.iter().copied().collect();
         let mut failed_start = None;
         let mut dropped = 0;
         loop {
-            match self.connect(&ring, cost) {
+            let attempt = if pinned.is_empty() {
+                self.connect(&ring, cost)
+            } else {
+                let all_magnetic = vec![true; ring.len()];
+                self.connect_mixed(&ring, cost, &all_magnetic, &pinned)
+            };
+            match attempt {
                 Err(DesignError::MarginLeg { leg, .. })
                     if dropped < MAX_DROPPED_WAYPOINTS && ring.len() > MIN_RING_WAYPOINTS =>
                 {
                     let start = ring[leg - 1];
-                    let index = if failed_start == Some(start) {
-                        leg - 1
+                    let start_idx = leg - 1;
+                    let end_idx = leg % ring.len();
+                    let candidate = if failed_start == Some(start) {
+                        start_idx
                     } else {
-                        leg % ring.len()
+                        end_idx
+                    };
+                    let other = if candidate == start_idx {
+                        end_idx
+                    } else {
+                        start_idx
+                    };
+                    let index = if !guides.contains(&ring[candidate]) {
+                        candidate
+                    } else if !guides.contains(&ring[other]) {
+                        other
+                    } else {
+                        return Err(DesignError::MarginLeg {
+                            leg,
+                            reason: "no surface path between guide points",
+                        });
                     };
                     failed_start = Some(start);
                     ring.remove(index);
@@ -545,6 +1026,29 @@ impl MarginTracer {
     /// 2 and 3 the steep- and tapered-wall passes from the stump top. A pass
     /// above 0 is a fallback: its loop can sit above the finish line.
     pub fn propose_pass(&self, seed: DVec3, axis: DVec3) -> Result<(Margin, usize), DesignError> {
+        self.propose_pass_with_guides(seed, &[], axis)
+    }
+
+    /// Automatic margin proposal constrained to pass through every surface guide point in
+    /// `guides` (`G1b`). With no guides this is identical to [`Self::propose`].
+    pub fn propose_with_guides(
+        &self,
+        seed: DVec3,
+        guides: &[DVec3],
+        axis: DVec3,
+    ) -> Result<Margin, DesignError> {
+        self.propose_pass_with_guides(seed, guides, axis)
+            .map(|(margin, _)| margin)
+    }
+
+    /// [`Self::propose_with_guides`], also returning which detection pass succeeded (`0..=3`
+    /// as in [`Self::propose_pass`], or `4` when 3+ guide points fell back to direct tracing).
+    pub fn propose_pass_with_guides(
+        &self,
+        seed: DVec3,
+        guides: &[DVec3],
+        axis: DVec3,
+    ) -> Result<(Margin, usize), DesignError> {
         if !axis.is_finite() || axis.length_squared() < 1e-24 {
             return Err(DesignError::InvalidAxis);
         }
@@ -553,6 +1057,33 @@ impl MarginTracer {
         // Exclude disconnected fragments. Connected neighbouring teeth are
         // excluded separately by the wall outline and radial visibility tests.
         let component = self.component(seed_vertex);
+        let mut guide_vertices = Vec::with_capacity(guides.len());
+        for &g in guides {
+            let mut v = self.snap(g)?;
+            if !component[v as usize] {
+                return Err(DesignError::InvalidMargin);
+            }
+            if self.adjacency.is_boundary(v)
+                && let Some(&interior) = self
+                    .adjacency
+                    .neighbors(v)
+                    .iter()
+                    .filter(|&&nb| {
+                        !self.adjacency.is_boundary(nb)
+                            && self.mesh.positions[nb as usize].distance(g) <= 0.2
+                    })
+                    .min_by(|&&a, &&b| {
+                        self.mesh.positions[a as usize]
+                            .distance_squared(g)
+                            .total_cmp(&self.mesh.positions[b as usize].distance_squared(g))
+                    })
+            {
+                v = interior;
+            }
+            if !guide_vertices.contains(&v) {
+                guide_vertices.push(v);
+            }
+        }
         let clicked = self.mesh.positions[seed_vertex as usize];
         let attempts = [
             (STEEP_WALL, false),
@@ -574,28 +1105,72 @@ impl MarginTracer {
                 clicked
             };
             let enclose = recentre.then_some(clicked);
-            match self.propose_with_wall(center, enclose, axis, &component, wall) {
+            match self.propose_with_wall_and_guides(
+                center,
+                enclose,
+                axis,
+                &component,
+                wall,
+                &guide_vertices,
+            ) {
                 Err(error @ DesignError::MarginDetect { .. }) => {
                     first_error.get_or_insert(error);
                 }
                 result => return result.map(|margin| (margin, pass)),
             }
         }
+        // When three or more guide points were placed on a difficult prep where ring
+        // detection could not bridge all sectors, order them around the stump and trace
+        // through them directly.
+        if guide_vertices.len() >= 3 {
+            let center = top.unwrap_or(clicked);
+            let u = axis.any_orthonormal_vector();
+            let v = axis.cross(u);
+            let mut ordered: Vec<(f64, u32)> = guide_vertices
+                .iter()
+                .map(|&gv| {
+                    let d = self.mesh.positions[gv as usize] - center;
+                    (d.dot(v).atan2(d.dot(u)).rem_euclid(TAU), gv)
+                })
+                .collect();
+            ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let wps: Vec<TraceWaypoint> = ordered
+                .into_iter()
+                .map(|(_, gv)| TraceWaypoint {
+                    point: self.mesh.positions[gv as usize],
+                    snap_point: false,
+                    snap_segment: true,
+                })
+                .collect();
+            if let Ok(margin) = self.trace_mixed(&wps)
+                && validate_proposal(&margin, center, axis).is_ok()
+            {
+                return Ok((margin, 4));
+            }
+        }
         Err(first_error.expect("the first attempt always runs"))
     }
 
     /// One detection pass around `center`, a surface point of `component`
-    /// (`axis` normalized). `enclose`, when set, is a point the loop must also
-    /// enclose: the click, when `center` is not the click.
-    fn propose_with_wall(
+    /// (`axis` normalized), constrained to pass through every vertex in `guide_vertices`.
+    fn propose_with_wall_and_guides(
         &self,
         center: DVec3,
         enclose: Option<DVec3>,
         axis: DVec3,
         component: &[bool],
         wall: (f64, f64),
+        guide_vertices: &[u32],
     ) -> Result<Margin, DesignError> {
-        let first = self.sector_ridges(center, axis, component, None, None, wall)?;
+        let first = self.sector_ridges_with_guides(
+            center,
+            axis,
+            component,
+            None,
+            None,
+            wall,
+            guide_vertices,
+        )?;
         let first_cost = self.local_cost(
             self.mesh
                 .positions
@@ -611,11 +1186,11 @@ impl MarginTracer {
                 })
                 .map(|(i, _)| i as u32),
         );
-        let first_margin =
-            self.connect_ring(&first, &first_cost)
-                .map_err(|_| DesignError::MarginDetect {
-                    stage: "no surface route joins the first ring of ridges",
-                })?;
+        let first_margin = self
+            .connect_ring_with_guides(&first, &first_cost, guide_vertices)
+            .map_err(|_| DesignError::MarginDetect {
+                stage: "no surface route joins the first ring of ridges",
+            })?;
         let points = first_margin.points;
         let centroid = points.iter().sum::<DVec3>() / points.len() as f64;
         let mut cov = [[0.0; 3]; 3];
@@ -642,8 +1217,15 @@ impl MarginTracer {
                 stage: "the first ring tilts more than 60 degrees from the axis",
             });
         }
-        let second =
-            self.sector_ridges(centroid, refined, component, Some(1.5), Some(&points), wall)?;
+        let second = self.sector_ridges_with_guides(
+            centroid,
+            refined,
+            component,
+            Some(1.5),
+            Some(&points),
+            wall,
+            guide_vertices,
+        )?;
         let local = self
             .mesh
             .positions
@@ -651,14 +1233,17 @@ impl MarginTracer {
             .enumerate()
             .filter(|(i, p)| {
                 component[*i]
-                    && (**p - centroid).dot(refined).abs() < 0.5
-                    && (**p - centroid).cross(refined).length() <= 8.0
                     && !self.adjacency.is_boundary(*i as u32)
+                    && (((**p - centroid).dot(refined).abs() < 0.5
+                        && (**p - centroid).cross(refined).length() <= 8.0)
+                        || guide_vertices.iter().any(|&gv| {
+                            (**p - self.mesh.positions[gv as usize]).length_squared() < 0.5 * 0.5
+                        }))
             })
             .map(|(i, _)| i as u32);
         let cost = self.local_cost(local);
         let margin = self
-            .connect_ring(&second, &cost)
+            .connect_ring_with_guides(&second, &cost, guide_vertices)
             .map_err(|_| DesignError::MarginDetect {
                 stage: "no surface route joins the refined ring of ridges",
             })?;
@@ -671,9 +1256,17 @@ impl MarginTracer {
                 stage: "the margin found from the stump top does not enclose the click",
             });
         }
+        let keeps_guides = |m: &Margin| {
+            guide_vertices.iter().all(|&gv| {
+                let gp = self.mesh.positions[gv as usize];
+                m.points
+                    .iter()
+                    .any(|p| p.distance_squared(gp) <= 0.15 * 0.15)
+            })
+        };
         Ok(self
             .smoothed(&margin, center, axis)
-            .filter(|m| encloses(m))
+            .filter(|m| encloses(m) && keeps_guides(m))
             .unwrap_or(margin))
     }
 
@@ -804,7 +1397,8 @@ impl MarginTracer {
         Some(smoothed)
     }
 
-    fn sector_ridges(
+    #[allow(clippy::too_many_arguments)]
+    fn sector_ridges_with_guides(
         &self,
         center: DVec3,
         axis: DVec3,
@@ -812,9 +1406,23 @@ impl MarginTracer {
         band: Option<f64>,
         guide: Option<&[DVec3]>,
         wall: (f64, f64),
+        guide_vertices: &[u32],
     ) -> Result<Vec<u32>, DesignError> {
         let u = axis.any_orthonormal_vector();
         let v = axis.cross(u);
+        let mut guide_sectors: [Vec<(u32, f64, f64, f64)>; SECTORS] =
+            std::array::from_fn(|_| Vec::new());
+        for &gv in guide_vertices {
+            let d = self.mesh.positions[gv as usize] - center;
+            let depth = -d.dot(axis);
+            let radius = d.cross(axis).length();
+            if radius < 0.2 {
+                return Err(DesignError::InvalidMargin);
+            }
+            let angle = d.dot(v).atan2(d.dot(u)).rem_euclid(TAU);
+            let sector = ((angle / TAU * SECTORS as f64) as usize).min(SECTORS - 1);
+            guide_sectors[sector].push((gv, radius, depth, angle));
+        }
         // The scan's axial extent gives a conservative window, leaving its base
         // out; long dies may require the full 12 mm search.
         let extent = self
@@ -850,7 +1458,18 @@ impl MarginTracer {
             sectors[sector].push((i as u32, radius, depth));
         }
         let mut choices = Vec::new();
+        let mut pinned = Vec::new();
         for (index, sector) in sectors.iter_mut().enumerate() {
+            if !guide_sectors[index].is_empty() {
+                let mid = TAU * (index as f64 + 0.5) / SECTORS as f64;
+                let &(gv, r, d, _) = guide_sectors[index]
+                    .iter()
+                    .min_by(|a, b| (a.3 - mid).abs().total_cmp(&(b.3 - mid).abs()))
+                    .unwrap();
+                choices.push((index, vec![(gv, r, d)]));
+                pinned.push(true);
+                continue;
+            }
             if band.is_none() {
                 let angle = TAU * (index as f64 + 0.5) / SECTORS as f64;
                 let radial = u * angle.cos() + v * angle.sin();
@@ -895,9 +1514,28 @@ impl MarginTracer {
             }
             if !peaks.is_empty() {
                 choices.push((index, peaks));
+                pinned.push(false);
             }
         }
-        join_ring(&choices, |i| self.ridge_strength[i as usize])
+        let mut ring = join_ring_pinned(&choices, &pinned, |i| self.ridge_strength[i as usize])?;
+        // Splice any extra guide vertices that shared a 10° sector in azimuth order.
+        if guide_vertices.len() > guide_sectors.iter().filter(|g| !g.is_empty()).count() {
+            let mut with_angle: Vec<(f64, u32)> = ring
+                .into_iter()
+                .map(|rv| {
+                    let d = self.mesh.positions[rv as usize] - center;
+                    (d.dot(v).atan2(d.dot(u)).rem_euclid(TAU), rv)
+                })
+                .collect();
+            for &(gv, _, _, angle) in guide_sectors.iter().flatten() {
+                if !with_angle.iter().any(|&(_, rv)| rv == gv) {
+                    with_angle.push((angle, gv));
+                }
+            }
+            with_angle.sort_by(|a, b| a.0.total_cmp(&b.0));
+            ring = with_angle.into_iter().map(|(_, rv)| rv).collect();
+        }
+        Ok(ring)
     }
 
     /// Follow the first surface seen from the stump axis down through the wall,
@@ -1311,8 +1949,18 @@ const RING_SKIP_COST: f64 = 4.0;
 /// so the ring may also skip non-empty sectors, at RING_SKIP_COST each, as long
 /// as no gap exceeds MAX_SECTOR_GAP steps and the ring keeps evidence from all
 /// but MAX_EMPTY_SECTORS sectors. Rings rank by total cost, skips included.
+#[cfg(test)]
 fn join_ring(
     choices: &[(usize, Vec<RingCandidate>)],
+    strength: impl Fn(u32) -> f64,
+) -> Result<Vec<u32>, DesignError> {
+    let pinned = vec![false; choices.len()];
+    join_ring_pinned(choices, &pinned, strength)
+}
+
+fn join_ring_pinned(
+    choices: &[(usize, Vec<RingCandidate>)],
+    pinned: &[bool],
     strength: impl Fn(u32) -> f64,
 ) -> Result<Vec<u32>, DesignError> {
     if choices.len() + MAX_EMPTY_SECTORS < SECTORS {
@@ -1328,12 +1976,21 @@ fn join_ring(
         });
     }
     // The radius and depth bounds apply across the seam too. The cost keeps the
-    // per-step slope penalty.
-    let transition = |steps: usize, a: RingCandidate, b: RingCandidate| {
+    // per-step slope penalty. Transitions incident to a user-pinned guide sector
+    // allow a wider jump while preserving the quadratic smoothness penalty.
+    let transition = |steps: usize, a: RingCandidate, b: RingCandidate, relaxed: bool| {
         let dr = (a.1 - b.1).abs();
         let dz = (a.2 - b.2).abs();
         let steps = steps as f64;
-        if dr > RING_STEP_RADIUS_MM + RING_GAP_RADIUS_MM * (steps - 1.0) || dz > steps {
+        let (max_r, max_z) = if relaxed {
+            (2.0 + 0.4 * (steps - 1.0), 2.0 * steps)
+        } else {
+            (
+                RING_STEP_RADIUS_MM + RING_GAP_RADIUS_MM * (steps - 1.0),
+                steps,
+            )
+        };
+        if dr > max_r || dz > max_z {
             f64::INFINITY
         } else {
             3.0 * (dr * dr + dz * dz) / steps
@@ -1350,12 +2007,16 @@ fn join_ring(
     let n = choices.len();
     let max_skips = n - (SECTORS - MAX_EMPTY_SECTORS);
     let skip_cost = |skipped: usize| RING_SKIP_COST * skipped as f64;
+    let first_pinned = pinned.iter().position(|&p| p);
+    let last_pinned = pinned.iter().rposition(|&p| p);
     let mut best = f64::INFINITY;
     let mut ring = Vec::new();
     // Every valid ring includes a sector below MAX_SECTOR_GAP: otherwise the
     // step from its last sector across the seam would be too long. Starting at
-    // choice s skips the s choices before it.
-    for s in (0..n).take_while(|&s| choices[s].0 < MAX_SECTOR_GAP) {
+    // choice s skips the s choices before it (never skipping a pinned sector).
+    for s in (0..n)
+        .take_while(|&s| choices[s].0 < MAX_SECTOR_GAP && first_pinned.is_none_or(|fp| s <= fp))
+    {
         for start in 0..choices[s].1.len() {
             // scores[k][j]: (skips, cost) of the cheapest chain from the start
             // ending at candidate j of choice k; previous[k][j] its predecessor.
@@ -1369,10 +2030,11 @@ fn join_ring(
                 previous[k] = vec![(0, 0); choices[k].1.len()];
                 for from in (s..k).rev() {
                     let steps = gap(from, k);
-                    if steps > MAX_SECTOR_GAP {
+                    if steps > MAX_SECTOR_GAP || (from + 1..k).any(|m| pinned[m]) {
                         break;
                     }
                     let skipped = k - from - 1;
+                    let relaxed = pinned[from] || pinned[k];
                     for (j, &p) in choices[k].1.iter().enumerate() {
                         for (i, &q) in choices[from].1.iter().enumerate() {
                             let before = scores[from][i];
@@ -1381,7 +2043,7 @@ fn join_ring(
                             }
                             let cost = before.1
                                 + skip_cost(skipped)
-                                + transition(steps, q, p)
+                                + transition(steps, q, p, relaxed)
                                 + unary(k, p);
                             if cost < scores[k][j].1 {
                                 scores[k][j] = (before.0 + skipped, cost);
@@ -1391,11 +2053,13 @@ fn join_ring(
                     }
                 }
             }
-            for last in s + 1..n {
+            let min_last = last_pinned.map_or(s + 1, |lp| lp.max(s + 1));
+            for last in min_last..n {
                 let steps = gap(last, s);
                 if steps > MAX_SECTOR_GAP {
                     continue;
                 }
+                let relaxed = pinned[last] || pinned[s];
                 for (end, &(skips, cost)) in scores[last].iter().enumerate() {
                     if skips == usize::MAX {
                         continue;
@@ -1403,7 +2067,7 @@ fn join_ring(
                     let skips = skips + (n - 1 - last);
                     let cost = cost
                         + skip_cost(n - 1 - last)
-                        + transition(steps, choices[last].1[end], choices[s].1[start]);
+                        + transition(steps, choices[last].1[end], choices[s].1[start], relaxed);
                     if skips <= max_skips && cost < best {
                         best = cost;
                         let (mut k, mut at) = (last, end);
@@ -1527,6 +2191,37 @@ fn loop_axis(points: &[DVec3]) -> Result<DVec3, DesignError> {
         return Err(DesignError::InvalidMargin);
     }
     Ok(vectors[0])
+}
+
+fn resample_open(points: &[DVec3], spacing: f64) -> Vec<DVec3> {
+    if points.len() <= 1 {
+        return points.to_vec();
+    }
+    let lengths: Vec<f64> = points.windows(2).map(|w| w[0].distance(w[1])).collect();
+    let total: f64 = lengths.iter().sum();
+    if total <= 1e-12 {
+        return vec![points[0], *points.last().unwrap()];
+    }
+    let steps = (total / spacing).ceil().max(1.0) as usize;
+    let mut edge = 0usize;
+    let mut start = 0.0;
+    let mut out = Vec::with_capacity(steps + 1);
+    out.push(points[0]);
+    for i in 1..steps {
+        let distance = total * i as f64 / steps as f64;
+        while edge + 1 < lengths.len() && start + lengths[edge] < distance {
+            start += lengths[edge];
+            edge += 1;
+        }
+        let t = if lengths[edge] > 0.0 {
+            ((distance - start) / lengths[edge]).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        out.push(points[edge].lerp(points[edge + 1], t));
+    }
+    out.push(*points.last().unwrap());
+    out
 }
 
 fn resample(points: &[DVec3], spacing: f64) -> Vec<DVec3> {
@@ -3250,5 +3945,270 @@ mod tests {
         // Runaway multi-tooth loop (> 55 mm) is rejected.
         let multi_tooth = loop_of(9.5, 9.5, 0.0, 96);
         assert!(validate_proposal(&multi_tooth, DVec3::ZERO, DVec3::Z).is_err());
+    }
+
+    #[test]
+    fn snap_to_ridge_lands_within_0_05_mm_of_the_synthetic_shoulder_edge() {
+        for (finish, tilt) in [
+            (FinishLine::Shoulder, 0.0),
+            (FinishLine::Shoulder, 18.0),
+            (FinishLine::Chamfer, 0.0),
+            (FinishLine::Chamfer, 15.0),
+        ] {
+            let die = prepared_tooth(&ToothParams {
+                finish,
+                tilt_deg: tilt,
+                ..Default::default()
+            })
+            .unwrap();
+            let tracer = MarginTracer::new(Arc::new(die.mesh.clone())).unwrap();
+            let n = die.margin.len();
+            for k in 0..8 {
+                let on_edge = die.margin[k * n / 8];
+                let outward = (on_edge - die.axis * on_edge.dot(die.axis)).normalize();
+                // Displace inward onto the ledge and downward onto the root wall.
+                for query in [
+                    on_edge - outward * 0.25,
+                    on_edge - die.axis * 0.22 + outward * 0.02,
+                    on_edge + outward * 0.15 - die.axis * 0.15,
+                ] {
+                    let snapped = tracer.snap_to_ridge(query, RIDGE_SNAP_RADIUS_MM).unwrap();
+                    let err = circle_distance(snapped, die.axis);
+                    assert!(
+                        err <= 0.05,
+                        "{finish:?} tilt {tilt} k={k}: snapped point {err:.4} mm from shoulder edge"
+                    );
+                }
+            }
+            // Invalid inputs are cleanly rejected.
+            assert!(
+                tracer
+                    .snap_to_ridge(DVec3::NAN, RIDGE_SNAP_RADIUS_MM)
+                    .is_err()
+            );
+            assert!(tracer.snap_to_ridge(die.margin[0], -0.1).is_err());
+        }
+    }
+
+    #[test]
+    fn magnetic_segment_snaps_to_shoulder_and_ctrl_free_segment_stays_off_ridge() {
+        let die = prepared_tooth(&ToothParams {
+            finish: FinishLine::Shoulder,
+            tilt_deg: 11.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let tracer = MarginTracer::new(Arc::new(die.mesh.clone())).unwrap();
+        let n = die.margin.len();
+        let a_edge = die.margin[0];
+        let b_edge = die.margin[n / 4];
+        let outward = |p: DVec3| (p - die.axis * p.dot(die.axis)).normalize();
+        // Both clicks sit 0.28 mm inward on the flat shoulder ledge.
+        let a_off = a_edge - outward(a_edge) * 0.28;
+        let b_off = b_edge - outward(b_edge) * 0.28;
+
+        // Magnetic segment pulls both endpoints and every interior sample onto the shoulder edge.
+        let magnetic = tracer.trace_segment(a_off, b_off, true).unwrap();
+        assert!(magnetic.len() >= 10);
+        let worst = worst_ring_distance(&magnetic, die.axis);
+        assert!(
+            worst <= 0.05,
+            "magnetic segment strayed {worst:.4} mm from the true shoulder edge"
+        );
+
+        // Ctrl-suspended (free) segment keeps the exact clicked endpoints and stays on the ledge.
+        let free = tracer.trace_segment(a_off, b_off, false).unwrap();
+        assert!(free.len() >= 10);
+        assert!(free[0].distance(a_off) < 0.02, "start moved: {:?}", free[0]);
+        assert!(
+            free.last().unwrap().distance(b_off) < 0.02,
+            "end moved: {:?}",
+            free.last()
+        );
+        // Free geodesic across the 90-degree ledge chord stays inward of the outer shoulder edge.
+        let mid_free = free[free.len() / 2];
+        assert!(
+            circle_distance(mid_free, die.axis) > 0.15,
+            "free segment unexpectedly snapped onto the shoulder edge: {mid_free}"
+        );
+    }
+
+    #[test]
+    fn mixed_trace_combines_magnetic_and_ctrl_free_segments() {
+        let die = prepared_tooth(&ToothParams::default()).unwrap();
+        let tracer = MarginTracer::new(Arc::new(die.mesh.clone())).unwrap();
+        let n = die.margin.len();
+        let outward = |p: DVec3| (p - die.axis * p.dot(die.axis)).normalize();
+        let w = [0, n / 4, n / 2, 3 * n / 4].map(|idx| {
+            let edge = die.margin[idx];
+            edge - outward(edge) * 0.25
+        });
+        // Waypoint 2 placed with Ctrl held (no point snap, no segment snap).
+        let waypoints = [
+            TraceWaypoint {
+                point: w[0],
+                snap_point: true,
+                snap_segment: true,
+            },
+            TraceWaypoint {
+                point: w[1],
+                snap_point: true,
+                snap_segment: true,
+            },
+            TraceWaypoint {
+                point: w[2],
+                snap_point: false,
+                snap_segment: false,
+            },
+            TraceWaypoint {
+                point: w[3],
+                snap_point: true,
+                snap_segment: true,
+            },
+        ];
+        let margin = tracer.trace_mixed(&waypoints).unwrap();
+        assert!(margin.points.len() >= 40);
+        // The pinned (Ctrl-held) waypoint stays within 0.08 mm of the clicked off-edge point.
+        let dist_to_pinned = margin
+            .points
+            .iter()
+            .map(|p| p.distance(w[2]))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            dist_to_pinned < 0.08,
+            "pinned Ctrl waypoint drifted {dist_to_pinned:.4} mm"
+        );
+        // Meanwhile the magnetic waypoint w[0] snapped right onto the shoulder edge.
+        let dist_to_snapped_edge = margin
+            .points
+            .iter()
+            .map(|p| p.distance(die.margin[0]))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            dist_to_snapped_edge <= 0.05,
+            "magnetic waypoint drifted {dist_to_snapped_edge:.4} mm from shoulder edge"
+        );
+    }
+
+    #[test]
+    fn propose_with_guides_passes_through_every_guide_point() {
+        let die = prepared_tooth(&ToothParams {
+            finish: FinishLine::Shoulder,
+            tilt_deg: 10.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let tracer = MarginTracer::new(Arc::new(die.mesh.clone())).unwrap();
+        let seed = die.axis * 12.0;
+
+        // Empty guides matches propose.
+        let base = tracer.propose(seed, die.axis).unwrap();
+        let empty = tracer.propose_with_guides(seed, &[], die.axis).unwrap();
+        assert_eq!(base.points, empty.points);
+
+        // Place 1, then 2 guide points displaced slightly down the root wall; re-detection
+        // must pull the margin through every guide point while keeping the rest on the shoulder.
+        let n = die.margin.len();
+        let g1 = die.margin[0] - die.axis * 0.35;
+        let g2 = die.margin[n / 2] - die.axis * 0.35;
+        let g1_surf = tracer.bvh.closest_point(&tracer.mesh, g1).unwrap().point;
+        let g2_surf = tracer.bvh.closest_point(&tracer.mesh, g2).unwrap().point;
+
+        let one = tracer
+            .propose_with_guides(seed, &[g1_surf], die.axis)
+            .unwrap();
+        let d1 = one
+            .points
+            .iter()
+            .map(|p| p.distance(g1_surf))
+            .fold(f64::INFINITY, f64::min);
+        assert!(d1 <= 0.15, "margin missed guide 1 by {d1:.4} mm");
+
+        let two = tracer
+            .propose_with_guides(seed, &[g1_surf, g2_surf], die.axis)
+            .unwrap();
+        for (idx, g) in [g1_surf, g2_surf].into_iter().enumerate() {
+            let d = two
+                .points
+                .iter()
+                .map(|p| p.distance(g))
+                .fold(f64::INFINITY, f64::min);
+            assert!(d <= 0.15, "margin missed guide {} by {d:.4} mm", idx + 1);
+        }
+        // Quadrants away from the displaced guides remain on the true shoulder edge.
+        let far_edge = die.margin[n / 4];
+        let d_far = two
+            .points
+            .iter()
+            .map(|p| p.distance(far_edge))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            d_far <= 0.08,
+            "far shoulder quadrant drifted {d_far:.4} mm when guides were added"
+        );
+
+        // Non-finite guide point is rejected cleanly.
+        assert!(
+            tracer
+                .propose_with_guides(seed, &[DVec3::NAN], die.axis)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn margin_section_extracts_shoulder_profile_and_marks_margin_and_snap() {
+        let die = prepared_tooth(&ToothParams::default()).unwrap();
+        let tracer = MarginTracer::new(Arc::new(die.mesh.clone())).unwrap();
+        let edge = die.margin[0]; // (4.0, 0.0, 8.0)
+        // Hover 0.25 mm inward on the flat shoulder ledge.
+        let cursor = edge - DVec3::X * 0.25;
+        let sec = tracer
+            .section_at(cursor, die.axis, &die.margin, 1.5, true)
+            .expect("valid section");
+        assert!(sec.segments.len() >= 10, "too few profile segments");
+        // Outward radial direction is +X.
+        assert!(sec.radial.dot(DVec3::X) > 0.99, "radial {:?}", sec.radial);
+        // The current margin point sits +0.25 mm outward at y = 0.
+        let mp = sec.margin_point.expect("margin point marked");
+        assert!(
+            (mp.x - 0.25).abs() < 0.02 && mp.y.abs() < 0.02,
+            "margin_point {mp:?}"
+        );
+        // The magnetic ridge snap also lands within 0.05 mm of the shoulder corner (+0.25, 0).
+        let sp = sec.snapped_point.expect("snapped point marked");
+        assert!(
+            sp.distance(glam::DVec2::new(0.25, 0.0)) <= 0.05,
+            "snapped_point {sp:?}"
+        );
+        // The section profile spans both the axial wall above (+y) and the root below (-y).
+        let min_y = sec
+            .segments
+            .iter()
+            .flatten()
+            .map(|p| p.y)
+            .fold(f64::INFINITY, f64::min);
+        let max_y = sec
+            .segments
+            .iter()
+            .flatten()
+            .map(|p| p.y)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(min_y < -0.5 && max_y > 0.5, "y range {min_y}..{max_y}");
+        // Degenerate inputs return None.
+        assert!(
+            tracer
+                .section_at(DVec3::NAN, die.axis, &die.margin, 1.5, false)
+                .is_none()
+        );
+        assert!(
+            tracer
+                .section_at(cursor, DVec3::ZERO, &die.margin, 1.5, false)
+                .is_none()
+        );
+        assert!(
+            tracer
+                .section_at(cursor, die.axis, &die.margin, 0.0, false)
+                .is_none()
+        );
     }
 }
