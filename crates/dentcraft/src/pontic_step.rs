@@ -1,0 +1,779 @@
+//! The Pontic base step: shapes a pontic's cervical/tissue side against the gingiva scan under
+//! the gap, using a chosen base style (ovate, modified ridge-lap or sanitary) and signed gingiva
+//! clearance. Every parameter change is an undoable edit of the tooth's [`PonticBaseDesign`].
+//! Geometry runs on a worker via [`dentcraft_design::pontic_base`] (latest request wins) and is
+//! rendered as an opaque tooth mesh.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use dentcraft_anatomy::CrownTemplate;
+use dentcraft_case::{
+    AnatomyDesign, Case, Design, Fdi, JawFrame, PonticBaseDesign, PonticBaseKind, ToothDesign,
+};
+use dentcraft_design::{
+    Crown, CrownPlacement, CrownReport, PONTIC_CLEARANCE_MAX_MM, PONTIC_CLEARANCE_MIN_MM,
+    PonticBaseParams, PonticBaseReport, PonticBaseType, pontic_base,
+};
+use dentcraft_mesh::{Bvh, TriMesh};
+use dentcraft_render::{DrawItem, MeshData, MeshId};
+use eframe::egui;
+use glam::DVec3;
+
+use crate::anatomy_step::{self, LibrarySource};
+use crate::history::{EditGroup, History};
+use crate::inner_step::describe;
+use crate::margin_step::arch_scan;
+use crate::objects::SceneObject;
+use crate::theme::Palette;
+use crate::tools::{Tool, rgb};
+
+/// Name of the pontic base tool.
+pub const PONTIC_BASE: &str = "Pontic base";
+/// Undo label of "Reset".
+pub const RESET_LABEL: &str = "Reset pontic base";
+/// Clearance range accepted by the UI slider, in millimetres.
+pub const CLEARANCE_RANGE: RangeInclusive<f64> = PONTIC_CLEARANCE_MIN_MM..=PONTIC_CLEARANCE_MAX_MM;
+/// Lateral margin (mm) kept around the pontic footprint when cropping the gingiva patch.
+const GINGIVA_LATERAL_PAD_MM: f64 = 2.5;
+/// Renderer id of the pontic mesh, clear of scans and the other steps' ids.
+const MESH: MeshId = MeshId(u64::MAX - 4);
+/// First edit group of this step's drags, clear of the other steps' groups.
+const FIRST_GROUP: u64 = 1 << 42;
+
+/// Maps the case model's [`PonticBaseKind`] to the design algorithm's [`PonticBaseType`].
+pub fn to_base_type(kind: PonticBaseKind) -> PonticBaseType {
+    match kind {
+        PonticBaseKind::Ovate => PonticBaseType::Ovate,
+        PonticBaseKind::ModifiedRidgeLap => PonticBaseType::ModifiedRidgeLap,
+        PonticBaseKind::Sanitary => PonticBaseType::Sanitary,
+    }
+}
+
+/// Short clinical explanation shown beneath the base type selector.
+pub fn base_type_hint(kind: PonticBaseKind) -> &'static str {
+    match kind {
+        PonticBaseKind::Ovate => "Convex underside seating gently onto the ridge.",
+        PonticBaseKind::ModifiedRidgeLap => {
+            "Contacts the facial ridge slope; relieved lingually for flossing."
+        }
+        PonticBaseKind::Sanitary => "Hygienic ~2 mm gap above the ridge for cleansability.",
+    }
+}
+
+/// Effective target clearance at the tissue-facing underside, in millimetres.
+pub fn effective_gap(design: PonticBaseDesign) -> f64 {
+    PonticBaseParams {
+        base_type: to_base_type(design.kind),
+        clearance: design.clearance,
+        ..PonticBaseParams::default()
+    }
+    .effective_clearance()
+}
+
+/// Undo label of setting the pontic base type.
+pub fn kind_label(kind: PonticBaseKind) -> String {
+    format!("Set pontic base type {}", kind.label().to_lowercase())
+}
+
+/// Undo label of setting the pontic clearance ("Set pontic clearance −0.10 mm").
+pub fn clearance_label(value: f64) -> String {
+    format!(
+        "Set pontic clearance {} mm",
+        crate::widgets::fmt_signed(value, 2)
+    )
+}
+
+fn prune(design: &mut Design, tooth: Fdi) {
+    if design
+        .teeth
+        .get(&tooth)
+        .is_some_and(|t| *t == ToothDesign::default())
+    {
+        design.teeth.remove(&tooth);
+    }
+}
+
+/// Sets the pontic base style of `tooth` and records the edit.
+pub fn set_kind(design: &mut Design, history: &mut History, tooth: Fdi, kind: PonticBaseKind) {
+    let before = design.clone();
+    design.teeth.entry(tooth).or_default().pontic_base.kind = kind;
+    prune(design, tooth);
+    history.record(&kind_label(kind), before, design, None);
+}
+
+/// Sets the pontic clearance of `tooth` (rounded to 0.01 mm and clamped to `-0.3..=0.5 mm`)
+/// and records the edit. Edits in the same open `group` (a drag) merge.
+pub fn set_clearance(
+    design: &mut Design,
+    history: &mut History,
+    tooth: Fdi,
+    value: f64,
+    group: Option<EditGroup>,
+) {
+    let value =
+        ((value * 100.0).round() / 100.0).clamp(*CLEARANCE_RANGE.start(), *CLEARANCE_RANGE.end());
+    let before = design.clone();
+    design.teeth.entry(tooth).or_default().pontic_base.clearance = value;
+    prune(design, tooth);
+    history.record(&clearance_label(value), before, design, group);
+}
+
+/// Resets the pontic base settings of `tooth` to the defaults.
+pub fn reset(design: &mut Design, history: &mut History, tooth: Fdi) {
+    let before = design.clone();
+    if let Some(t) = design.teeth.get_mut(&tooth) {
+        t.pontic_base = PonticBaseDesign::default();
+    }
+    prune(design, tooth);
+    history.record(RESET_LABEL, before, design, None);
+}
+
+/// What the Pontic base step's card shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PonticBaseCard {
+    pub tooth: Fdi,
+    pub kind: PonticBaseKind,
+    pub clearance: f64,
+    /// Effective target clearance at the tissue underside (`clearance` or `2.0 + clearance` for
+    /// sanitary), in millimetres.
+    pub target_gap: f64,
+    /// Whether the settings differ from the defaults.
+    pub adjusted: bool,
+    /// A jaw scan for this pontic's arch is loaded.
+    pub has_jaw_scan: bool,
+    /// Measured distances of the shaped pontic base, once computed.
+    pub report: Option<PonticBaseReport>,
+    /// What the step is busy with.
+    pub busy: Option<&'static str>,
+    pub error: Option<String>,
+}
+
+/// Crops the triangles of `jaw` lying beneath and immediately around `pontic` along `occlusal`.
+pub fn crop_gingiva_patch(
+    jaw: &TriMesh,
+    pontic: &TriMesh,
+    occlusal: DVec3,
+    lateral_pad: f64,
+) -> Option<TriMesh> {
+    let w = occlusal.try_normalize()?;
+    if pontic.positions.is_empty() || jaw.triangles.is_empty() {
+        return None;
+    }
+    let helper = if w.x.abs() < 0.8 { DVec3::X } else { DVec3::Y };
+    let u = (helper - w * helper.dot(w)).normalize();
+    let v = w.cross(u);
+
+    let (mut u_lo, mut u_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut v_lo, mut v_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut w_lo, mut w_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &p in &pontic.positions {
+        u_lo = u_lo.min(p.dot(u));
+        u_hi = u_hi.max(p.dot(u));
+        v_lo = v_lo.min(p.dot(v));
+        v_hi = v_hi.max(p.dot(v));
+        w_lo = w_lo.min(p.dot(w));
+        w_hi = w_hi.max(p.dot(w));
+    }
+    u_lo -= lateral_pad;
+    u_hi += lateral_pad;
+    v_lo -= lateral_pad;
+    v_hi += lateral_pad;
+    let z_lo = w_lo - 10.0;
+    let z_hi = w_hi + 2.0;
+
+    let mut positions = Vec::new();
+    let mut triangles = Vec::new();
+    let mut remap = vec![u32::MAX; jaw.positions.len()];
+    for (i, tri) in jaw.triangles.iter().enumerate() {
+        let [a, b, c] = tri.map(|idx| jaw.positions[idx as usize]);
+        let centroid = (a + b + c) / 3.0;
+        let cu = centroid.dot(u);
+        let cv = centroid.dot(v);
+        let cw = centroid.dot(w);
+        if cu < u_lo
+            || cu > u_hi
+            || cv < v_lo
+            || cv > v_hi
+            || cw < z_lo
+            || cw > z_hi
+            || jaw.triangle_cross(i).length_squared() < 1e-24
+        {
+            continue;
+        }
+        let mapped = tri.map(|idx| {
+            let slot = &mut remap[idx as usize];
+            if *slot == u32::MAX {
+                *slot = positions.len() as u32;
+                positions.push(jaw.positions[idx as usize]);
+            }
+            *slot
+        });
+        triangles.push(mapped);
+    }
+    (!triangles.is_empty()).then(|| TriMesh::new(positions, triangles))
+}
+
+/// Places an anatomical crown template in the edentulous gap over `jaw` when no Anatomy-step
+/// pontic mesh exists yet. Returns `(placed_mesh, facial_direction)`.
+pub fn place_pontic_template(
+    template: &CrownTemplate,
+    tooth: Fdi,
+    anatomy: &AnatomyDesign,
+    jaw: &TriMesh,
+    occlusal: DVec3,
+    forward: Option<DVec3>,
+    neighbours: &[DVec3],
+) -> (TriMesh, DVec3) {
+    let w = occlusal.try_normalize().unwrap_or(DVec3::Z);
+    let hint_from_frame = forward.and_then(|f| anatomy_step::template_x_hint(tooth, w, f));
+    let span_hint = if neighbours.len() >= 2 {
+        let d = neighbours[1] - neighbours[0];
+        (d - w * d.dot(w)).try_normalize()
+    } else {
+        None
+    };
+    let mut x = hint_from_frame.or(span_hint).unwrap_or_else(|| {
+        let helper = if w.x.abs() < 0.8 { DVec3::X } else { DVec3::Y };
+        (helper - w * helper.dot(w)).normalize()
+    });
+    if let (Some(sh), Some(fh)) = (span_hint, hint_from_frame) {
+        // Align the mesiodistal axis with the span between abutments, keeping the facial sign.
+        x = if sh.dot(fh) < 0.0 { -sh } else { sh };
+    }
+    let anchor = if neighbours.len() >= 2 {
+        (neighbours[0] + neighbours[1]) * 0.5
+    } else if let Some(&only) = neighbours.first() {
+        only + x * 8.0
+    } else {
+        jaw.bounds().map_or(DVec3::ZERO, |b| b.center())
+    };
+    // Seat the cervical origin near the ridge crest below `anchor`.
+    let bvh = Bvh::build(jaw);
+    let jaw_max_w = jaw
+        .positions
+        .iter()
+        .map(|&p| p.dot(w))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let origin = if jaw_max_w.is_finite() {
+        let ray_origin = anchor + w * ((jaw_max_w - anchor.dot(w)).max(0.0) + 10.0);
+        match bvh.raycast(jaw, ray_origin, -w) {
+            Some(hit) => hit.point,
+            None => anchor,
+        }
+    } else {
+        anchor
+    };
+    let placement = anatomy_step::adjust(
+        CrownPlacement {
+            origin,
+            occlusal: w,
+            mesial: x,
+            scale: DVec3::ONE,
+        },
+        tooth,
+        anatomy,
+    );
+    let z = placement.occlusal.normalize_or_zero();
+    let x = (placement.mesial - z * placement.mesial.dot(z))
+        .try_normalize()
+        .unwrap_or(x);
+    let y = z.cross(x).normalize_or_zero();
+    let mut mesh = template.mesh.clone();
+    for p in &mut mesh.positions {
+        let s = *p * placement.scale;
+        *p = placement.origin + x * s.x + y * s.y + z * s.z;
+    }
+    (mesh, y)
+}
+
+/// What a built pontic base depends on in the case.
+#[derive(Clone, Debug, PartialEq)]
+struct Stamp {
+    pontic_base: PonticBaseDesign,
+    anatomy: AnatomyDesign,
+    jaw_frame: Option<JawFrame>,
+    jaw: MeshId,
+    /// Centroids of neighbouring abutments used to locate the edentulous gap.
+    neighbours: Vec<[i64; 3]>,
+    has_anatomy_crown: bool,
+}
+
+fn quantize(p: DVec3) -> [i64; 3] {
+    [
+        (p.x * 1000.0).round() as i64,
+        (p.y * 1000.0).round() as i64,
+        (p.z * 1000.0).round() as i64,
+    ]
+}
+
+#[derive(Clone)]
+struct Key {
+    tooth: Fdi,
+    stamp: Stamp,
+    base_crown: Option<Arc<Crown>>,
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        let same_crown = match (&self.base_crown, &other.base_crown) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.tooth == other.tooth && self.stamp == other.stamp && same_crown
+    }
+}
+
+struct Job {
+    key: Key,
+    jaw: Arc<TriMesh>,
+    occlusal: Option<DVec3>,
+    forward: Option<DVec3>,
+    neighbours: Vec<DVec3>,
+    source: LibrarySource,
+}
+
+struct Outcome {
+    key: Key,
+    report: PonticBaseReport,
+    crown: Arc<Crown>,
+    mesh: Arc<MeshData>,
+}
+
+fn run(job: Job) -> Result<Outcome, String> {
+    let tooth = job.key.tooth;
+    let occlusal = job
+        .occlusal
+        .unwrap_or_else(|| dentcraft_design::occlusal_direction(&job.jaw).unwrap_or(DVec3::Z));
+    let (input_pontic, facial) = match &job.key.base_crown {
+        Some(crown) => {
+            let facial = job
+                .forward
+                .and_then(|f| anatomy_step::template_x_hint(tooth, occlusal, f))
+                .map(|x| occlusal.cross(x).normalize_or_zero())
+                .filter(|v| v.length_squared() > 0.5);
+            (crown.mesh.clone(), facial)
+        }
+        None => {
+            let shape = anatomy_step::shape_params(&job.key.stamp.anatomy);
+            let template = job.source.template(tooth, &shape)?;
+            let (placed, y) = place_pontic_template(
+                &template,
+                tooth,
+                &job.key.stamp.anatomy,
+                &job.jaw,
+                occlusal,
+                job.forward,
+                &job.neighbours,
+            );
+            (placed, Some(y))
+        }
+    };
+    let patch = crop_gingiva_patch(&job.jaw, &input_pontic, occlusal, GINGIVA_LATERAL_PAD_MM)
+        .ok_or_else(|| "No gingiva scan surface found under the pontic gap.".to_owned())?;
+    let design = job.key.stamp.pontic_base;
+    let params = PonticBaseParams {
+        base_type: to_base_type(design.kind),
+        clearance: design.clearance,
+        occlusal,
+        facial,
+        ..PonticBaseParams::default()
+    };
+    let built = pontic_base(&patch, &input_pontic, &params).map_err(describe)?;
+    let mesh = Arc::new(MeshData::from_mesh(&built.mesh));
+    let crown = Arc::new(Crown {
+        mesh: built.mesh,
+        margin_vertices: Vec::new(),
+        report: CrownReport {
+            min_thickness: 0.0,
+            thickened_area: 0.0,
+            max_thickening: 0.0,
+        },
+    });
+    Ok(Outcome {
+        key: job.key,
+        report: built.report,
+        crown,
+        mesh,
+    })
+}
+
+/// Viewport tool of the Pontic base step: renders the shaped pontic mesh.
+pub struct PonticTool {
+    mesh: Rc<RefCell<Option<Arc<MeshData>>>>,
+}
+
+impl Tool for PonticTool {
+    fn name(&self) -> &'static str {
+        PONTIC_BASE
+    }
+
+    fn picks_surface(&self) -> bool {
+        false
+    }
+
+    fn meshes(&self, palette: &Palette) -> Vec<(DrawItem, Arc<MeshData>)> {
+        let item = DrawItem {
+            mesh: MESH,
+            color: rgb(palette.crown),
+            opacity: 1.0,
+            visible: true,
+            vertex_colors: false,
+            clip: false,
+        };
+        self.mesh
+            .borrow()
+            .clone()
+            .map(|m| (item, m))
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Inputs needed from the app for one frame of the Pontic base step.
+pub struct StepFrame<'a> {
+    pub case: &'a Case,
+    /// Pontic tooth currently active in the PonticBase step.
+    pub tooth: Option<Fdi>,
+    /// Placed anatomy crown for this pontic, if already built.
+    pub base_crown: Option<Arc<Crown>>,
+    /// Jaw scan for the pontic's arch, shared with the margin tracer.
+    pub jaw: Option<(MeshId, Arc<TriMesh>)>,
+    /// Occlusal direction at this tooth, when known from the jaw frame.
+    pub occlusal: Option<DVec3>,
+    /// Centroids of neighbouring abutment crowns or margins, for locating the gap.
+    pub neighbours: Vec<DVec3>,
+    /// Tooth library source shared with the Anatomy step.
+    pub library: LibrarySource,
+}
+
+/// The app side of the Pontic base step: worker jobs, shaped pontics and reports.
+pub struct PonticStep {
+    mesh: Rc<RefCell<Option<Arc<MeshData>>>>,
+    wanted: Option<Key>,
+    shown: Option<Key>,
+    failed: Option<Key>,
+    running: bool,
+    tx: Sender<Result<Outcome, (Key, String)>>,
+    rx: Receiver<Result<Outcome, (Key, String)>>,
+    built: BTreeMap<Fdi, (Stamp, Arc<Crown>, PonticBaseReport)>,
+    next_group: u64,
+    drag: Option<EditGroup>,
+    error: Option<String>,
+    repaint: Option<egui::Context>,
+}
+
+impl PonticStep {
+    pub fn new(repaint: Option<egui::Context>) -> Self {
+        let (tx, rx) = channel();
+        Self {
+            mesh: Rc::default(),
+            wanted: None,
+            shown: None,
+            failed: None,
+            running: false,
+            tx,
+            rx,
+            built: BTreeMap::new(),
+            next_group: FIRST_GROUP,
+            drag: None,
+            error: None,
+            repaint,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new(self.repaint.take());
+    }
+
+    pub fn tool(&self) -> Box<dyn Tool> {
+        Box::new(PonticTool {
+            mesh: self.mesh.clone(),
+        })
+    }
+
+    pub fn busy(&self) -> bool {
+        self.running || (self.wanted.is_some() && self.wanted != self.shown && !self.stuck())
+    }
+
+    fn stuck(&self) -> bool {
+        self.wanted.is_some() && self.failed == self.wanted
+    }
+
+    /// Sets the gingiva clearance of `tooth`; `dragging` merges one drag into a single undo edit.
+    pub fn set_clearance(
+        &mut self,
+        design: &mut Design,
+        history: &mut History,
+        tooth: Fdi,
+        value: f64,
+        dragging: bool,
+    ) {
+        let group = if dragging {
+            Some(match self.drag {
+                Some(g) => g,
+                None => {
+                    self.next_group += 1;
+                    let g = EditGroup(self.next_group);
+                    self.drag = Some(g);
+                    g
+                }
+            })
+        } else {
+            self.end_drag(history);
+            None
+        };
+        set_clearance(design, history, tooth, value, group);
+    }
+
+    pub fn end_drag(&mut self, history: &mut History) {
+        if self.drag.take().is_some() {
+            history.end_group();
+        }
+    }
+
+    /// The latest shaped pontic mesh for `tooth` wrapped as a [`Crown`], while its settings and
+    /// jaw scan still match.
+    pub fn crown(&self, case: &Case, objects: &[SceneObject], tooth: Fdi) -> Option<Arc<Crown>> {
+        let jaw = arch_scan(objects, tooth)?;
+        let (stamp, crown, _) = self.built.get(&tooth)?;
+        let stored = case.design.teeth.get(&tooth);
+        let pontic_base = stored.map(|t| t.pontic_base).unwrap_or_default();
+        let anatomy = stored.map(|t| t.anatomy).unwrap_or_default();
+        (stamp.jaw == jaw
+            && stamp.pontic_base == pontic_base
+            && stamp.anatomy == anatomy
+            && stamp.jaw_frame == case.design.jaw_frame)
+            .then(|| crown.clone())
+    }
+
+    /// What the Pontic base step panel shows for `tooth`.
+    pub fn card(&self, case: &Case, objects: &[SceneObject], tooth: Fdi) -> PonticBaseCard {
+        let design = case
+            .design
+            .teeth
+            .get(&tooth)
+            .map(|t| t.pontic_base)
+            .unwrap_or_default();
+        let has_jaw_scan = arch_scan(objects, tooth).is_some();
+        let current = self.wanted.as_ref().is_some_and(|k| k.tooth == tooth);
+        let report = self.built.get(&tooth).and_then(|(stamp, _, r)| {
+            (stamp.pontic_base == design && Some(stamp.jaw) == arch_scan(objects, tooth))
+                .then_some(*r)
+        });
+        PonticBaseCard {
+            tooth,
+            kind: design.kind,
+            clearance: design.clearance,
+            target_gap: effective_gap(design),
+            adjusted: !design.is_default(),
+            has_jaw_scan,
+            report,
+            busy: (current && self.busy()).then_some("Shaping pontic base\u{2026}"),
+            error: self.error.clone().filter(|_| current),
+        }
+    }
+
+    /// Runs one frame: drains finished jobs and starts a new shaping job whenever parameters change.
+    pub fn update(&mut self, f: StepFrame<'_>) {
+        while let Ok(message) = self.rx.try_recv() {
+            self.running = false;
+            match message {
+                Ok(o) => {
+                    self.built.insert(
+                        o.key.tooth,
+                        (o.key.stamp.clone(), o.crown.clone(), o.report),
+                    );
+                    if Some(&o.key) == self.wanted.as_ref() {
+                        self.error = None;
+                        *self.mesh.borrow_mut() = Some(o.mesh);
+                        self.shown = Some(o.key);
+                    }
+                }
+                Err((key, e)) => {
+                    if Some(&key) == self.wanted.as_ref() {
+                        self.error = Some(e);
+                        self.failed = Some(key);
+                    }
+                }
+            }
+        }
+
+        let wanted = f.tooth.zip(f.jaw.as_ref()).map(|(tooth, (jaw_id, _))| {
+            let stored = f.case.design.teeth.get(&tooth);
+            Key {
+                tooth,
+                stamp: Stamp {
+                    pontic_base: stored.map(|t| t.pontic_base).unwrap_or_default(),
+                    anatomy: stored.map(|t| t.anatomy).unwrap_or_default(),
+                    jaw_frame: f.case.design.jaw_frame,
+                    jaw: *jaw_id,
+                    neighbours: f.neighbours.iter().copied().map(quantize).collect(),
+                    has_anatomy_crown: f.base_crown.is_some(),
+                },
+                base_crown: f.base_crown.clone(),
+            }
+        });
+
+        if wanted.as_ref().map(|k| k.tooth) != self.shown.as_ref().map(|k| k.tooth) {
+            self.shown = None;
+            *self.mesh.borrow_mut() = None;
+        }
+        if wanted != self.wanted {
+            self.error = None;
+            self.wanted = wanted;
+        }
+        let Some(key) = self.wanted.clone() else {
+            return;
+        };
+        if self.running || self.shown.as_ref() == Some(&key) || self.stuck() {
+            return;
+        }
+        let Some((_, jaw)) = f.jaw else {
+            return;
+        };
+        let forward = f
+            .case
+            .design
+            .jaw_frame
+            .map(|j| DVec3::from_array(j.forward));
+        self.running = true;
+        let tx = self.tx.clone();
+        let repaint = self.repaint.clone();
+        let k = key.clone();
+        let job = Job {
+            key,
+            jaw,
+            occlusal: f.occlusal,
+            forward,
+            neighbours: f.neighbours,
+            source: f.library,
+        };
+        crate::crash::spawn_worker(
+            "pontic_base",
+            move || run(job),
+            move |result| {
+                let _ = tx.send(result.and_then(|r| r).map_err(|e| (k, e)));
+                if let Some(ctx) = repaint {
+                    ctx.request_repaint();
+                }
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dentcraft_anatomy::{CrownParams as ShapeParams, crown};
+
+    fn t(code: u8) -> Fdi {
+        Fdi::new(code).unwrap()
+    }
+
+    fn ridge_mesh() -> TriMesh {
+        let (nx, ny) = (32, 24);
+        let mut positions = Vec::with_capacity((nx + 1) * (ny + 1));
+        for iy in 0..=ny {
+            let fy = iy as f64 / ny as f64 * 2.0 - 1.0;
+            for ix in 0..=nx {
+                let fx = ix as f64 / nx as f64 * 2.0 - 1.0;
+                let z = 0.5 - 1.2 * fy * fy;
+                positions.push(DVec3::new(fx * 15.0, fy * 10.0, z));
+            }
+        }
+        let cols = (nx + 1) as u32;
+        let mut triangles = Vec::with_capacity(nx * ny * 2);
+        for iy in 0..ny as u32 {
+            for ix in 0..nx as u32 {
+                let a = iy * cols + ix;
+                triangles.push([a, a + 1, a + cols + 1]);
+                triangles.push([a, a + cols + 1, a + cols]);
+            }
+        }
+        TriMesh::new(positions, triangles)
+    }
+
+    #[test]
+    fn parameter_edits_clamp_round_merge_drags_and_undo() {
+        let mut design = Design::default();
+        let mut history = History::default();
+        let mut step = PonticStep::new(None);
+        let tooth = t(15);
+
+        set_kind(&mut design, &mut history, tooth, PonticBaseKind::Ovate);
+        assert_eq!(design.teeth[&tooth].pontic_base.kind, PonticBaseKind::Ovate);
+
+        // Dragging merges into one undoable edit and clamps to [-0.3, 0.5].
+        step.set_clearance(&mut design, &mut history, tooth, -0.123, true);
+        step.set_clearance(&mut design, &mut history, tooth, -0.9, true);
+        step.end_drag(&mut history);
+        assert_eq!(design.teeth[&tooth].pontic_base.clearance, -0.3);
+
+        history.undo(&mut design).unwrap();
+        assert_eq!(design.teeth[&tooth].pontic_base.clearance, 0.0);
+        assert_eq!(design.teeth[&tooth].pontic_base.kind, PonticBaseKind::Ovate);
+
+        reset(&mut design, &mut history, tooth);
+        assert!(!design.teeth.contains_key(&tooth));
+    }
+
+    #[test]
+    fn effective_gap_matches_base_type() {
+        let def = PonticBaseDesign::default();
+        assert_eq!(def.kind, PonticBaseKind::ModifiedRidgeLap);
+        assert_eq!(effective_gap(def), 0.0);
+        assert_eq!(
+            effective_gap(PonticBaseDesign {
+                kind: PonticBaseKind::Sanitary,
+                clearance: 0.0,
+            }),
+            dentcraft_design::SANITARY_GAP_MM
+        );
+        assert!(
+            (effective_gap(PonticBaseDesign {
+                kind: PonticBaseKind::Sanitary,
+                clearance: 0.25,
+            }) - 2.25)
+                .abs()
+                < 1e-12
+        );
+    }
+
+    #[test]
+    fn place_and_crop_build_watertight_pontic_on_synthetic_ridge() {
+        let jaw = ridge_mesh();
+        let tooth = t(15);
+        let template = crown(tooth, &ShapeParams::default());
+        let neighbours = [DVec3::new(-8.0, 0.0, 2.0), DVec3::new(8.0, 0.0, 2.0)];
+        let (placed, facial) = place_pontic_template(
+            &template,
+            tooth,
+            &AnatomyDesign::default(),
+            &jaw,
+            DVec3::Z,
+            Some(DVec3::X),
+            &neighbours,
+        );
+        let patch = crop_gingiva_patch(&jaw, &placed, DVec3::Z, GINGIVA_LATERAL_PAD_MM).unwrap();
+        let built = pontic_base(
+            &patch,
+            &placed,
+            &PonticBaseParams {
+                base_type: PonticBaseType::Sanitary,
+                clearance: 0.0,
+                occlusal: DVec3::Z,
+                facial: Some(facial),
+                ..PonticBaseParams::default()
+            },
+        )
+        .unwrap();
+        assert!(built.mesh.is_closed());
+        assert!(built.report.min_distance >= 1.95);
+    }
+}

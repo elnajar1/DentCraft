@@ -84,7 +84,7 @@ pub struct Args {
     #[arg(long, value_name = "FDI@X,Y,Z;X,Y,Z", value_parser = parse_margin_points, allow_hyphen_values = true)]
     pub margin_points: Vec<(Fdi, Vec<DVec3>)>,
 
-    /// Design step to open: scans, orient, margin, axis, inner, anatomy, contacts or export.
+    /// Design step to open: scans, orient, margin, axis, inner, anatomy, pontic-base, contacts or export.
     #[arg(long, value_enum)]
     pub step: Option<StepArg>,
 
@@ -130,6 +130,7 @@ pub enum StepArg {
     Axis,
     Inner,
     Anatomy,
+    PonticBase,
     Contacts,
     Export,
 }
@@ -143,6 +144,7 @@ impl From<StepArg> for StepId {
             StepArg::Axis => StepId::InsertionAxis,
             StepArg::Inner => StepId::InnerSurface,
             StepArg::Anatomy => StepId::Anatomy,
+            StepArg::PonticBase => StepId::PonticBase,
             StepArg::Contacts => StepId::Occlusion,
             StepArg::Export => StepId::Finish,
         }

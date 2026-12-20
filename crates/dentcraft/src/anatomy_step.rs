@@ -302,13 +302,14 @@ struct Stamp {
 
 impl Stamp {
     fn of(case: &Case, tooth: Fdi) -> Self {
-        // The contact targets do not shape this crown: the Occlusion step adapts a copy of it.
+        // The contact targets and pontic base do not shape this crown: later steps adapt a copy.
         let tooth = case
             .design
             .teeth
             .get(&tooth)
             .map(|t| ToothDesign {
                 contacts: Default::default(),
+                pontic_base: Default::default(),
                 ..t.clone()
             })
             .filter(|t| *t != ToothDesign::default());
@@ -519,6 +520,15 @@ impl LibrarySource {
             .clone()
             .unwrap_or_else(|| "DentCraft parametric".into())
     }
+
+    /// Builds the crown template for `tooth` from the user's library when available, else parametric.
+    pub(crate) fn template(
+        &self,
+        tooth: Fdi,
+        params: &ShapeParams,
+    ) -> Result<CrownTemplate, String> {
+        template_for(self, tooth, params)
+    }
 }
 
 /// The crown template of `tooth`: from the library when it serves the tooth, else parametric.
@@ -593,6 +603,11 @@ impl AnatomyStep {
     /// Display label for the active tooth library (folder name or parametric fallback).
     pub fn library_label(&self) -> String {
         self.library.label()
+    }
+
+    /// The loaded tooth library source, shared with the Pontic base step.
+    pub(crate) fn library_source(&self) -> LibrarySource {
+        self.library.clone()
     }
 
     /// Whether a tooth's first crown was built since the last call, so the view can take it in.

@@ -23,6 +23,7 @@ mod margin_step;
 mod objects;
 mod objects_panel;
 mod orient_step;
+mod pontic_step;
 mod recovery;
 mod selection;
 mod step_parameters;

@@ -34,6 +34,7 @@ use crate::margin_step::{self, MARGIN, MarginStep, StepFrame};
 use crate::objects::{self, ObjectState, SceneObject};
 use crate::objects_panel;
 use crate::orient_step::{self, ORIENT, OrientStep};
+use crate::pontic_step::{self, PONTIC_BASE, PonticStep};
 use crate::recovery::{self, Autosave};
 use crate::selection::{self, Object as SelectedObject, Selection};
 use crate::step_parameters;
@@ -250,6 +251,8 @@ pub struct DentCraftApp {
     inner: InnerStep,
     /// The Anatomy step's jobs and crown.
     anatomy: AnatomyStep,
+    /// The Pontic base step's jobs and shaped pontics.
+    pontic: PonticStep,
     /// Visibility and meshes of the designed parts shown as objects.
     design_objects: DesignObjects,
     /// This frame's designed parts, listed in the Objects panel.
@@ -376,6 +379,7 @@ impl DentCraftApp {
                 Some(cc.egui_ctx.clone()),
                 LibrarySource::load(start.tooth_library.as_deref()),
             ),
+            pontic: PonticStep::new(Some(cc.egui_ctx.clone())),
             design_objects: DesignObjects::default(),
             parts: Vec::new(),
             contacts: ContactsStep::new(Some(cc.egui_ctx.clone())),
@@ -586,12 +590,22 @@ impl DentCraftApp {
     /// The box around the current tooth: its margin grown a little, and its crown if built.
     fn tooth_bounds(&self) -> Option<Aabb> {
         let tooth = self.tooth?;
-        let margin = self.case.design.teeth.get(&tooth)?.margin.as_ref()?;
-        let crown = self
-            .anatomy
-            .crown(&self.case, tooth)
-            .and_then(|c| c.mesh.bounds());
-        tooth_view::frame_bounds(margin, crown)
+        if let Some(margin) = self
+            .case
+            .design
+            .teeth
+            .get(&tooth)
+            .and_then(|t| t.margin.as_ref())
+        {
+            let crown = self
+                .anatomy
+                .crown(&self.case, tooth)
+                .and_then(|c| c.mesh.bounds());
+            return tooth_view::frame_bounds(margin, crown);
+        }
+        self.pontic
+            .crown(&self.case, &self.objects, tooth)
+            .and_then(|c| c.mesh.bounds())
     }
 
     /// Frames the current tooth from the current view direction; keeps the view without a margin.
@@ -625,6 +639,7 @@ impl DentCraftApp {
                         | StepId::InsertionAxis
                         | StepId::InnerSurface
                         | StepId::Anatomy
+                        | StepId::PonticBase
                         | StepId::Occlusion
                 )
             })
@@ -738,6 +753,7 @@ impl DentCraftApp {
             StepAction::ApplyParameters(scope) => {
                 self.inner.end_drag(&mut self.history);
                 self.anatomy.end_drag(&mut self.history);
+                self.pontic.end_drag(&mut self.history);
                 self.contacts.end_drag(&mut self.history);
                 let selected = self.selection.teeth();
                 let selected = (scope == step_parameters::Scope::Selection).then_some(&selected);
@@ -814,6 +830,34 @@ impl DentCraftApp {
             StepAction::ResetAnatomy => {
                 if let Some(tooth) = self.tooth {
                     anatomy_step::reset(&mut self.case.design, &mut self.history, tooth);
+                }
+                return;
+            }
+            StepAction::SetPonticBaseKind(kind) => {
+                if let Some(tooth) = self.tooth {
+                    pontic_step::set_kind(&mut self.case.design, &mut self.history, tooth, kind);
+                }
+                return;
+            }
+            StepAction::SetPonticClearance(value, dragging) => {
+                if let Some(tooth) = self.tooth {
+                    self.pontic.set_clearance(
+                        &mut self.case.design,
+                        &mut self.history,
+                        tooth,
+                        value,
+                        dragging,
+                    );
+                }
+                return;
+            }
+            StepAction::EndPonticDrag => {
+                self.pontic.end_drag(&mut self.history);
+                return;
+            }
+            StepAction::ResetPonticBase => {
+                if let Some(tooth) = self.tooth {
+                    pontic_step::reset(&mut self.case.design, &mut self.history, tooth);
                 }
                 return;
             }
@@ -904,8 +948,12 @@ impl DentCraftApp {
                 .filter(|t| s.teeth.contains(t))
                 .or_else(|| s.teeth.first().copied())
         });
-        self.frame_crown = step
-            .is_some_and(|s| matches!(s.id, StepId::Anatomy | StepId::Occlusion | StepId::Finish));
+        self.frame_crown = step.is_some_and(|s| {
+            matches!(
+                s.id,
+                StepId::Anatomy | StepId::PonticBase | StepId::Occlusion | StepId::Finish
+            )
+        });
         if step.is_some_and(|s| s.id == StepId::Margin) && self.tooth.is_some() {
             if self.tools.active_name() != Some(MARGIN) {
                 self.tools.activate(self.margin.tool());
@@ -926,13 +974,17 @@ impl DentCraftApp {
             if self.tools.active_name() != Some(ANATOMY) {
                 self.tools.activate(self.anatomy.tool());
             }
+        } else if step.is_some_and(|s| s.id == StepId::PonticBase) && self.tooth.is_some() {
+            if self.tools.active_name() != Some(PONTIC_BASE) {
+                self.tools.activate(self.pontic.tool());
+            }
         } else if step.is_some_and(|s| s.id == StepId::Occlusion) && self.tooth.is_some() {
             if self.tools.active_name() != Some(CONTACTS) {
                 self.tools.activate(self.contacts.tool());
             }
         } else if matches!(
             self.tools.active_name(),
-            Some(MARGIN | ORIENT | AXIS | INNER | ANATOMY | CONTACTS)
+            Some(MARGIN | ORIENT | AXIS | INNER | ANATOMY | PONTIC_BASE | CONTACTS)
         ) {
             self.tools.deactivate();
         }
@@ -1146,7 +1198,10 @@ impl DentCraftApp {
     /// Every unit of the case with its current crown.
     fn export_plan(&self) -> Vec<PlanItem> {
         export_step::plan(&self.case.units, |tooth| {
-            let base = self.anatomy.crown(&self.case, tooth)?;
+            let base = self
+                .anatomy
+                .crown(&self.case, tooth)
+                .or_else(|| self.pontic.crown(&self.case, &self.objects, tooth))?;
             Some(
                 self.contacts
                     .adapted(&self.case, &self.objects, tooth, &base)
@@ -1186,6 +1241,7 @@ impl DentCraftApp {
             || self.axis.busy()
             || self.inner.busy()
             || self.anatomy.busy()
+            || self.pontic.busy()
             || self.contacts.busy();
         if waiting {
             return;
@@ -1280,6 +1336,7 @@ impl DentCraftApp {
         self.axis.reset();
         self.inner.reset();
         self.anatomy.reset();
+        self.pontic.reset();
         self.contacts.reset();
         self.export.reset();
         self.tooth = None;
@@ -1871,11 +1928,15 @@ impl DentCraftApp {
                     geometry: PartGeometry::Mesh(self.design_objects.inner_mesh(tooth, &s)),
                 });
             }
-            let crown = self.anatomy.crown(&self.case, tooth).map(|base| {
-                self.contacts
-                    .adapted(&self.case, &self.objects, tooth, &base)
-                    .unwrap_or(base)
-            });
+            let crown = self
+                .anatomy
+                .crown(&self.case, tooth)
+                .map(|base| {
+                    self.contacts
+                        .adapted(&self.case, &self.objects, tooth, &base)
+                        .unwrap_or(base)
+                })
+                .or_else(|| self.pontic.crown(&self.case, &self.objects, tooth));
             if let Some(c) = crown {
                 parts.push(DesignPart {
                     kind: PartKind::Crown,
@@ -1898,6 +1959,7 @@ impl DentCraftApp {
             Some(INNER) => &[PartKind::Inner],
             // The Anatomy and Occlusion steps hide the tooth's inner surface.
             Some(ANATOMY) | Some(CONTACTS) => &[PartKind::Inner, PartKind::Crown],
+            Some(PONTIC_BASE) => &[PartKind::Crown],
             _ => &[],
         };
         kinds.iter().map(|&k| (k, tooth)).collect()
@@ -2019,6 +2081,20 @@ impl DentCraftApp {
                     .steps()
                     .iter()
                     .position(|s| s.id == StepId::Anatomy)
+                {
+                    let teeth = &self.session.steps()[index].teeth;
+                    let tooth = self.tooth.filter(|t| teeth.contains(t)).unwrap_or(teeth[0]);
+                    self.apply_step_action(StepAction::Tooth(index, tooth));
+                }
+            }
+            Command::PonticBase => {
+                if self.tools.active_name() == Some(PONTIC_BASE) {
+                    self.tools.deactivate();
+                } else if let Some(index) = self
+                    .session
+                    .steps()
+                    .iter()
+                    .position(|s| s.id == StepId::PonticBase)
                 {
                     let teeth = &self.session.steps()[index].teeth;
                     let tooth = self.tooth.filter(|t| teeth.contains(t)).unwrap_or(teeth[0]);
@@ -2575,6 +2651,9 @@ impl DentCraftApp {
                     inner.error.filter(|_| inner.has_margin && inner.has_axis),
                 )
             }),
+            pontic: self
+                .tooth
+                .map(|t| self.pontic.card(&self.case, &self.objects, t)),
             contacts: self.tooth.map(|t| {
                 let inner = self.inner.card(&self.case.design, &self.case.material, t);
                 let base = self.anatomy.crown(&self.case, t);
@@ -2726,7 +2805,7 @@ impl DentCraftApp {
             let kind = match self.tools.active_name() {
                 Some(MARGIN) => PartKind::Margin,
                 Some(INNER) => PartKind::Inner,
-                Some(ANATOMY) | Some(CONTACTS) => PartKind::Crown,
+                Some(ANATOMY) | Some(PONTIC_BASE) | Some(CONTACTS) => PartKind::Crown,
                 _ => return None,
             };
             Some((kind, tooth))
@@ -2853,6 +2932,30 @@ impl DentCraftApp {
             tooth,
             surface: tooth.and_then(|t| self.inner.surface(t)),
         });
+        let pontic_tooth = self
+            .session
+            .current()
+            .filter(|s| s.id == StepId::PonticBase)
+            .and(self.tooth);
+        let pontic_jaw = pontic_tooth.and_then(|t| {
+            let id = margin_step::arch_scan(&self.objects, t)?;
+            match self.margin.tracer(id, &self.objects) {
+                Ok(Some(tracer)) => Some((id, tracer.mesh().clone())),
+                _ => None,
+            }
+        });
+        let pontic_neighbours = pontic_tooth
+            .map(|t| self.pontic_neighbour_anchors(t))
+            .unwrap_or_default();
+        self.pontic.update(pontic_step::StepFrame {
+            case: &self.case,
+            tooth: pontic_tooth,
+            base_crown: pontic_tooth.and_then(|t| self.anatomy.crown(&self.case, t)),
+            jaw: pontic_jaw,
+            occlusal: self.occlusal(pontic_tooth),
+            neighbours: pontic_neighbours,
+            library: self.anatomy.library_source(),
+        });
         let tooth = self
             .session
             .current()
@@ -2920,16 +3023,24 @@ impl DentCraftApp {
             self.frame_crown = true;
         }
         if self.frame_crown {
-            let on_anatomy = self
-                .session
-                .current()
-                .is_some_and(|s| matches!(s.id, StepId::Anatomy | StepId::Occlusion));
+            let on_anatomy = self.session.current().is_some_and(|s| {
+                matches!(
+                    s.id,
+                    StepId::Anatomy | StepId::PonticBase | StepId::Occlusion
+                )
+            });
             let crowns: Vec<Aabb> = self
                 .case
                 .units
                 .iter()
                 .filter(|u| !on_anatomy || Some(u.tooth) == self.tooth)
-                .filter_map(|u| self.anatomy.crown(&self.case, u.tooth)?.mesh.bounds())
+                .filter_map(|u| {
+                    self.anatomy
+                        .crown(&self.case, u.tooth)
+                        .or_else(|| self.pontic.crown(&self.case, &self.objects, u.tooth))?
+                        .mesh
+                        .bounds()
+                })
                 .collect();
             if let Some(crowns) = objects::union_bounds(crowns)
                 && let Some(scene) = self.bounds()
@@ -3110,6 +3221,7 @@ impl DentCraftApp {
             || self.pending_inner.is_some()
             || self.inner.busy()
             || self.anatomy.busy()
+            || self.pontic.busy()
             || self.contacts.busy()
             || self.pending_finish.is_some()
             || self.pending_export.is_some()
@@ -3207,6 +3319,7 @@ impl DentCraftApp {
         let contacts = self
             .contacts
             .card(&self.case, &self.objects, tooth, base.as_ref(), None);
+        let pontic = self.pontic.card(&self.case, &self.objects, tooth);
         let cards = [
             (
                 "Insertion axis",
@@ -3222,10 +3335,55 @@ impl DentCraftApp {
             ("Margin", self.margin.card(tooth).error),
             ("Inner surface", inner_error),
             ("Anatomy", anatomy.error),
+            ("Pontic base", pontic.error),
             ("Contacts", contacts.error),
         ];
         let found = new_step_errors(tooth, cards, &mut self.reported_errors);
         self.step_failures.extend(found);
+    }
+
+    /// Centroids of units connected to (or adjacent to) `tooth` that already have a crown or
+    /// traced margin, used to locate the edentulous gap under a pontic.
+    fn pontic_neighbour_anchors(&self, tooth: Fdi) -> Vec<DVec3> {
+        let mut neighbours: Vec<Fdi> = self
+            .case
+            .connectors
+            .iter()
+            .filter_map(|c| {
+                if c.a == tooth {
+                    Some(c.b)
+                } else if c.b == tooth {
+                    Some(c.a)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if neighbours.is_empty() {
+            neighbours = self
+                .case
+                .units
+                .iter()
+                .filter(|u| u.tooth != tooth && u.tooth.is_adjacent(tooth))
+                .map(|u| u.tooth)
+                .collect();
+        }
+        neighbours.sort_by_key(|t| t.arch_index());
+        neighbours
+            .into_iter()
+            .filter_map(|n| {
+                if let Some(b) = self
+                    .anatomy
+                    .crown(&self.case, n)
+                    .and_then(|c| c.mesh.bounds())
+                {
+                    return Some(b.center());
+                }
+                let margin = self.case.design.teeth.get(&n)?.margin.as_ref()?;
+                (!margin.is_empty())
+                    .then(|| margin.iter().copied().sum::<DVec3>() / margin.len() as f64)
+            })
+            .collect()
     }
 
     /// The current tooth's contacts report as one log line, for screenshot runs.
@@ -3242,9 +3400,9 @@ impl DentCraftApp {
 
 /// The `(step, error)` pairs of one tooth's step cards as `step on tooth: message` lines, each
 /// message once: the Anatomy card repeats the Inner surface error it is waiting on.
-fn new_step_errors(
+fn new_step_errors<'a>(
     tooth: Fdi,
-    cards: [(&str, Option<String>); 5],
+    cards: impl IntoIterator<Item = (&'a str, Option<String>)>,
     seen: &mut HashSet<String>,
 ) -> Vec<String> {
     cards

@@ -1,10 +1,11 @@
-//! Insertion axes, undercut maps and crown intaglio surfaces. Geometry uses `f64`,
+//! Insertion axes, undercut maps, crown intaglio surfaces and pontic bases. Geometry uses `f64`,
 //! distances are millimetres, and angles in the public API are degrees.
 
 pub mod axis;
 pub mod crown;
 pub mod error;
 pub mod inner;
+pub mod pontic;
 pub mod synthetic;
 
 mod geometry;
@@ -31,6 +32,10 @@ pub use crown::{
 };
 pub use error::DesignError;
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
+pub use pontic::{
+    PONTIC_CLEARANCE_MAX_MM, PONTIC_CLEARANCE_MIN_MM, PonticBase, PonticBaseParams,
+    PonticBaseReport, PonticBaseType, SANITARY_GAP_MM, pontic_base, pontic_base_profile_relief,
+};
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
 
 pub mod margin;
