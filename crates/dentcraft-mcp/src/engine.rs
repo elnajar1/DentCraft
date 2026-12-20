@@ -1446,11 +1446,13 @@ fn build_tooth_crown(
         wear: anatomy.wear,
         cusp_height: anatomy.cusp_height,
     };
+    let mut crown_params = *crown_params;
+    crown_params.keep_min_thickness = anatomy.keep_min_thickness;
     let ctx = FitContext {
         tooth,
         inner,
         anatomy,
-        crown_params,
+        crown_params: &crown_params,
         jaw_forward,
     };
 

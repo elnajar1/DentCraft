@@ -25,6 +25,7 @@ pub use contacts::{
     AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, adapt_to_neighbours, signed_distance_map,
 };
 pub use crown::contacts;
+pub use crown::transform;
 pub use crown::{
     Crown, CrownParams, CrownPlacement, CrownReport, auto_placement, build_crown,
     original_size_placement,
@@ -32,6 +33,10 @@ pub use crown::{
 pub use error::DesignError;
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
+pub use transform::{
+    CrownDragMode, CrownTransform, DragView, drag_rotation_rad, drag_scale_factor, drag_transform,
+    enforce_minimum_thickness, ray_plane_intersection, view_plane_move, view_plane_nudge,
+};
 
 pub mod margin;
 pub mod orient;

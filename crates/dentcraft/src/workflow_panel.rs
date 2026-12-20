@@ -81,6 +81,8 @@ pub enum StepAction {
     /// Move the current tooth's crown along offset axis `usize` (mesial, facial, occlusal) by
     /// the millimetres given.
     NudgeAnatomy(usize, f64),
+    /// Turn "Keep minimum thickness" on or off for the current tooth (`G4c`).
+    SetKeepMinThickness(bool),
     /// Put the current tooth's crown back to the library shape and automatic placement.
     ResetAnatomy,
     /// Set a contact target of the current tooth in millimetres; `true` while it is dragged.
@@ -111,6 +113,9 @@ pub struct AnatomyCard {
     pub values: [f64; 6],
     /// Offset along mesial, facial and occlusal, in millimetres.
     pub offset: [f64; 3],
+    /// Push the outer surface out wherever it comes closer to the inner surface than the
+    /// material minimum (`G4c`).
+    pub keep_min_thickness: bool,
     /// The anatomy differs from the library shape and automatic placement.
     pub adjusted: bool,
     /// Minimum thickness (mm) and thickened area (mm²) of the shown crown.
@@ -1107,6 +1112,32 @@ fn anatomy_section(
                 }
                 return;
             }
+            ui.label(
+                RichText::new(
+                    "Drag crown: move \u{b7} Ctrl rotate \u{b7} Shift scale \u{b7} Ctrl+Shift directional \u{b7} Arrows nudge 0.05 mm",
+                )
+                .size(SIZE_SMALL)
+                .color(p.text_dim),
+            );
+            let mut keep_min = card.keep_min_thickness;
+            if ui
+                .checkbox(&mut keep_min, "Keep minimum thickness")
+                .on_hover_text(
+                    "Push the outer surface out wherever it comes closer to the inner surface than the material minimum",
+                )
+                .changed()
+            {
+                action = Some(StepAction::SetKeepMinThickness(keep_min));
+            }
+            if !card.keep_min_thickness {
+                ui.label(
+                    RichText::new(
+                        "Minimum thickness enforcement is off \u{2014} check wall thickness before export.",
+                    )
+                    .size(SIZE_SMALL)
+                    .color(p.accent),
+                );
+            }
             ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(60.0);
             for (param, &value) in AnatomyParam::ALL.into_iter().zip(&card.values) {
                 ui.horizontal(|ui| {
@@ -1151,7 +1182,7 @@ fn anatomy_section(
                             action = Some(StepAction::NudgeAnatomy(axis, NUDGE_MM));
                         }
                         ui.label(
-                            RichText::new(format!("{} mm", widgets::fmt_signed(value, 1)))
+                            RichText::new(format!("{} mm", widgets::fmt_signed(value, 2)))
                                 .size(SIZE_SMALL)
                                 .color(p.text),
                         );

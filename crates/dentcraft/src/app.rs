@@ -811,6 +811,17 @@ impl DentCraftApp {
                 }
                 return;
             }
+            StepAction::SetKeepMinThickness(on) => {
+                if let Some(tooth) = self.tooth {
+                    anatomy_step::set_keep_min_thickness(
+                        &mut self.case.design,
+                        &mut self.history,
+                        tooth,
+                        on,
+                    );
+                }
+                return;
+            }
             StepAction::ResetAnatomy => {
                 if let Some(tooth) = self.tooth {
                     anatomy_step::reset(&mut self.case.design, &mut self.history, tooth);
@@ -1722,6 +1733,33 @@ impl DentCraftApp {
                 self.apply_step_action(StepAction::NudgeMargin(margin_step::MARGIN_NUDGE_MM));
             } else if down {
                 self.apply_step_action(StepAction::NudgeMargin(-margin_step::MARGIN_NUDGE_MM));
+            }
+        }
+        if self
+            .session
+            .current()
+            .is_some_and(|s| s.id == StepId::Anatomy)
+            && let Some(tooth) = self.tooth
+        {
+            let (dx, dy) = ctx.input(|i| {
+                let dx = i32::from(i.key_pressed(Key::ArrowRight))
+                    - i32::from(i.key_pressed(Key::ArrowLeft));
+                let dy = i32::from(i.key_pressed(Key::ArrowUp))
+                    - i32::from(i.key_pressed(Key::ArrowDown));
+                (dx as f64, dy as f64)
+            });
+            if dx != 0.0 || dy != 0.0 {
+                let view_right = self.viewport.camera.right().as_dvec3();
+                let view_up = self.viewport.camera.up().as_dvec3();
+                self.anatomy.nudge_view_plane(
+                    &mut self.case.design,
+                    &mut self.history,
+                    tooth,
+                    view_right,
+                    view_up,
+                    dx,
+                    dy,
+                );
             }
         }
     }
@@ -2849,7 +2887,8 @@ impl DentCraftApp {
             .filter(|s| matches!(s.id, StepId::Anatomy | StepId::Occlusion))
             .and(self.tooth);
         self.anatomy.update(anatomy_step::StepFrame {
-            case: &self.case,
+            case: &mut self.case,
+            history: &mut self.history,
             tooth,
             surface: tooth.and_then(|t| self.inner.surface(t)),
         });

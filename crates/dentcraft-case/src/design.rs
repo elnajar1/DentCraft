@@ -85,7 +85,9 @@ impl ContactDesign {
 /// The user's adjustments of a tooth's crown anatomy. Shape factors scale the library tooth
 /// around its textbook average (1 = average); `wear` runs from 0 (unworn) to 1. `rotation_deg`
 /// turns the crown about the insertion axis and `offset` moves it, in millimetres in scan
-/// coordinates, after the automatic placement. The default changes nothing.
+/// coordinates, after the automatic placement. `keep_min_thickness` (on by default) pushes the
+/// outer surface out wherever it comes closer to the inner surface than the material minimum.
+/// The default changes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnatomyDesign {
@@ -96,6 +98,9 @@ pub struct AnatomyDesign {
     pub cusp_height: f64,
     pub rotation_deg: f64,
     pub offset: [f64; 3],
+    /// Push the outer surface out wherever it comes closer to the inner surface than the
+    /// material minimum thickness (on by default).
+    pub keep_min_thickness: bool,
 }
 
 impl Default for AnatomyDesign {
@@ -108,6 +113,7 @@ impl Default for AnatomyDesign {
             cusp_height: 1.0,
             rotation_deg: 0.0,
             offset: [0.0; 3],
+            keep_min_thickness: true,
         }
     }
 }
@@ -211,6 +217,21 @@ mod tests {
                 height: 1.2,
                 ..AnatomyDesign::default()
             }
+        );
+        assert!(partial.anatomy.keep_min_thickness);
+
+        let thin_allowed = ToothDesign {
+            anatomy: AnatomyDesign {
+                keep_min_thickness: false,
+                ..AnatomyDesign::default()
+            },
+            ..ToothDesign::default()
+        };
+        assert!(!thin_allowed.anatomy.is_default());
+        let text = serde_json::to_string(&thin_allowed).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ToothDesign>(&text).unwrap(),
+            thin_allowed
         );
     }
 }
