@@ -22,6 +22,7 @@ use eframe::egui;
 use glam::DVec3;
 
 use crate::history::{EditGroup, History};
+use crate::i18n::tr;
 use crate::margin_step::{MarginStep, arch_scan};
 use crate::objects::SceneObject;
 use crate::orient_step::arrow_points;
@@ -157,7 +158,7 @@ pub fn prep_region(
     let margin = tracer.follow(curve).map_err(|e| e.to_string())?;
     let region = tracer.region(&margin, seed);
     if region.is_empty() {
-        Err("Cannot find the preparation inside the margin".to_owned())
+        Err(tr!("error-no-preparation"))
     } else {
         Ok(region)
     }
@@ -674,7 +675,7 @@ impl AxisStep {
             return;
         }
         let Some(scan) = arch_scan(f.objects, key.0) else {
-            self.error = Some("No jaw scan for this tooth".to_owned());
+            self.error = Some(tr!("error-no-jaw-tooth"));
             self.waiting = None;
             return;
         };
@@ -682,7 +683,7 @@ impl AxisStep {
             Ok(Some(t)) => t,
             Ok(None) => return,
             Err(e) => {
-                self.error = Some(format!("Cannot use this scan: {e}"));
+                self.error = Some(tr!("error-scan-unusable", reason = e.to_string()));
                 self.waiting = None;
                 return;
             }
@@ -699,7 +700,7 @@ impl AxisStep {
         let mut seeds = Vec::with_capacity(key.1.len());
         for (_, curve) in &key.1 {
             let Some(seed) = region_seed(curve, up, &loaded.bvh, &loaded.mesh) else {
-                self.error = Some("Cannot find the preparation inside the margin".to_owned());
+                self.error = Some(tr!("error-no-preparation"));
                 self.waiting = None;
                 self.failed = true;
                 return;
