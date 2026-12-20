@@ -145,8 +145,15 @@ pub fn scan_role(role: ScanRole) -> String {
 /// Shown name of a material: a built-in preset's translated name, or the name stored in the
 /// case for anything else. The stored name itself never changes.
 pub fn material_name(material: &Material) -> String {
+    material_id(material).map_or_else(|| material.name.clone(), message)
+}
+
+/// Message id of a built-in material preset, matched by its stored name.
+fn material_id(material: &Material) -> Option<&'static str> {
     let presets = [
         (Material::zirconia(), "material-zirconia"),
+        (Material::zirconia_4y(), "material-zirconia-4y"),
+        (Material::zirconia_5y(), "material-zirconia-5y"),
         (
             Material::lithium_disilicate(),
             "material-lithium-disilicate",
@@ -158,7 +165,7 @@ pub fn material_name(material: &Material) -> String {
     presets
         .into_iter()
         .find(|(preset, _)| preset.name == material.name)
-        .map_or_else(|| material.name.clone(), |(_, id)| message(id))
+        .map(|(_, id)| id)
 }
 
 /// A case issue as a sentence for the case setup screen.
@@ -271,6 +278,48 @@ mod tests {
         }
     }
 
+    /// Every literal id passed to `tr!(..)` or `message(..)`/`message_args(..)` in the app's
+    /// sources must exist in the English file, or the interface would show a bare id.
+    #[test]
+    fn every_message_id_used_in_code_exists_in_english() {
+        let english = ids(Language::English.source());
+        let mut used = 0;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            // Skip this file's own tests and macro docs, which mention ids as examples.
+            if path.ends_with("i18n.rs") {
+                continue;
+            }
+            for call in ["tr!(\"", "message(\"", "message_args(\""] {
+                for part in text.split(call).skip(1) {
+                    let id = part.split('"').next().unwrap();
+                    if id.is_empty()
+                        || !id
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                    {
+                        continue;
+                    }
+                    used += 1;
+                    assert!(
+                        english.iter().any(|e| e == id),
+                        "{} uses message id `{id}`, which en.ftl lacks",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert!(
+            used > 20,
+            "scanned too few ids ({used}); is the pattern stale?"
+        );
+    }
+
     #[test]
     fn every_message_formats_in_every_language() {
         // Variables some messages need; a missing one is a formatting error.
@@ -360,6 +409,36 @@ mod tests {
         );
         assert_eq!(text, "Diente 16");
         assert!(!text.contains(['\u{2068}', '\u{2069}']));
+    }
+
+    #[test]
+    fn every_material_preset_has_a_translated_name() {
+        for preset in Material::presets() {
+            let id = material_id(&preset).unwrap_or_else(|| panic!("{} has no id", preset.name));
+            for language in Language::ALL {
+                let text = translate(language, id, None);
+                assert!(!text.trim().is_empty() && text != id, "{language:?}: {id}");
+            }
+        }
+        let name = |language, id| translate(language, id, None);
+        assert_eq!(
+            name(Language::English, "material-zirconia-4y"),
+            "Zirconia 4Y (monolithic)"
+        );
+        assert_eq!(
+            name(Language::Spanish, "material-zirconia"),
+            "Zirconio 3Y monolítico"
+        );
+        assert_eq!(
+            name(Language::Spanish, "material-zirconia-5y"),
+            "Zirconio 5Y monolítico"
+        );
+        // A custom material keeps its stored name.
+        let custom = Material {
+            name: "Lab zirconia".into(),
+            ..Material::zirconia()
+        };
+        assert_eq!(material_id(&custom), None);
     }
 
     #[test]
