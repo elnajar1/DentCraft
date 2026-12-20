@@ -47,6 +47,8 @@ pub struct Material {
 }
 
 impl Material {
+    /// 3Y-TZP zirconia (high strength). Keeps the stored name of the original zirconia preset so
+    /// saved cases still match it.
     pub fn zirconia() -> Self {
         Self {
             name: "Zirconia (monolithic)".into(),
@@ -58,6 +60,28 @@ impl Material {
             min_wall_thickness: 0.5,
             min_connector_area: 9.0,
             tool_diameter: Some(1.2),
+        }
+    }
+
+    /// 4Y-PSZ zirconia: more translucent and weaker than 3Y, so thicker walls and connectors.
+    pub fn zirconia_4y() -> Self {
+        Self {
+            name: "Zirconia 4Y (monolithic)".into(),
+            min_occlusal_thickness: 1.0,
+            min_wall_thickness: 0.8,
+            min_connector_area: 16.0,
+            ..Self::zirconia()
+        }
+    }
+
+    /// 5Y-PSZ zirconia: the most translucent and the weakest of the three.
+    pub fn zirconia_5y() -> Self {
+        Self {
+            name: "Zirconia 5Y (monolithic)".into(),
+            min_occlusal_thickness: 1.2,
+            min_wall_thickness: 1.0,
+            min_connector_area: 16.0,
+            ..Self::zirconia()
         }
     }
 
@@ -130,6 +154,8 @@ impl Material {
     pub fn presets() -> Vec<Material> {
         vec![
             Self::zirconia(),
+            Self::zirconia_4y(),
+            Self::zirconia_5y(),
             Self::lithium_disilicate(),
             Self::printed_resin(),
             Self::pmma(),
@@ -201,5 +227,46 @@ mod tests {
         assert_eq!(mat.cement_gap_bounds(), (0.02, 0.15));
         mat.margin_seal_width_range = [-1.0, 5.0];
         assert_eq!(mat.margin_seal_width_bounds(), (0.0, 2.0));
+    }
+
+    #[test]
+    fn zirconia_presets_follow_the_approved_values() {
+        // (preset, occlusal, wall, connector area) in mm and mm².
+        let expected = [
+            (Material::zirconia(), 0.7, 0.5, 9.0),
+            (Material::zirconia_4y(), 1.0, 0.8, 16.0),
+            (Material::zirconia_5y(), 1.2, 1.0, 16.0),
+        ];
+        let base = Material::zirconia();
+        for (m, occlusal, wall, connector) in expected {
+            assert_eq!(m.min_occlusal_thickness, occlusal, "{}", m.name);
+            assert_eq!(m.min_wall_thickness, wall, "{}", m.name);
+            assert_eq!(m.min_connector_area, connector, "{}", m.name);
+            // Gap, seal, ranges and bur come from the 3Y preset.
+            assert_eq!(m.cement_gap, base.cement_gap, "{}", m.name);
+            assert_eq!(m.cement_gap_range, base.cement_gap_range, "{}", m.name);
+            assert_eq!(m.margin_seal_width, base.margin_seal_width, "{}", m.name);
+            assert_eq!(
+                m.margin_seal_width_range, base.margin_seal_width_range,
+                "{}",
+                m.name
+            );
+            assert_eq!(m.tool_diameter, base.tool_diameter, "{}", m.name);
+        }
+    }
+
+    #[test]
+    fn the_original_zirconia_keeps_its_stored_name() {
+        assert_eq!(Material::zirconia().name, "Zirconia (monolithic)");
+        assert_eq!(Material::default(), Material::zirconia());
+    }
+
+    #[test]
+    fn preset_names_are_unique() {
+        let mut names: Vec<_> = Material::presets().into_iter().map(|m| m.name).collect();
+        let count = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), count);
     }
 }
