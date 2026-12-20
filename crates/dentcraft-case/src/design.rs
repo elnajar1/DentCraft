@@ -99,7 +99,8 @@ pub struct AnatomyDesign {
     pub rotation_deg: f64,
     pub offset: [f64; 3],
     /// Push the outer surface out wherever it comes closer to the inner surface than the
-    /// material minimum thickness (on by default).
+    /// material minimum thickness, during both crown building and contact adaptation (on by
+    /// default).
     pub keep_min_thickness: bool,
 }
 

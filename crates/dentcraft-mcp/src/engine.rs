@@ -632,7 +632,8 @@ impl Engine {
             .get(&tooth)
             .map(|t| t.thickness)
             .unwrap_or_default();
-        let crown_params = resolve_crown_params(&state.case.material, &thickness);
+        let mut crown_params = resolve_crown_params(&state.case.material, &thickness);
+        crown_params.keep_min_thickness = anatomy.keep_min_thickness;
 
         let (mut built, template_source) = build_tooth_crown(
             tooth,

@@ -1,6 +1,6 @@
 use dentcraft_design::{
-    AdaptParams, Crown, CrownParams, InnerSurface, InnerSurfaceParams, PreparedStump, StumpParams,
-    adapt_to_neighbours, auto_placement, build_crown, inner_surface, prepared_stump,
+    AdaptParams, Crown, CrownParams, DesignError, InnerSurface, InnerSurfaceParams, PreparedStump,
+    StumpParams, adapt_to_neighbours, auto_placement, build_crown, inner_surface, prepared_stump,
     signed_distance_map, synthetic::crown_template,
 };
 use dentcraft_mesh::{Bvh, TriMesh};
@@ -350,6 +350,126 @@ fn rotated_noisy_scene() {
         "{report:?}"
     );
     verification::verify(&crown, &inner, &die, &params);
+}
+
+#[test]
+fn thin_crown_without_keep_min_thickness_adapts_to_neighbours_and_antagonist() {
+    let die = prepared_stump(&StumpParams {
+        segments: 96,
+        wall_steps: 12,
+        ..Default::default()
+    })
+    .unwrap();
+    let inner = inner_surface(
+        &die.mesh,
+        &die.region,
+        &die.margin,
+        die.axis,
+        &InnerSurfaceParams {
+            grid_step: 0.08,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (template, cervical) = crown_template(4.0, 5.5, 64, 18).unwrap();
+    let mut placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+    placement.scale.x *= 1.35;
+    placement.scale.y *= 1.35;
+    placement.scale.z *= 1.06;
+
+    // Build a thin crown with keep_min_thickness disabled (well below 1.5/1.0 mm minimums).
+    let mut params = CrownParams::new(1.5, 1.0);
+    params.keep_min_thickness = false;
+    let thin = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
+    assert_eq!(thin.report.thickened_area, 0.0);
+    assert!(
+        thin.report.min_thickness > 0.0 && thin.report.min_thickness < params.min_wall - 0.1,
+        "fixture must be clear of inner surface yet below material minimum: {:?}",
+        thin.report
+    );
+
+    let outer = &thin.mesh.positions[inner.mesh.positions.len()..];
+    let right = outer.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let left = outer.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let top = outer.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+    let mesial = tooth(DVec3::new(right + 0.35 + 2.0, 0.0, 3.0), 16);
+    let distal = tooth(DVec3::new(left - 0.35 - 2.0, 0.0, 3.0), 16);
+    let antagonist = plane(DVec3::Z * (top - 0.15), -DVec3::Z, 20.0);
+
+    // With keep_min_thickness on, the thin crown is still rejected by CrownThickness.
+    let mut strict = thin.clone();
+    let strict_params = CrownParams::new(1.5, 1.0);
+    assert!(matches!(
+        adapt_to_neighbours(
+            &mut strict,
+            &inner,
+            &strict_params,
+            &AdaptParams::default(),
+            Some(&mesial),
+            Some(&distal),
+            Some(&antagonist),
+        ),
+        Err(DesignError::CrownThickness { .. })
+    ));
+    assert_eq!(strict.mesh.positions, thin.mesh.positions);
+
+    // With keep_min_thickness off, adapting neighbours and antagonist succeeds.
+    let mut crown = thin.clone();
+    let report = adapt_to_neighbours(
+        &mut crown,
+        &inner,
+        &params,
+        &AdaptParams::default(),
+        Some(&mesial),
+        Some(&distal),
+        Some(&antagonist),
+    )
+    .unwrap();
+    assert!(
+        (report.mesial_contact.unwrap() + 0.02).abs() <= 0.005,
+        "{report:?}"
+    );
+    assert!(
+        (report.distal_contact.unwrap() + 0.02).abs() <= 0.005,
+        "{report:?}"
+    );
+    assert!(
+        report.min_occlusal_distance.unwrap() >= -0.001,
+        "{report:?}"
+    );
+    assert!(report.thickness_ok);
+    assert!(report.moved_area > 0.0);
+    assert_eq!(
+        &thin.mesh.positions[..inner.mesh.positions.len()],
+        &crown.mesh.positions[..inner.mesh.positions.len()]
+    );
+    assert!(crown.mesh.is_closed());
+    assert!(crown.mesh.is_consistently_oriented());
+    assert!(crown.mesh.signed_volume() > 0.0);
+    assert!(crown.report.min_thickness > 0.0);
+
+    // Even with keep_min_thickness off, an antagonist below the die stops cleanly without
+    // penetrating the inner surface.
+    let mut blocked = thin.clone();
+    let deep_antagonist = plane(DVec3::Z * (top - 2.5), -DVec3::Z, 20.0);
+    let blocked_report = adapt_to_neighbours(
+        &mut blocked,
+        &inner,
+        &params,
+        &AdaptParams {
+            max_move: 3.0,
+            ..Default::default()
+        },
+        None,
+        None,
+        Some(&deep_antagonist),
+    )
+    .unwrap();
+    assert!(!blocked_report.thickness_ok);
+    assert!(blocked.mesh.is_closed());
+    assert!(blocked.mesh.is_consistently_oriented());
+    assert!(blocked.mesh.signed_volume() > 0.0);
+    assert!(blocked.report.min_thickness > 0.0);
 }
 
 #[test]

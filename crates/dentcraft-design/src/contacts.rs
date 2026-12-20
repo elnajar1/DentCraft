@@ -53,9 +53,11 @@ pub struct AdaptReport {
     pub min_occlusal_distance: Option<f64>,
     /// Original area (mm²) of outer triangles incident to moved vertices.
     pub moved_area: f64,
-    /// False if a thickness constraint left an unmet contact. The returned mesh
-    /// still respects the crown builder's 1 µm thickness tolerance. Inspect the
-    /// distances for residual contact error, including unreachable/max_move cases.
+    /// False if a thickness constraint (or inner-surface clearance when
+    /// `keep_min_thickness` is `false`) left an unmet contact. When
+    /// `keep_min_thickness` is `true`, the returned mesh respects the crown
+    /// builder's 1 µm thickness tolerance. Inspect the distances for residual
+    /// contact error, including unreachable/max_move cases.
     pub thickness_ok: bool,
 }
 
@@ -515,9 +517,17 @@ pub fn adapt_to_neighbours(
         cache: Vec::new(),
     };
     let initial = thickness.measure(&outer);
-    if initial.1 > 0.001 {
-        return Err(DesignError::CrownThickness { deficit: initial.1 });
+    if params.keep_min_thickness {
+        if initial.1 > 0.001 {
+            return Err(DesignError::CrownThickness { deficit: initial.1 });
+        }
+    } else if initial.0 <= 0.0 {
+        return Err(DesignError::CrownIntersection);
     }
+    // When minimum-thickness enforcement is disabled, keep positive clearance from
+    // the inner surface (up to 10 µm, or 99% of an already ultra-thin crown) so
+    // contact adaptation never drives the outer cap through the intaglio.
+    let min_clearance = (initial.0 * 0.99).min(0.01);
     let mut scans: Vec<_> = [mesial, distal, antagonist]
         .into_iter()
         .enumerate()
@@ -582,7 +592,12 @@ pub fn adapt_to_neighbours(
                 } else {
                     (0.0, f64::INFINITY)
                 };
-                if valid_faces && measured.1 <= 0.001 {
+                let thickness_safe = if params.keep_min_thickness {
+                    measured.1 <= 0.001
+                } else {
+                    measured.0 >= min_clearance
+                };
+                if valid_faces && thickness_safe {
                     lo = alpha;
                     accepted_min = measured.0;
                     if alpha == 1.0 {

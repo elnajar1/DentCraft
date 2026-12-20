@@ -935,7 +935,13 @@ impl ContactsStep {
             self.adapt_requested = false;
             self.auto.insert(tooth, base.clone());
             let m = &f.case.material;
-            let params = BuildParams::new(m.min_occlusal_thickness, m.min_wall_thickness);
+            let mut params = BuildParams::new(m.min_occlusal_thickness, m.min_wall_thickness);
+            params.keep_min_thickness = f
+                .case
+                .design
+                .teeth
+                .get(&tooth)
+                .is_none_or(|t| t.anatomy.keep_min_thickness);
             Some((stamp, surface, params))
         } else if self.shown.as_ref() != Some(&wanted) && self.failed.as_ref() != Some(&wanted) {
             None
@@ -1376,5 +1382,134 @@ mod tests {
             .proximal_contact = -0.05;
         let updated = step.card(&case, &objects, t(36), Some(&base), None);
         assert_eq!(updated.note, None);
+    }
+
+    #[test]
+    fn thin_crown_with_keep_min_thickness_off_adapts_in_contacts_step() {
+        let tooth = t(36);
+        let die = prepared_tooth(&ToothParams {
+            segments: 96,
+            wall_steps: 12,
+            ..Default::default()
+        })
+        .unwrap();
+        let inner = Arc::new(
+            inner_surface(
+                &die.mesh,
+                &die.region,
+                &die.margin,
+                die.axis,
+                &InnerSurfaceParams {
+                    grid_step: 0.1,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let (template, cervical) = crown_template(4.0, 5.5, 48, 12).unwrap();
+        let mut placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        placement.scale.x *= 1.35;
+        placement.scale.y *= 1.35;
+        placement.scale.z *= 1.06;
+
+        let mut case = Case::new("thin-contacts");
+        case.material = dentcraft_case::Material::lithium_disilicate();
+        let td = case.design.teeth.entry(tooth).or_default();
+        td.margin = Some(die.margin.clone());
+        td.insertion_axis = Some(die.axis);
+        td.anatomy.keep_min_thickness = false;
+
+        let mut params = BuildParams::new(
+            case.material.min_occlusal_thickness,
+            case.material.min_wall_thickness,
+        );
+        params.keep_min_thickness = false;
+        let base = Arc::new(build_crown(&inner, &template, &cervical, placement, &params).unwrap());
+        assert_eq!(base.report.thickened_area, 0.0);
+        // Confirm the fixture genuinely violates the material minimum (so the step only succeeds
+        // because ContactsStep carries keep_min_thickness = false).
+        let strict = BuildParams::new(
+            case.material.min_occlusal_thickness,
+            case.material.min_wall_thickness,
+        );
+        assert!(matches!(
+            adapt_to_neighbours(
+                &mut (*base).clone(),
+                &inner,
+                &strict,
+                &AdaptParams::default(),
+                None,
+                None,
+                None,
+            ),
+            Err(DesignError::CrownThickness { .. })
+        ));
+
+        let outer = &base.mesh.positions[inner.mesh.positions.len()..];
+        let left = outer.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let right = outer.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+        let mut scan = die.mesh.clone();
+        gum_band(&mut scan, 4.5, 6.4, 7.9);
+        for centre in [right + GAP + BOX.x, left - GAP - BOX.x] {
+            scan.merge(&moved(
+                rounded_box(BOX, 0.5, 8).unwrap(),
+                DVec3::new(centre, 0.0, BOX_CENTRE_Z),
+            ));
+        }
+        let jaw = Arc::new(scan);
+        let objects = vec![crate::objects::SceneObject {
+            id: MeshId(1),
+            name: "lower.stl".to_owned(),
+            path: std::path::PathBuf::from("lower.stl"),
+            role: ScanRole::Lower,
+            color: [200, 200, 200],
+            visible: true,
+            opacity: 1.0,
+            auto_hidden: false,
+            state: crate::objects::ObjectState::Ready(Box::new(crate::loader::Loaded {
+                mesh: (*jaw).clone(),
+                bvh: Bvh::build(&jaw),
+                render: Arc::new(MeshData::from_mesh(&jaw)),
+            })),
+        }];
+        let prep = Arc::new(Prep::for_test(
+            tooth,
+            die.margin.clone(),
+            die.region.clone(),
+            DVec3::ZERO,
+        ));
+
+        let mut step = ContactsStep::new(None);
+        step.update(StepFrame {
+            case: &case,
+            objects: &objects,
+            tooth: Some(tooth),
+            placed: Some((base.clone(), DVec3::X)),
+            surface: Some(inner.clone()),
+            prep: Some(prep.clone()),
+            jaw: Some((MeshId(1), jaw.clone())),
+        });
+        assert!(step.busy(), "expected contacts worker job to start");
+        let msg = step.rx.recv().expect("contacts worker finished");
+        step.tx.send(msg).unwrap();
+        step.update(StepFrame {
+            case: &case,
+            objects: &objects,
+            tooth: Some(tooth),
+            placed: Some((base.clone(), DVec3::X)),
+            surface: Some(inner.clone()),
+            prep: Some(prep.clone()),
+            jaw: Some((MeshId(1), jaw.clone())),
+        });
+        let card = step.card(&case, &objects, tooth, Some(&base), None);
+        assert_eq!(card.error, None);
+        assert!(!step.busy(), "expected contacts worker to be idle");
+        assert!(
+            step.adapted(&case, &objects, tooth, &base).is_some(),
+            "thin crown should produce a current adapted crown for export"
+        );
+        let report = card.report.expect("contact report");
+        assert!((report.mesial.unwrap() + 0.02).abs() <= 0.005, "{report:?}");
+        assert!((report.distal.unwrap() + 0.02).abs() <= 0.005, "{report:?}");
     }
 }

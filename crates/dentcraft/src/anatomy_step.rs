@@ -422,6 +422,8 @@ struct CrownFrame {
     facial: DVec3,
     occlusal: DVec3,
     radius: f64,
+    /// `AnatomyDesign::rotation_deg` this frame's `mesial`/`facial` axes were built for.
+    rotation_deg: f64,
 }
 
 impl CrownFrame {
@@ -430,8 +432,21 @@ impl CrownFrame {
             pivot: self.pivot + translation,
             mesial: rotate(self.mesial, self.occlusal, delta_rad),
             facial: rotate(self.facial, self.occlusal, delta_rad),
+            rotation_deg: self.rotation_deg + delta_rad.to_degrees(),
             ..self
         }
+    }
+
+    /// `(mesial, facial, occlusal)` rotated to match `rotation_deg`, so nudges and drags stay
+    /// aligned with the current design even before a pending rebuild finishes.
+    fn axes_at_rotation(self, rotation_deg: f64) -> (DVec3, DVec3, DVec3) {
+        let z = self.occlusal.normalize_or_zero();
+        let delta_rad = (rotation_deg - self.rotation_deg).to_radians();
+        (
+            rotate(self.mesial, z, delta_rad),
+            rotate(self.facial, z, delta_rad),
+            z,
+        )
     }
 }
 
@@ -563,6 +578,7 @@ fn fit(
         facial,
         occlusal: z,
         radius,
+        rotation_deg: key.anatomy.rotation_deg,
     };
     Ok((built, frame, note))
 }
@@ -636,8 +652,16 @@ impl Tool for AnatomyTool {
     fn surface_drag_start(&mut self, ctx: &DragContext) {
         let mut s = self.shared.borrow_mut();
         let Some(frame) = s.frame else { return };
+        let (mesial, facial, occlusal) = frame.axes_at_rotation(s.anatomy.rotation_deg);
+        let start_frame = CrownFrame {
+            mesial,
+            facial,
+            occlusal,
+            rotation_deg: s.anatomy.rotation_deg,
+            ..frame
+        };
         let Some(start_hit) =
-            ray_plane_intersection(ctx.ray.0, ctx.ray.1, frame.pivot, ctx.view_forward)
+            ray_plane_intersection(ctx.ray.0, ctx.ray.1, start_frame.pivot, ctx.view_forward)
         else {
             return;
         };
@@ -647,7 +671,7 @@ impl Tool for AnatomyTool {
             mode,
             start_hit,
             start_anatomy: s.anatomy,
-            start_frame: frame,
+            start_frame,
             preview_base,
             label: None,
         });
@@ -1072,13 +1096,8 @@ impl AnatomyStep {
             .get(&tooth)
             .map(|t| t.anatomy)
             .unwrap_or_default();
-        let next = apply_transform_to_anatomy(
-            current,
-            frame.mesial,
-            frame.facial,
-            frame.occlusal,
-            transform,
-        );
+        let (mesial, facial, occlusal) = frame.axes_at_rotation(current.rotation_deg);
+        let next = apply_transform_to_anatomy(current, mesial, facial, occlusal, transform);
         design.teeth.entry(tooth).or_default().anatomy = next;
         prune(design, tooth);
         history.record(
@@ -1532,6 +1551,7 @@ mod tests {
             facial: DVec3::Y,
             occlusal: DVec3::Z,
             radius: 4.0,
+            rotation_deg: 0.0,
         };
         {
             let mut s = step.shared.borrow_mut();
@@ -1644,6 +1664,7 @@ mod tests {
             facial: DVec3::Y,
             occlusal: DVec3::Z,
             radius: 4.0,
+            rotation_deg: 0.0,
         });
 
         // Default keep_min_thickness is on.
@@ -1671,5 +1692,219 @@ mod tests {
         history.undo(&mut case.design);
         assert!(step.card(&case, tooth, false, None).keep_min_thickness);
         assert!(case.design.teeth.is_empty());
+    }
+
+    #[test]
+    fn keep_min_thickness_toggle_reaches_built_crown() {
+        let tooth = t(36);
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-anatomy-step-keep-min-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tooth.stl"),
+            dentcraft_io::write_stl_binary(&dome()),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("library.json"),
+            r#"{ "teeth": [ { "file": "tooth.stl", "serves": [36], "occlusal": [0, 0, 1],
+                "facial": [0, 1, 0], "cervical": [0, 4.5, 0] } ] }"#,
+        )
+        .unwrap();
+        let lib = LibrarySource::load(Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lib.error, None);
+
+        let die = dentcraft_design::prepared_stump(&dentcraft_design::StumpParams {
+            segments: 96,
+            wall_steps: 12,
+            ..Default::default()
+        })
+        .unwrap();
+        let surface = Arc::new(
+            dentcraft_design::inner_surface(
+                &die.mesh,
+                &die.region,
+                &die.margin,
+                die.axis,
+                &dentcraft_design::InnerSurfaceParams {
+                    grid_step: 0.1,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let mut case = Case::new("toggle-wiring");
+        case.material = Material::lithium_disilicate();
+        let td = case.design.teeth.entry(tooth).or_default();
+        td.margin = Some(die.margin);
+        td.insertion_axis = Some(die.axis);
+
+        let mut history = History::default();
+        let mut step = AnatomyStep::new(None, lib);
+        let pump_until_ready = |step: &mut AnatomyStep, case: &mut Case, history: &mut History| {
+            step.update(StepFrame {
+                case,
+                history,
+                tooth: Some(tooth),
+                surface: Some(surface.clone()),
+            });
+            assert!(step.busy(), "expected anatomy worker job to start");
+            let msg = step.rx.recv().expect("anatomy worker finished");
+            step.tx.send(msg).unwrap();
+            step.update(StepFrame {
+                case,
+                history,
+                tooth: Some(tooth),
+                surface: Some(surface.clone()),
+            });
+            assert!(!step.busy(), "expected anatomy worker to be idle");
+        };
+
+        // Default keep_min_thickness = true thickens the crown to Lithium disilicate minimums.
+        pump_until_ready(&mut step, &mut case, &mut history);
+        assert_eq!(step.card(&case, tooth, false, None).error, None);
+        let with_min = step
+            .crown(&case, tooth)
+            .expect("crown built with keep_min_thickness on");
+        assert!(
+            with_min.report.thickened_area > 0.0,
+            "expected thickening with keep_min_thickness on: {:?}",
+            with_min.report
+        );
+
+        // Turning keep_min_thickness off reaches build_crown and skips thickening.
+        set_keep_min_thickness(&mut case.design, &mut history, tooth, false);
+        pump_until_ready(&mut step, &mut case, &mut history);
+        assert_eq!(step.card(&case, tooth, false, None).error, None);
+        let without_min = step
+            .crown(&case, tooth)
+            .expect("crown built with keep_min_thickness off");
+        assert_eq!(without_min.report.thickened_area, 0.0);
+        assert_eq!(without_min.report.max_thickening, 0.0);
+        assert!(
+            without_min.mesh.signed_volume() < with_min.mesh.signed_volume(),
+            "un-thickened crown should have smaller volume than thickened crown"
+        );
+    }
+
+    #[test]
+    fn arrow_nudge_derives_axes_from_current_rotation_while_rebuild_pending() {
+        let base_placement = CrownPlacement {
+            origin: DVec3::ZERO,
+            occlusal: DVec3::Z,
+            mesial: DVec3::X,
+            scale: DVec3::ONE,
+        };
+
+        // 1. Crown was built at 0°, user rotated to 90° (with an existing offset), and nudges +X
+        //    before the rebuild updates `frame`.
+        let tooth = t(36);
+        let mut design = Design::default();
+        let mut history = History::default();
+        let mut step = AnatomyStep::new(None, LibrarySource::default());
+        step.shared.borrow_mut().frame = Some(CrownFrame {
+            pivot: DVec3::ZERO,
+            mesial: DVec3::X,
+            facial: DVec3::Y,
+            occlusal: DVec3::Z,
+            radius: 4.0,
+            rotation_deg: 0.0,
+        });
+        design.teeth.entry(tooth).or_default().anatomy = AnatomyDesign {
+            rotation_deg: 90.0,
+            offset: [1.0, 0.0, 0.0],
+            ..AnatomyDesign::default()
+        };
+        let before = adjust(base_placement, tooth, &design.teeth[&tooth].anatomy).origin;
+        step.nudge_view_plane(
+            &mut design,
+            &mut history,
+            tooth,
+            DVec3::X,
+            DVec3::Y,
+            1.0,
+            0.0,
+        );
+        let after = adjust(base_placement, tooth, &design.teeth[&tooth].anatomy).origin;
+        assert!(
+            close(after - before, DVec3::new(ARROW_NUDGE_MM, 0.0, 0.0)),
+            "expected +{ARROW_NUDGE_MM} along +X, got {:?}",
+            after - before
+        );
+
+        // 2. Crown was built at 90°, user undid back to 0°, and nudges +X before rebuild finishes.
+        let mut design = Design::default();
+        step.shared.borrow_mut().frame = Some(CrownFrame {
+            pivot: DVec3::ZERO,
+            mesial: DVec3::Y,
+            facial: -DVec3::X,
+            occlusal: DVec3::Z,
+            radius: 4.0,
+            rotation_deg: 90.0,
+        });
+        let before = adjust(base_placement, tooth, &AnatomyDesign::default()).origin;
+        step.nudge_view_plane(
+            &mut design,
+            &mut history,
+            tooth,
+            DVec3::X,
+            DVec3::Y,
+            1.0,
+            0.0,
+        );
+        let after = adjust(base_placement, tooth, &design.teeth[&tooth].anatomy).origin;
+        assert!(
+            close(after - before, DVec3::new(ARROW_NUDGE_MM, 0.0, 0.0)),
+            "after undo, expected +{ARROW_NUDGE_MM} along +X, got {:?}",
+            after - before
+        );
+
+        // 3. Mirrored quadrant (46): built at 0° (mesial = -X, facial = +Y), rotated to 90°.
+        let mirrored_tooth = t(46);
+        let mut design = Design::default();
+        step.shared.borrow_mut().frame = Some(CrownFrame {
+            pivot: DVec3::ZERO,
+            mesial: -DVec3::X,
+            facial: DVec3::Y,
+            occlusal: DVec3::Z,
+            radius: 4.0,
+            rotation_deg: 0.0,
+        });
+        design
+            .teeth
+            .entry(mirrored_tooth)
+            .or_default()
+            .anatomy
+            .rotation_deg = 90.0;
+        let before = adjust(
+            base_placement,
+            mirrored_tooth,
+            &design.teeth[&mirrored_tooth].anatomy,
+        )
+        .origin;
+        step.nudge_view_plane(
+            &mut design,
+            &mut history,
+            mirrored_tooth,
+            DVec3::X,
+            DVec3::Y,
+            1.0,
+            0.0,
+        );
+        let after = adjust(
+            base_placement,
+            mirrored_tooth,
+            &design.teeth[&mirrored_tooth].anatomy,
+        )
+        .origin;
+        assert!(
+            close(after - before, DVec3::new(ARROW_NUDGE_MM, 0.0, 0.0)),
+            "mirrored quadrant expected +{ARROW_NUDGE_MM} along +X, got {:?}",
+            after - before
+        );
     }
 }
