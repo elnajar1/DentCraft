@@ -1,20 +1,24 @@
 //! Toggleable viewport colour maps available from Anatomy onward (`Tools GEa`):
 //!
-//! - **Wall thickness**: outer-to-inner crown distance in mm, with regions at or below the
-//!   material's minimum wall thickness marked red.
+//! - **Wall thickness**: outer-to-inner crown distance in mm, coloured against the crown builder's
+//!   per-location required thickness (`CrownParams::required_thickness`: 0.08 mm cervical ramp,
+//!   wall minimum on axial walls, occlusal minimum on occlusal surfaces).
 //! - **Proximal contacts**: signed distance to the mesial and distal neighbour teeth in mm.
 //! - **Occlusal clearance**: signed distance to the opposing jaw scan in mm.
 //!
 //! Each map runs on a background worker (`crash::spawn_worker`), caches per-tooth vertex colours
-//! and a picking BVH, displays a compact floating legend in mm, and reports the interpolated value
-//! under the pointer when hovering a coloured crown.
+//! together with the picking and reference BVHs, displays a compact floating legend in mm, and
+//! evaluates the true 3D distance directly at the pointer hit point when hovering a coloured crown.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use dentcraft_case::Fdi;
-use dentcraft_design::{Crown, InnerSurface, crown_thickness_map, signed_distance_map};
+use dentcraft_design::{
+    Crown, CrownParams, CrownThicknessQuery, InnerSurface, THICKNESS_TOLERANCE_MM,
+    signed_distance_at, signed_distance_map,
+};
 use dentcraft_mesh::{Bvh, RayHit, TriMesh};
 use dentcraft_render::{ClipPlane, MeshData, MeshId, colormap};
 use dentcraft_workflow::{Session, StepId};
@@ -60,7 +64,9 @@ impl ColorMapKind {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Thickness => "Outer to inner crown wall thickness (material minimum in red)",
+            Self::Thickness => {
+                "Outer to inner crown wall thickness (below required minimum in red)"
+            }
             Self::Contacts => "Signed distance from the crown to mesial and distal neighbours",
             Self::Occlusion => "Signed occlusal clearance from the crown to the antagonist",
         }
@@ -95,6 +101,40 @@ fn sanitized_min_wall(min_wall_mm: f64) -> f64 {
     }
 }
 
+fn sanitized_min_occlusal(min_occlusal_mm: f64, min_wall_mm: f64) -> f64 {
+    if min_occlusal_mm.is_finite() && min_occlusal_mm > 0.0 {
+        min_occlusal_mm
+    } else {
+        sanitized_min_wall(min_wall_mm)
+    }
+}
+
+fn sanitized_crown_params(min_occlusal_mm: f64, min_wall_mm: f64) -> CrownParams {
+    let min_wall = sanitized_min_wall(min_wall_mm);
+    let min_occlusal = sanitized_min_occlusal(min_occlusal_mm, min_wall);
+    let mut params = CrownParams::new(min_occlusal, min_wall);
+    params.margin_thickness = params.margin_thickness.min(min_wall).min(min_occlusal);
+    params
+}
+
+fn thickness_scale_max_mm(min_wall_mm: f64, min_occlusal_mm: f64) -> f64 {
+    let wall = sanitized_min_wall(min_wall_mm);
+    let occlusal = sanitized_min_occlusal(min_occlusal_mm, wall);
+    thickness_max_mm(wall.max(occlusal))
+}
+
+fn red_band_color(thickness_mm: f64, threshold_mm: f64) -> [f32; 4] {
+    let t = (thickness_mm / threshold_mm).clamp(0.0, 1.0) as f32;
+    let lo = [180.0 / 255.0, 4.0 / 255.0, 38.0 / 255.0];
+    let hi = [224.0 / 255.0, 44.0 / 255.0, 44.0 / 255.0];
+    [
+        lo[0] + (hi[0] - lo[0]) * t,
+        lo[1] + (hi[1] - lo[1]) * t,
+        lo[2] + (hi[2] - lo[2]) * t,
+        1.0,
+    ]
+}
+
 /// Vertex colour (sRGB RGBA, 0..1) for a wall `thickness_mm` relative to `min_wall_mm`.
 ///
 /// Values at or below `min_wall_mm` are marked red; values above `min_wall_mm` transition across
@@ -106,19 +146,30 @@ pub fn thickness_color(thickness_mm: f64, min_wall_mm: f64) -> [f32; 4] {
     }
     let min = sanitized_min_wall(min_wall_mm);
     if thickness_mm <= min {
-        // Keep the entire below-minimum band unmistakably red, darkening slightly toward 0 mm.
-        let t = (thickness_mm / min).clamp(0.0, 1.0) as f32;
-        let lo = [180.0 / 255.0, 4.0 / 255.0, 38.0 / 255.0];
-        let hi = [224.0 / 255.0, 44.0 / 255.0, 44.0 / 255.0];
-        [
-            lo[0] + (hi[0] - lo[0]) * t,
-            lo[1] + (hi[1] - lo[1]) * t,
-            lo[2] + (hi[2] - lo[2]) * t,
-            1.0,
-        ]
+        red_band_color(thickness_mm, min)
     } else {
         let max = thickness_max_mm(min);
         let u = ((thickness_mm - min) / (max - min)).clamp(0.0, 1.0) as f32;
+        colormap::sequential(0.88 - 0.63 * u, 0.0, 1.0)
+    }
+}
+
+/// Vertex or swatch colour for `thickness_mm` evaluated against a local `required_mm` (from
+/// `CrownParams::required_thickness`) with upper colour-ramp bound `max_mm`.
+///
+/// Regions falling below `required_mm` beyond the crown builder's 1 µm tolerance
+/// ([`THICKNESS_TOLERANCE_MM`]) are marked red; compliant regions transition across the
+/// sequential green-teal-blue ramp up to `max_mm`.
+pub fn thickness_color_against(thickness_mm: f64, required_mm: f64, max_mm: f64) -> [f32; 4] {
+    if !thickness_mm.is_finite() {
+        return UNMAPPED_COLOR;
+    }
+    let req = sanitized_min_wall(required_mm);
+    if thickness_mm < req - THICKNESS_TOLERANCE_MM {
+        red_band_color(thickness_mm, req)
+    } else {
+        let hi = max_mm.max(req + 0.1);
+        let u = ((thickness_mm - req) / (hi - req)).clamp(0.0, 1.0) as f32;
         colormap::sequential(0.88 - 0.63 * u, 0.0, 1.0)
     }
 }
@@ -150,6 +201,7 @@ struct ToothKey {
     crown: Arc<Crown>,
     inner: Option<Arc<InnerSurface>>,
     min_wall_mm: f64,
+    min_occlusal_mm: f64,
     jaw: Option<MeshId>,
     antagonist: Option<MeshId>,
     mesial: DVec3,
@@ -164,12 +216,14 @@ impl PartialEq for ToothKey {
             (None, None) => true,
             _ => false,
         };
-        let same_min = (self.min_wall_mm - o.min_wall_mm).abs() < 1e-9;
+        let same_wall = (self.min_wall_mm - o.min_wall_mm).abs() < 1e-9;
+        let same_occlusal = (self.min_occlusal_mm - o.min_occlusal_mm).abs() < 1e-9;
         self.kind == o.kind
             && self.tooth == o.tooth
             && Arc::ptr_eq(&self.crown, &o.crown)
             && same_inner
-            && same_min
+            && same_wall
+            && same_occlusal
             && self.jaw == o.jaw
             && self.antagonist == o.antagonist
             && self.mesial == o.mesial
@@ -190,6 +244,7 @@ pub struct ToothInput {
     pub jaw: Option<MeshId>,
     pub antagonist: Option<MeshId>,
     pub min_wall_mm: f64,
+    pub min_occlusal_mm: f64,
 }
 
 struct ToothJob {
@@ -199,11 +254,26 @@ struct ToothJob {
     prep_region: Vec<u32>,
 }
 
+struct ThicknessRef {
+    inner: Arc<InnerSurface>,
+    query: CrownThicknessQuery,
+    params: CrownParams,
+    scale_max_mm: f64,
+}
+
+enum HoverReference {
+    None,
+    Thickness(Box<ThicknessRef>),
+    SignedSurfaces(Vec<(TriMesh, Bvh)>),
+}
+
 struct ToothOutcome {
     key: ToothKey,
     mesh: Arc<MeshData>,
-    values: Arc<Vec<f64>>,
+    #[cfg(test)]
+    values: Vec<f64>,
     bvh: Arc<Bvh>,
+    reference: HoverReference,
     available: bool,
 }
 
@@ -213,18 +283,23 @@ pub struct HoverReadout {
     pub kind: ColorMapKind,
     pub tooth: Fdi,
     pub pixel: Pos2,
-    /// Interpolated scalar value in millimetres, or `None` when the surface is unmapped.
+    /// Exact 3D scalar value measured at the hovered surface point in millimetres,
+    /// or `None` when no reference surface is available.
     pub value_mm: Option<f64>,
-    pub min_wall_mm: f64,
+    /// Local required minimum thickness at the hovered point (from
+    /// `CrownParams::required_thickness`), in millimetres.
+    pub required_mm: f64,
+    /// Upper bound of the thickness colour scale, in millimetres.
+    pub scale_max_mm: f64,
 }
 
 impl HoverReadout {
-    /// Whether this readout is below the material minimum wall thickness.
+    /// Whether this readout falls below the local required thickness beyond the 1 µm tolerance.
     pub fn below_min(&self) -> bool {
         self.kind == ColorMapKind::Thickness
             && self
                 .value_mm
-                .is_some_and(|v| v <= sanitized_min_wall(self.min_wall_mm))
+                .is_some_and(|v| v < sanitized_min_wall(self.required_mm) - THICKNESS_TOLERANCE_MM)
     }
 
     /// Short text for the floating pill next to the pointer.
@@ -236,12 +311,12 @@ impl HoverReadout {
         };
         match (self.kind, self.value_mm) {
             (ColorMapKind::Thickness, Some(v)) => {
-                let min = sanitized_min_wall(self.min_wall_mm);
-                if v <= min {
+                let req = sanitized_min_wall(self.required_mm);
+                if self.below_min() {
                     format!(
                         "{prefix}Thickness {} mm (< {} mm min)",
                         widgets::fmt_mm(v, 2),
-                        widgets::fmt_mm(min, 2)
+                        widgets::fmt_mm(req, 2)
                     )
                 } else {
                     format!("{prefix}Thickness {} mm", widgets::fmt_mm(v, 2))
@@ -268,17 +343,44 @@ impl HoverReadout {
 fn compute_tooth_map(job: ToothJob) -> Result<ToothOutcome, String> {
     let crown_mesh = &job.key.crown.mesh;
     let n = crown_mesh.positions.len();
-    let (values, available) = match job.key.kind {
+    let params = sanitized_crown_params(job.key.min_occlusal_mm, job.key.min_wall_mm);
+    let scale_max = thickness_scale_max_mm(job.key.min_wall_mm, job.key.min_occlusal_mm);
+    let (values, colors, reference, available) = match job.key.kind {
         ColorMapKind::Thickness => match &job.key.inner {
-            Some(inner) => {
-                let values = crown_thickness_map(&job.key.crown, inner);
-                let available = values.iter().any(|v| v.is_finite());
-                (values, available)
-            }
-            None => (vec![f64::NAN; n], false),
+            Some(inner) => match CrownThicknessQuery::new(&job.key.crown, inner) {
+                Some(query) => {
+                    let measurements = query.vertex_measurements(&job.key.crown, inner, &params);
+                    let values: Vec<f64> = measurements.iter().map(|m| m.thickness).collect();
+                    let colors: Vec<[f32; 4]> = measurements
+                        .iter()
+                        .map(|m| thickness_color_against(m.thickness, m.required, scale_max))
+                        .collect();
+                    let available = values.iter().any(|v| v.is_finite());
+                    let reference = HoverReference::Thickness(Box::new(ThicknessRef {
+                        inner: inner.clone(),
+                        query,
+                        params,
+                        scale_max_mm: scale_max,
+                    }));
+                    (values, colors, reference, available)
+                }
+                None => (
+                    vec![f64::NAN; n],
+                    vec![UNMAPPED_COLOR; n],
+                    HoverReference::None,
+                    false,
+                ),
+            },
+            None => (
+                vec![f64::NAN; n],
+                vec![UNMAPPED_COLOR; n],
+                HoverReference::None,
+                false,
+            ),
         },
         ColorMapKind::Contacts => {
             let mut nearest = vec![f64::NAN; n];
+            let mut surfaces = Vec::new();
             let mut available = false;
             if let Some(jaw) = job.jaw.as_deref()
                 && crown_mesh.bounds().is_some()
@@ -292,23 +394,34 @@ fn compute_tooth_map(job: ToothJob) -> Result<ToothOutcome, String> {
                     crown_mesh,
                 );
                 let all: Vec<u32> = (0..n as u32).collect();
-                for other in [mesial.as_ref(), distal.as_ref()].into_iter().flatten() {
+                for other in [mesial, distal].into_iter().flatten() {
                     available = true;
-                    let bvh = Bvh::build(other);
+                    let bvh = Bvh::build(&other);
                     for (dst, d) in nearest
                         .iter_mut()
-                        .zip(signed_distance_map(crown_mesh, &all, other, &bvh))
+                        .zip(signed_distance_map(crown_mesh, &all, &other, &bvh))
                     {
                         if d.is_finite() && (dst.is_nan() || d < *dst) {
                             *dst = d;
                         }
                     }
+                    surfaces.push((other, bvh));
                 }
             }
-            (nearest, available)
+            let colors = nearest
+                .iter()
+                .map(|&v| color_for(ColorMapKind::Contacts, v, job.key.min_wall_mm))
+                .collect();
+            let reference = if surfaces.is_empty() {
+                HoverReference::None
+            } else {
+                HoverReference::SignedSurfaces(surfaces)
+            };
+            (nearest, colors, reference, available)
         }
         ColorMapKind::Occlusion => {
             let mut values = vec![f64::NAN; n];
+            let mut surfaces = Vec::new();
             let mut available = false;
             if let Some(antagonist) = job.antagonist.as_deref()
                 && let Some(bounds) = crown_mesh.bounds()
@@ -318,21 +431,31 @@ fn compute_tooth_map(job: ToothJob) -> Result<ToothOutcome, String> {
                 let bvh = Bvh::build(&near);
                 let all: Vec<u32> = (0..n as u32).collect();
                 values = signed_distance_map(crown_mesh, &all, &near, &bvh);
+                surfaces.push((near, bvh));
             }
-            (values, available)
+            let colors = values
+                .iter()
+                .map(|&v| color_for(ColorMapKind::Occlusion, v, job.key.min_wall_mm))
+                .collect();
+            let reference = if surfaces.is_empty() {
+                HoverReference::None
+            } else {
+                HoverReference::SignedSurfaces(surfaces)
+            };
+            (values, colors, reference, available)
         }
     };
-    let colors: Vec<[f32; 4]> = values
-        .iter()
-        .map(|&v| color_for(job.key.kind, v, job.key.min_wall_mm))
-        .collect();
+    #[cfg(not(test))]
+    let _ = values;
     let mesh = MeshData::with_colors(crown_mesh, &colors).map_err(|e| e.to_string())?;
     let bvh = Bvh::build(crown_mesh);
     Ok(ToothOutcome {
         key: job.key,
         mesh: Arc::new(mesh),
-        values: Arc::new(values),
+        #[cfg(test)]
+        values,
         bvh: Arc::new(bvh),
+        reference,
         available,
     })
 }
@@ -364,20 +487,6 @@ fn raycast_clipped(
         return None;
     }
     Some((hit, t_offset + hit.t))
-}
-
-fn interpolate_value(values: &[f64], tri: [u32; 3], bary: DVec3) -> Option<f64> {
-    let weights = [bary.x, bary.y, bary.z];
-    let mut sum = 0.0;
-    let mut wsum = 0.0;
-    for (&v, &w) in tri.iter().zip(&weights) {
-        let val = *values.get(v as usize)?;
-        if val.is_finite() {
-            sum += val * w;
-            wsum += w;
-        }
-    }
-    (wsum > 1e-6).then_some(sum / wsum)
 }
 
 type Message = Result<ToothOutcome, ToothKey>;
@@ -542,6 +651,7 @@ impl ColorMaps {
                 crown: input.crown.clone(),
                 inner: input.inner.clone(),
                 min_wall_mm: input.min_wall_mm,
+                min_occlusal_mm: input.min_occlusal_mm,
                 jaw: input.jaw,
                 antagonist: input.antagonist,
                 mesial: input.mesial,
@@ -611,15 +721,14 @@ impl ColorMaps {
         );
     }
 
-    /// Picks the nearest visible mapped crown under `(origin, dir)` and returns its interpolated
-    /// scalar readout in millimetres.
+    /// Picks the nearest visible mapped crown under `(origin, dir)` and evaluates the exact 3D
+    /// distance at `hit.point` against the reference surface's BVH.
     pub fn hover_readout(
         &self,
         pixel: Pos2,
         ray: (DVec3, DVec3),
         clip: Option<ClipPlane>,
         is_visible: impl Fn(Fdi) -> bool,
-        min_wall_mm: f64,
     ) -> Option<HoverReadout> {
         let kind = self.active?;
         let (origin, dir) = ray;
@@ -638,8 +747,38 @@ impl ColorMaps {
             if best.as_ref().is_some_and(|(d, _)| t_dist >= *d) {
                 continue;
             }
-            let tri = mesh.triangles[hit.triangle as usize];
-            let value_mm = interpolate_value(&outcome.values, tri, hit.barycentric);
+            let default_scale =
+                thickness_scale_max_mm(outcome.key.min_wall_mm, outcome.key.min_occlusal_mm);
+            let (value_mm, required_mm, scale_max_mm) = match &outcome.reference {
+                HoverReference::Thickness(t) => match t.query.measure_surface_point(
+                    &outcome.key.crown,
+                    &t.inner,
+                    &t.params,
+                    &hit,
+                ) {
+                    Some(m) => (
+                        m.thickness.is_finite().then_some(m.thickness),
+                        m.required,
+                        t.scale_max_mm,
+                    ),
+                    None => (None, t.params.min_wall, t.scale_max_mm),
+                },
+                HoverReference::SignedSurfaces(surfaces) => {
+                    let mut nearest = f64::NAN;
+                    for (ref_mesh, ref_bvh) in surfaces {
+                        let d = signed_distance_at(hit.point, ref_mesh, ref_bvh);
+                        if d.is_finite() && (nearest.is_nan() || d < nearest) {
+                            nearest = d;
+                        }
+                    }
+                    (
+                        nearest.is_finite().then_some(nearest),
+                        outcome.key.min_wall_mm,
+                        default_scale,
+                    )
+                }
+                HoverReference::None => (None, outcome.key.min_wall_mm, default_scale),
+            };
             best = Some((
                 t_dist,
                 HoverReadout {
@@ -647,7 +786,8 @@ impl ColorMaps {
                     tooth,
                     pixel,
                     value_mm,
-                    min_wall_mm,
+                    required_mm,
+                    scale_max_mm,
                 },
             ));
         }
@@ -688,10 +828,14 @@ pub fn show_legend(
     expert: bool,
     maps: &ColorMaps,
     min_wall_mm: f64,
+    min_occlusal_mm: f64,
 ) -> bool {
     let Some(kind) = maps.active() else {
         return false;
     };
+    let wall = sanitized_min_wall(min_wall_mm);
+    let occlusal = sanitized_min_occlusal(min_occlusal_mm, wall);
+    let has_occlusal_band = (occlusal - wall).abs() > 1e-3;
     let note = maps.status_note();
     let panel = legend_rect(viewport, expert, note.is_some());
     toolbar::floating_panel(ui, panel, ui.scope_id().with("color_map_legend"));
@@ -715,12 +859,21 @@ pub fn show_legend(
                     close = true;
                 }
                 if kind == ColorMapKind::Thickness {
-                    let min = sanitized_min_wall(min_wall_mm);
-                    ui.label(
-                        RichText::new(format!("Min {} mm", widgets::fmt_mm(min, 2)))
-                            .size(SIZE_SMALL - 0.5)
-                            .color(p.danger),
-                    );
+                    let label = if has_occlusal_band {
+                        format!(
+                            "Min {}\u{2013}{} mm",
+                            widgets::fmt_mm(wall.min(occlusal), 1),
+                            widgets::fmt_mm(wall.max(occlusal), 1)
+                        )
+                    } else {
+                        format!("Min {} mm", widgets::fmt_mm(wall, 2))
+                    };
+                    ui.label(RichText::new(label).size(SIZE_SMALL - 0.5).color(p.danger))
+                        .on_hover_text(format!(
+                            "Red marks areas below required thickness (0.08 mm cervical ramp, {} mm wall, {} mm occlusal)",
+                            widgets::fmt_mm(wall, 2),
+                            widgets::fmt_mm(occlusal, 2)
+                        ));
                 }
             });
         });
@@ -729,16 +882,20 @@ pub fn show_legend(
         let steps = 48usize;
         let painter = ui.painter();
         let (lo, hi, tick_val) = match kind {
-            ColorMapKind::Thickness => {
-                let min = sanitized_min_wall(min_wall_mm);
-                (0.0, thickness_max_mm(min), min)
-            }
+            ColorMapKind::Thickness => (0.0, thickness_scale_max_mm(wall, occlusal), wall),
             ColorMapKind::Contacts | ColorMapKind::Occlusion => (MAP_MIN_MM, MAP_MAX_MM, 0.0),
         };
         for i in 0..steps {
             let t = (i as f64 + 0.5) / steps as f64;
             let value = lo + t * (hi - lo);
-            let color = rgba_to_color32(color_for(kind, value, min_wall_mm));
+            let color = match kind {
+                ColorMapKind::Thickness => {
+                    rgba_to_color32(thickness_color_against(value, wall, hi))
+                }
+                ColorMapKind::Contacts | ColorMapKind::Occlusion => {
+                    rgba_to_color32(color_for(kind, value, wall))
+                }
+            };
             let x0 = bar.left() + bar.width() * i as f32 / steps as f32;
             let x1 = bar.left() + bar.width() * (i + 1) as f32 / steps as f32;
             painter.rect_filled(
@@ -756,6 +913,18 @@ pub fn show_legend(
             bar.top() - 1.0..=bar.bottom() + 1.0,
             Stroke::new(1.5, p.text),
         );
+        let occ_tick_x = if kind == ColorMapKind::Thickness && has_occlusal_band {
+            let occ_frac = ((occlusal - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+            let x = bar.left() + bar.width() * occ_frac;
+            painter.vline(
+                x,
+                bar.top() - 1.0..=bar.bottom() + 1.0,
+                Stroke::new(1.5, p.danger),
+            );
+            Some(x)
+        } else {
+            None
+        };
 
         let (ticks, _) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
         let painter = ui.painter();
@@ -763,7 +932,15 @@ pub fn show_legend(
         let (lo_label, mid_label, hi_label, mid_color) = match kind {
             ColorMapKind::Thickness => (
                 "0.0".to_owned(),
-                widgets::fmt_mm(tick_val, 1),
+                if has_occlusal_band {
+                    format!(
+                        "{}\u{2013}{}",
+                        widgets::fmt_mm(wall.min(occlusal), 1),
+                        widgets::fmt_mm(wall.max(occlusal), 1)
+                    )
+                } else {
+                    widgets::fmt_mm(tick_val, 1)
+                },
                 format!("{} mm", widgets::fmt_mm(hi, 1)),
                 p.danger,
             ),
@@ -781,7 +958,8 @@ pub fn show_legend(
             font.clone(),
             p.text_dim,
         );
-        let mid_x = tick_x.clamp(ticks.left() + 26.0, ticks.right() - 48.0);
+        let mid_anchor = occ_tick_x.map_or(tick_x, |x| (tick_x + x) * 0.5);
+        let mid_x = mid_anchor.clamp(ticks.left() + 30.0, ticks.right() - 48.0);
         painter.text(
             pos2(mid_x, ticks.center().y),
             Align2::CENTER_CENTER,
@@ -840,9 +1018,14 @@ pub fn paint_hover_readout(ui: &Ui, viewport: Rect, readout: &HoverReadout, mult
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
-    let dot_color = match readout.value_mm {
-        Some(v) => rgba_to_color32(color_for(readout.kind, v, readout.min_wall_mm)),
-        None => rgba_to_color32(UNMAPPED_COLOR),
+    let dot_color = match (readout.kind, readout.value_mm) {
+        (ColorMapKind::Thickness, Some(v)) => rgba_to_color32(thickness_color_against(
+            v,
+            readout.required_mm,
+            readout.scale_max_mm,
+        )),
+        (_, Some(v)) => rgba_to_color32(color_for(readout.kind, v, readout.required_mm)),
+        (_, None) => rgba_to_color32(UNMAPPED_COLOR),
     };
     let dot_center = pos2(pill.left() + pad_x + swatch * 0.5, pill.center().y);
     painter.circle_filled(dot_center, swatch * 0.5, dot_color);
@@ -939,19 +1122,91 @@ mod tests {
         }
     }
 
+    fn is_red_rgba8(c: [u8; 4]) -> bool {
+        c[0] > 175 && c[1] < 65 && c[2] < 65 && c[3] == 255
+    }
+
+    fn is_non_red_rgba8(c: [u8; 4]) -> bool {
+        (c[1] > c[0] || c[2] > c[0]) && c[3] == 255
+    }
+
+    fn transform_mesh(mut mesh: TriMesh, rot: glam::DQuat, shift: DVec3) -> TriMesh {
+        for p in &mut mesh.positions {
+            *p = rot * *p + shift;
+        }
+        mesh
+    }
+
+    /// Open hemisphere (`z >= 0`) of `radius`, with vertical walls at the equator.
+    fn open_hemisphere(radius: f64, segments: u32, rings: u32) -> TriMesh {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        let mut positions = vec![DVec3::Z * radius];
+        for ring in 1..=rings {
+            let theta = FRAC_PI_2 * ring as f64 / rings as f64;
+            for s in 0..segments {
+                let phi = TAU * s as f64 / segments as f64;
+                positions.push(
+                    DVec3::new(
+                        theta.sin() * phi.cos(),
+                        theta.sin() * phi.sin(),
+                        theta.cos(),
+                    ) * radius,
+                );
+            }
+        }
+        let ring_v = |ring: u32, s: u32| 1 + (ring - 1) * segments + s % segments;
+        let mut triangles = Vec::new();
+        for s in 0..segments {
+            triangles.push([0, ring_v(1, s), ring_v(1, s + 1)]);
+        }
+        for ring in 1..rings {
+            for s in 0..segments {
+                let (a, b) = (ring_v(ring, s), ring_v(ring, s + 1));
+                let (c, d) = (ring_v(ring + 1, s), ring_v(ring + 1, s + 1));
+                triangles.push([a, c, d]);
+                triangles.push([a, d, b]);
+            }
+        }
+        TriMesh::new(positions, triangles)
+    }
+
+    fn install_outcome(maps: &mut ColorMaps, outcome: ToothOutcome) {
+        let tooth = outcome.key.tooth;
+        let kind = outcome.key.kind;
+        maps.set_active(Some(kind));
+        maps.wanted.insert(tooth, outcome.key.clone());
+        maps.cached.insert((tooth, kind), outcome);
+    }
+
     #[test]
-    fn hover_readout_interpolates_barycentrically_and_respects_visibility_and_clip() {
+    fn hover_readout_measures_surface_point_and_respects_visibility_and_clip() {
         let tooth = fdi(36);
-        let mesh = TriMesh::new(
+        // Sloped triangle over a horizontal inner plane z = 0: height at (x, y) is 0.4 + 0.2*x + 0.4*y.
+        let inner_mesh = TriMesh::new(
             vec![
-                DVec3::new(0.0, 0.0, 0.0),
-                DVec3::new(2.0, 0.0, 0.0),
-                DVec3::new(0.0, 2.0, 0.0),
+                DVec3::new(-2.0, -2.0, 0.0),
+                DVec3::new(4.0, -2.0, 0.0),
+                DVec3::new(4.0, 4.0, 0.0),
+                DVec3::new(-2.0, 4.0, 0.0),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let inner = Arc::new(InnerSurface {
+            mesh: inner_mesh,
+            boundary: vec![],
+            target_gaps: vec![],
+            axis: DVec3::Z,
+        });
+        let outer_mesh = TriMesh::new(
+            vec![
+                DVec3::new(0.0, 0.0, 0.4),
+                DVec3::new(2.0, 0.0, 0.8),
+                DVec3::new(0.0, 2.0, 1.2),
             ],
             vec![[0, 1, 2]],
         );
         let crown = Arc::new(Crown {
-            mesh: mesh.clone(),
+            mesh: outer_mesh,
             margin_vertices: vec![],
             report: CrownReport {
                 min_thickness: 0.4,
@@ -959,37 +1214,32 @@ mod tests {
                 max_thickening: 0.0,
             },
         });
-        let key = ToothKey {
-            kind: ColorMapKind::Thickness,
-            tooth,
-            crown: crown.clone(),
-            inner: None,
-            min_wall_mm: 0.5,
+        let outcome = compute_tooth_map(ToothJob {
+            key: ToothKey {
+                kind: ColorMapKind::Thickness,
+                tooth,
+                crown,
+                inner: Some(inner),
+                min_wall_mm: 0.5,
+                min_occlusal_mm: 0.5,
+                jaw: None,
+                antagonist: None,
+                mesial: DVec3::X,
+                margin: vec![],
+                axis: DVec3::Z,
+            },
             jaw: None,
             antagonist: None,
-            mesial: DVec3::X,
-            margin: vec![],
-            axis: DVec3::Z,
-        };
-        let values = vec![0.4, 0.8, 1.2];
-        let outcome = ToothOutcome {
-            key: key.clone(),
-            mesh: Arc::new(MeshData::from_mesh(&mesh)),
-            values: Arc::new(values),
-            bvh: Arc::new(Bvh::build(&mesh)),
-            available: true,
-        };
+            prep_region: vec![],
+        })
+        .unwrap();
         let mut maps = ColorMaps::new(None);
-        maps.set_active(Some(ColorMapKind::Thickness));
-        maps.wanted.insert(tooth, key);
-        maps.cached
-            .insert((tooth, ColorMapKind::Thickness), outcome);
+        install_outcome(&mut maps, outcome);
 
-        // Ray straight down through (0.5, 0.5, 0.0): barycentric (0.5, 0.25, 0.25).
-        // Expected value: 0.5*0.4 + 0.25*0.8 + 0.25*1.2 = 0.70 mm.
+        // Ray straight down through (0.5, 0.5): hits (0.5, 0.5, 0.70), exact distance 0.70 mm to z = 0.
         let ray = (DVec3::new(0.5, 0.5, 5.0), -DVec3::Z);
         let hit = maps
-            .hover_readout(pos2(100.0, 100.0), ray, None, |_| true, 0.5)
+            .hover_readout(pos2(100.0, 100.0), ray, None, |_| true)
             .expect("hits crown triangle");
         assert_eq!(hit.tooth, tooth);
         assert!((hit.value_mm.unwrap() - 0.70).abs() < 1e-6);
@@ -998,7 +1248,7 @@ mod tests {
 
         // Hidden tooth is ignored.
         assert!(
-            maps.hover_readout(pos2(100.0, 100.0), ray, None, |_| false, 0.5)
+            maps.hover_readout(pos2(100.0, 100.0), ray, None, |_| false)
                 .is_none()
         );
 
@@ -1008,17 +1258,561 @@ mod tests {
             normal: glam::Vec3::Z,
         });
         assert!(
-            maps.hover_readout(pos2(100.0, 100.0), ray, clip, |_| true, 0.5)
+            maps.hover_readout(pos2(100.0, 100.0), ray, clip, |_| true)
                 .is_none()
         );
 
-        // Near corner 0 (value 0.40 <= 0.50 min) flags below_min.
+        // Near corner 0: hits (0.05, 0.05, 0.43), below 0.50 mm min.
         let thin_ray = (DVec3::new(0.05, 0.05, 5.0), -DVec3::Z);
         let thin = maps
-            .hover_readout(pos2(100.0, 100.0), thin_ray, None, |_| true, 0.5)
+            .hover_readout(pos2(100.0, 100.0), thin_ray, None, |_| true)
             .unwrap();
+        assert!((thin.value_mm.unwrap() - 0.43).abs() < 1e-6);
         assert!(thin.below_min());
         assert!(thin.pill_text(false).contains("min"));
+    }
+
+    #[test]
+    fn hover_readout_measures_true_distance_at_centroids_and_edge_midpoints_on_coarse_mesh() {
+        let tooth = fdi(36);
+        let rot = glam::DQuat::from_euler(glam::EulerRot::XYZ, 0.73, -0.51, 1.12);
+        let shift = DVec3::new(9.5, -6.2, 4.1);
+        let r_in = 4.0;
+        let nominal = 0.80;
+        let inner_mesh = transform_mesh(TriMesh::uv_sphere(r_in, 96, 48), rot, shift);
+        // Coarse 24 x 12 outer sphere: flat face centroids sit ~0.073 mm closer to the inner sphere
+        // than the vertex average (~0.80 mm), exposing any vertex-blended hover readout.
+        let outer_mesh = transform_mesh(TriMesh::uv_sphere(r_in + nominal, 24, 12), rot, shift);
+        let inner_bvh = Bvh::build(&inner_mesh);
+        let inner = Arc::new(InnerSurface {
+            mesh: inner_mesh.clone(),
+            boundary: vec![],
+            target_gaps: vec![],
+            axis: rot * DVec3::Z,
+        });
+        let crown = Arc::new(Crown {
+            mesh: outer_mesh.clone(),
+            margin_vertices: vec![],
+            report: CrownReport {
+                min_thickness: nominal,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+        let outcome = compute_tooth_map(ToothJob {
+            key: ToothKey {
+                kind: ColorMapKind::Thickness,
+                tooth,
+                crown: crown.clone(),
+                inner: Some(inner),
+                min_wall_mm: 0.5,
+                min_occlusal_mm: 0.7,
+                jaw: None,
+                antagonist: None,
+                mesial: rot * DVec3::X,
+                margin: vec![],
+                axis: rot * DVec3::Z,
+            },
+            jaw: None,
+            antagonist: None,
+            prep_region: vec![],
+        })
+        .unwrap();
+        let vertex_values = outcome.values.clone();
+        let mut maps = ColorMaps::new(None);
+        install_outcome(&mut maps, outcome);
+
+        let mut max_analytical_err = 0.0_f64;
+        let mut max_blend_bias = 0.0_f64;
+        let mut checked = 0usize;
+        for tri in outer_mesh.triangles.iter().step_by(5) {
+            let p = tri.map(|v| outer_mesh.positions[v as usize]);
+            let vv = tri.map(|v| vertex_values[v as usize]);
+            let samples = [
+                ((p[0] + p[1]) * 0.5, (vv[0] + vv[1]) * 0.5),
+                ((p[1] + p[2]) * 0.5, (vv[1] + vv[2]) * 0.5),
+                ((p[2] + p[0]) * 0.5, (vv[2] + vv[0]) * 0.5),
+                ((p[0] + p[1] + p[2]) / 3.0, (vv[0] + vv[1] + vv[2]) / 3.0),
+            ];
+            for (pt, blended) in samples {
+                let outward = (pt - shift).normalize();
+                let ray = (pt + outward * 6.0, -outward);
+                let hit = maps
+                    .hover_readout(pos2(50.0, 50.0), ray, None, |_| true)
+                    .expect("ray hits coarse outer triangle");
+                let measured = hit.value_mm.expect("finite thickness");
+                let exact_bvh = inner_bvh.closest_point(&inner_mesh, pt).unwrap().distance;
+                let analytical = (pt - shift).length() - r_in;
+                assert!(
+                    (measured - exact_bvh).abs() < 1e-6,
+                    "hover {measured:.6} != exact BVH {exact_bvh:.6}"
+                );
+                max_analytical_err = max_analytical_err.max((measured - analytical).abs());
+                max_blend_bias = max_blend_bias.max(blended - measured);
+                checked += 1;
+            }
+        }
+        assert!(checked > 100);
+        assert!(
+            max_analytical_err < 0.01,
+            "coarse hover max analytical error {max_analytical_err:.5} mm exceeded 0.01 mm"
+        );
+        assert!(
+            max_blend_bias > 0.05,
+            "expected coarse centroid vertex blend to overestimate by > 0.05 mm, got {max_blend_bias:.4}"
+        );
+
+        // Also check Occlusion hover at centroids and edge midpoints against a curved antagonist
+        // sphere (non-linear distance field inside coarse triangles).
+        let unshifted_outer = TriMesh::uv_sphere(4.8, 24, 12);
+        let unshifted_crown = Arc::new(Crown {
+            mesh: unshifted_outer.clone(),
+            margin_vertices: vec![],
+            report: CrownReport {
+                min_thickness: nominal,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+        let ant_center = DVec3::new(0.0, 0.0, 8.0);
+        let ant_mesh = transform_mesh(
+            TriMesh::uv_sphere(3.0, 64, 32),
+            glam::DQuat::IDENTITY,
+            ant_center,
+        );
+        let ant_bvh = Bvh::build(&ant_mesh);
+        let occ_out = compute_tooth_map(ToothJob {
+            key: ToothKey {
+                kind: ColorMapKind::Occlusion,
+                tooth,
+                crown: unshifted_crown.clone(),
+                inner: None,
+                min_wall_mm: 0.5,
+                min_occlusal_mm: 0.7,
+                jaw: None,
+                antagonist: Some(MeshId(2)),
+                mesial: DVec3::X,
+                margin: vec![],
+                axis: DVec3::Z,
+            },
+            jaw: None,
+            antagonist: Some(Arc::new(ant_mesh.clone())),
+            prep_region: vec![],
+        })
+        .unwrap();
+        let mut occ_maps = ColorMaps::new(None);
+        install_outcome(&mut occ_maps, occ_out);
+        for tri in unshifted_outer.triangles.iter().filter(|t| {
+            t.iter()
+                .all(|&v| unshifted_outer.positions[v as usize].z > 3.0)
+        }) {
+            let p = tri.map(|v| unshifted_outer.positions[v as usize]);
+            for pt in [(p[0] + p[1]) * 0.5, (p[0] + p[1] + p[2]) / 3.0] {
+                let outward = pt.normalize();
+                let hit = occ_maps
+                    .hover_readout(
+                        pos2(50.0, 50.0),
+                        (pt + outward * 6.0, -outward),
+                        None,
+                        |_| true,
+                    )
+                    .unwrap();
+                let expected = signed_distance_at(pt, &ant_mesh, &ant_bvh);
+                assert!(
+                    (hit.value_mm.unwrap() - expected).abs() < 1e-6,
+                    "occlusion hover {} != exact {}",
+                    hit.value_mm.unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thickness_map_and_hover_are_accurate_on_noisy_steep_shell() {
+        let tooth = fdi(36);
+        let rot = glam::DQuat::from_euler(glam::EulerRot::XYZ, -0.62, 0.84, -0.35);
+        let shift = DVec3::new(-3.4, 7.2, 1.9);
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_noise = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = (seed >> 11) as f64 / (1u64 << 53) as f64;
+            (u * 2.0 - 1.0) * 0.03
+        };
+        let mut inner_mesh = open_hemisphere(4.0, 48, 16);
+        for p in &mut inner_mesh.positions {
+            let dir = p.normalize();
+            *p += dir * next_noise();
+        }
+        let mut outer_mesh = open_hemisphere(4.8, 24, 12);
+        for p in &mut outer_mesh.positions {
+            let dir = p.normalize();
+            *p += dir * next_noise();
+        }
+        let inner_mesh = transform_mesh(inner_mesh, rot, shift);
+        let outer_mesh = transform_mesh(outer_mesh, rot, shift);
+        let inner_bvh = Bvh::build(&inner_mesh);
+        let inner = Arc::new(InnerSurface {
+            mesh: inner_mesh.clone(),
+            boundary: vec![],
+            target_gaps: vec![],
+            axis: rot * DVec3::Z,
+        });
+        let crown = Arc::new(Crown {
+            mesh: outer_mesh.clone(),
+            margin_vertices: vec![],
+            report: CrownReport {
+                min_thickness: 0.7,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+        let outcome = compute_tooth_map(ToothJob {
+            key: ToothKey {
+                kind: ColorMapKind::Thickness,
+                tooth,
+                crown,
+                inner: Some(inner),
+                min_wall_mm: 0.5,
+                min_occlusal_mm: 0.7,
+                jaw: None,
+                antagonist: None,
+                mesial: rot * DVec3::X,
+                margin: vec![],
+                axis: rot * DVec3::Z,
+            },
+            jaw: None,
+            antagonist: None,
+            prep_region: vec![],
+        })
+        .unwrap();
+        for (&p, &v) in outer_mesh.positions.iter().zip(&outcome.values) {
+            let exact = inner_bvh.closest_point(&inner_mesh, p).unwrap().distance;
+            assert!((v - exact).abs() < 1e-9);
+        }
+        let mut maps = ColorMaps::new(None);
+        install_outcome(&mut maps, outcome);
+        let outer_bvh = Bvh::build(&outer_mesh);
+        for tri in outer_mesh.triangles.iter().step_by(4) {
+            let p = tri.map(|v| outer_mesh.positions[v as usize]);
+            let centroid = (p[0] + p[1] + p[2]) / 3.0;
+            // Nudge edge midpoints 1e-5 toward the face centroid so rays aimed at open equator
+            // boundary edges cannot slip past the open silhouette by a floating-point ULP.
+            for pt in [
+                ((p[0] + p[1]) * 0.5).lerp(centroid, 1e-5),
+                ((p[1] + p[2]) * 0.5).lerp(centroid, 1e-5),
+                ((p[2] + p[0]) * 0.5).lerp(centroid, 1e-5),
+                centroid,
+            ] {
+                let outward = (pt - shift).normalize();
+                let ray = (pt + outward * 6.0, -outward);
+                let ray_hit = outer_bvh.raycast(&outer_mesh, ray.0, ray.1).unwrap();
+                assert!(
+                    ray_hit.point.distance(pt) < 1e-6,
+                    "ray missed target point by {}",
+                    ray_hit.point.distance(pt)
+                );
+                let hit = maps
+                    .hover_readout(pos2(80.0, 80.0), ray, None, |_| true)
+                    .expect("hits noisy steep hemisphere");
+                let exact = inner_bvh.closest_point(&inner_mesh, pt).unwrap().distance;
+                assert!(
+                    (hit.value_mm.unwrap() - exact).abs() < 1e-6,
+                    "noisy hover {} != exact {exact}",
+                    hit.value_mm.unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hover_readout_uses_axis_ray_sign_rule_on_penetrated_built_crown() {
+        use dentcraft_design::synthetic::{ToothParams, crown_template, prepared_tooth};
+        use dentcraft_design::{InnerSurfaceParams, auto_placement, build_crown, inner_surface};
+
+        let tooth = fdi(36);
+        let die = prepared_tooth(&ToothParams {
+            segments: 96,
+            wall_steps: 20,
+            ..Default::default()
+        })
+        .unwrap();
+        let inner = Arc::new(
+            inner_surface(
+                &die.mesh,
+                &die.region,
+                &die.margin,
+                die.axis,
+                &InnerSurfaceParams {
+                    grid_step: 0.08,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let (template, cervical) = crown_template(4.0, 5.5, 48, 16).unwrap();
+        let params = CrownParams::new(0.7, 0.5);
+        let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        let mut crown = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
+
+        // First verify hovering the intaglio face of the valid crown from below reports positive
+        // thickness (not 0 mm against itself).
+        let valid_out = compute_tooth_map(ToothJob {
+            key: ToothKey {
+                kind: ColorMapKind::Thickness,
+                tooth,
+                crown: Arc::new(crown.clone()),
+                inner: Some(inner.clone()),
+                min_wall_mm: params.min_wall,
+                min_occlusal_mm: params.min_occlusal,
+                jaw: None,
+                antagonist: None,
+                mesial: DVec3::X,
+                margin: die.margin.clone(),
+                axis: die.axis,
+            },
+            jaw: None,
+            antagonist: None,
+            prep_region: vec![],
+        })
+        .unwrap();
+        let mut valid_maps = ColorMaps::new(None);
+        install_outcome(&mut valid_maps, valid_out);
+        let inner_top = inner
+            .mesh
+            .positions
+            .iter()
+            .map(|p| p.z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let intaglio_hit = valid_maps
+            .hover_readout(
+                pos2(60.0, 60.0),
+                (DVec3::new(0.0, 0.0, inner_top - 2.0), DVec3::Z),
+                None,
+                |_| true,
+            )
+            .expect("hits intaglio face");
+        assert!(
+            intaglio_hit.value_mm.unwrap() >= params.min_occlusal - 0.01,
+            "intaglio hover should report full occlusal thickness, got {:?}",
+            intaglio_hit.value_mm
+        );
+
+        // Push the top outer vertex inside the die so an outer face penetrates below inner.mesh.
+        let offset = inner.mesh.positions.len();
+        let (top_local, _) = crown.mesh.positions[offset..]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.z.total_cmp(&b.1.z))
+            .unwrap();
+        let top_v = (offset + top_local) as u32;
+        crown.mesh.positions[top_v as usize].z = inner_top - 0.5;
+        let top_p = crown.mesh.positions[top_v as usize];
+        // Pick an outer triangle incident to the sunken vertex and aim near the sunken corner.
+        let sunken_tri = crown
+            .mesh
+            .triangles
+            .iter()
+            .find(|t| t.contains(&top_v) && t.iter().all(|&v| v as usize >= offset))
+            .copied()
+            .unwrap();
+        let other = sunken_tri
+            .iter()
+            .filter(|&&v| v != top_v)
+            .map(|&v| crown.mesh.positions[v as usize])
+            .fold(DVec3::ZERO, |a, b| a + b)
+            * 0.5;
+        let target = top_p.lerp(other, 0.05);
+
+        let pen_out = compute_tooth_map(ToothJob {
+            key: ToothKey {
+                kind: ColorMapKind::Thickness,
+                tooth,
+                crown: Arc::new(crown),
+                inner: Some(inner),
+                min_wall_mm: params.min_wall,
+                min_occlusal_mm: params.min_occlusal,
+                jaw: None,
+                antagonist: None,
+                mesial: DVec3::X,
+                margin: die.margin,
+                axis: die.axis,
+            },
+            jaw: None,
+            antagonist: None,
+            prep_region: vec![],
+        })
+        .unwrap();
+        let mut pen_maps = ColorMaps::new(None);
+        install_outcome(&mut pen_maps, pen_out);
+        let pen_hit = pen_maps
+            .hover_readout(
+                pos2(60.0, 60.0),
+                (DVec3::new(target.x, target.y, inner_top - 2.0), DVec3::Z),
+                None,
+                |_| true,
+            )
+            .expect("hits sunken outer triangle");
+        assert!(
+            pen_hit.value_mm.unwrap() < 0.0,
+            "penetrated outer hover must be negative, got {:?}",
+            pen_hit.value_mm
+        );
+        assert!(pen_hit.below_min());
+    }
+
+    #[test]
+    fn thickness_map_colors_against_required_thickness_cervical_wall_and_occlusal() {
+        use dentcraft_design::synthetic::{ToothParams, crown_template, prepared_tooth};
+        use dentcraft_design::{InnerSurfaceParams, auto_placement, build_crown, inner_surface};
+
+        let tooth = fdi(36);
+        let die = prepared_tooth(&ToothParams {
+            segments: 96,
+            wall_steps: 20,
+            ..Default::default()
+        })
+        .unwrap();
+        let inner = Arc::new(
+            inner_surface(
+                &die.mesh,
+                &die.region,
+                &die.margin,
+                die.axis,
+                &InnerSurfaceParams {
+                    grid_step: 0.08,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let (template, cervical) = crown_template(4.0, 5.5, 48, 16).unwrap();
+        // 3Y zirconia: 0.5 mm wall, 0.7 mm occlusal, 0.08 mm cervical ramp.
+        let params = CrownParams::new(0.7, 0.5);
+        let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        let crown =
+            Arc::new(build_crown(&inner, &template, &cervical, placement, &params).unwrap());
+        let built_out = compute_tooth_map(ToothJob {
+            key: ToothKey {
+                kind: ColorMapKind::Thickness,
+                tooth,
+                crown,
+                inner: Some(inner.clone()),
+                min_wall_mm: params.min_wall,
+                min_occlusal_mm: params.min_occlusal,
+                jaw: None,
+                antagonist: None,
+                mesial: DVec3::X,
+                margin: die.margin,
+                axis: die.axis,
+            },
+            jaw: None,
+            antagonist: None,
+            prep_region: vec![],
+        })
+        .unwrap();
+        let offset = inner.mesh.positions.len();
+        let colors = built_out.mesh.colors.as_ref().unwrap();
+        // Valid built crown has NO red cervical ring (or any red vertex on the outer cap).
+        let red_outer: Vec<usize> = (offset..colors.len())
+            .filter(|&i| is_red_rgba8(colors[i]))
+            .collect();
+        assert!(
+            red_outer.is_empty(),
+            "valid crown should have no red outer vertices, found {}",
+            red_outer.len()
+        );
+        // Confirm cervical vertices thinner than min_wall (0.5 mm) exist and were drawn non-red.
+        let cervical_thin_but_valid = (offset..built_out.values.len())
+            .filter(|&i| built_out.values[i] < 0.40 && is_non_red_rgba8(colors[i]))
+            .count();
+        assert!(
+            cervical_thin_but_valid > 0,
+            "expected valid cervical ramp vertices (< 0.40 mm) coloured non-red"
+        );
+
+        // 3Y zirconia shell of uniform 0.60 mm thickness: above 0.50 mm wall minimum, below 0.70 mm
+        // occlusal minimum. Occlusal vertices must be red; lateral wall vertices must be non-red.
+        let shell_inner = Arc::new(InnerSurface {
+            mesh: open_hemisphere(4.0, 64, 24),
+            boundary: vec![],
+            target_gaps: vec![],
+            axis: DVec3::Z,
+        });
+        let shell_outer = open_hemisphere(4.6, 48, 16);
+        let shell_crown = Arc::new(Crown {
+            mesh: shell_outer.clone(),
+            margin_vertices: vec![],
+            report: CrownReport {
+                min_thickness: 0.60,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+        let shell_out = compute_tooth_map(ToothJob {
+            key: ToothKey {
+                kind: ColorMapKind::Thickness,
+                tooth,
+                crown: shell_crown,
+                inner: Some(shell_inner),
+                min_wall_mm: 0.5,
+                min_occlusal_mm: 0.7,
+                jaw: None,
+                antagonist: None,
+                mesial: DVec3::X,
+                margin: vec![],
+                axis: DVec3::Z,
+            },
+            jaw: None,
+            antagonist: None,
+            prep_region: vec![],
+        })
+        .unwrap();
+        let shell_colors = shell_out.mesh.colors.as_ref().unwrap();
+        // Pole (index 0, normal +Z): 0.60 mm < 0.70 mm occlusal min -> red.
+        assert!(
+            is_red_rgba8(shell_colors[0]),
+            "0.60 mm occlusal vertex should be red for 0.70 mm occlusal min, got {:?}",
+            shell_colors[0]
+        );
+        // Equator vertices (z ~ 0, normal horizontal): 0.60 mm > 0.50 mm wall min -> non-red.
+        let wall_idx = shell_outer
+            .positions
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.z.total_cmp(&b.1.z))
+            .unwrap()
+            .0;
+        assert!(
+            is_non_red_rgba8(shell_colors[wall_idx]),
+            "0.60 mm axial wall vertex should be non-red for 0.50 mm wall min, got {:?}",
+            shell_colors[wall_idx]
+        );
+
+        let mut shell_maps = ColorMaps::new(None);
+        install_outcome(&mut shell_maps, shell_out);
+        let occ_hover = shell_maps
+            .hover_readout(
+                pos2(40.0, 40.0),
+                (DVec3::new(0.05, 0.05, 8.0), -DVec3::Z),
+                None,
+                |_| true,
+            )
+            .unwrap();
+        assert!(occ_hover.below_min());
+        assert!(occ_hover.pill_text(false).contains("0.70 mm min"));
+
+        let wall_hover = shell_maps
+            .hover_readout(
+                pos2(40.0, 40.0),
+                (DVec3::new(8.0, 0.05, 0.15), -DVec3::X),
+                None,
+                |_| true,
+            )
+            .unwrap();
+        assert!(!wall_hover.below_min());
     }
 
     #[test]
@@ -1049,6 +1843,7 @@ mod tests {
                 crown: crown.clone(),
                 inner: Some(inner),
                 min_wall_mm: 0.5,
+                min_occlusal_mm: 0.7,
                 jaw: None,
                 antagonist: None,
                 mesial: DVec3::X,
@@ -1086,6 +1881,7 @@ mod tests {
                 crown: crown.clone(),
                 inner: None,
                 min_wall_mm: 0.5,
+                min_occlusal_mm: 0.7,
                 jaw: None,
                 antagonist: Some(MeshId(2)),
                 mesial: DVec3::X,
@@ -1118,6 +1914,7 @@ mod tests {
                 crown,
                 inner: None,
                 min_wall_mm: 0.5,
+                min_occlusal_mm: 0.7,
                 jaw: Some(MeshId(1)),
                 antagonist: None,
                 mesial: DVec3::X,

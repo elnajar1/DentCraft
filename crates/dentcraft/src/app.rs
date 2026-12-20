@@ -2086,6 +2086,7 @@ impl DentCraftApp {
 
     fn update_color_maps(&mut self, allowed: bool) {
         let min_wall_mm = self.case.material.min_wall_thickness;
+        let min_occlusal_mm = self.case.material.min_occlusal_thickness;
         let inputs: Vec<ToothInput> = if allowed && self.color_maps.active().is_some() {
             self.case
                 .units
@@ -2126,6 +2127,7 @@ impl DentCraftApp {
                         jaw,
                         antagonist,
                         min_wall_mm,
+                        min_occlusal_mm,
                     })
                 })
                 .collect()
@@ -2991,17 +2993,11 @@ impl DentCraftApp {
             let tool_tooth = self
                 .tooth
                 .filter(|_| matches!(self.tools.active_name(), Some(ANATOMY | CONTACTS)));
-            self.color_maps.hover_readout(
-                pixel,
-                ray,
-                clip,
-                |t| {
-                    tool_tooth == Some(t)
-                        || (self.design_objects.shown(PartKind::Crown, t)
-                            && hidden_arch != Some(t.arch()))
-                },
-                self.case.material.min_wall_thickness,
-            )
+            self.color_maps.hover_readout(pixel, ray, clip, |t| {
+                tool_tooth == Some(t)
+                    || (self.design_objects.shown(PartKind::Crown, t)
+                        && hidden_arch != Some(t.arch()))
+            })
         } else {
             None
         };
@@ -3133,6 +3129,7 @@ impl DentCraftApp {
                 self.expert_mode,
                 &self.color_maps,
                 self.case.material.min_wall_thickness,
+                self.case.material.min_occlusal_thickness,
             )
         {
             self.color_maps.set_active(None);

@@ -502,8 +502,9 @@ impl InnerStep {
     /// What the step panel shows for `tooth`.
     pub fn card(&self, design: &Design, material: &Material, tooth: Fdi) -> InnerCard {
         let stored = design.teeth.get(&tooth);
-        let overrides = stored.map(|t| t.inner_surface).unwrap_or_default();
-        let params = resolve(material, &overrides);
+        let default_overrides = InnerSurfaceOverrides::default();
+        let overrides = stored.map_or(&default_overrides, |t| &t.inner_surface);
+        let params = resolve(material, overrides);
         let current = self.wanted.as_ref().is_some_and(|k| k.tooth == tooth);
         InnerCard {
             tooth,
@@ -511,7 +512,7 @@ impl InnerStep {
             has_axis: stored.is_some_and(|t| t.insertion_axis.is_some()),
             values: InnerParam::ALL.map(|p| p.get(&params)),
             ranges: InnerParam::ALL.map(|p| p.range_for(material)),
-            param_overridden: InnerParam::ALL.map(|p| p.is_overridden(&overrides)),
+            param_overridden: InnerParam::ALL.map(|p| p.is_overridden(overrides)),
             overridden: !overrides.is_empty(),
             section: self.section,
             busy: (current && self.busy()).then_some("Computing inner surface…"),
@@ -695,8 +696,8 @@ mod tests {
         let over = InnerSurfaceOverrides {
             cement_gap: Some(0.07),
             seal_gap: Some(0.01),
-            seal_width: None,
             transition_width: Some(1.2),
+            ..InnerSurfaceOverrides::default()
         };
         let p = resolve(&material, &over);
         assert_eq!(

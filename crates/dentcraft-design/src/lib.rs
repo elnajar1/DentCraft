@@ -23,7 +23,8 @@ pub use axis::{
     best_insertion_axis_with_params, undercut_map, undercut_map_with_params,
 };
 pub use contacts::{
-    AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, adapt_to_neighbours, signed_distance_map,
+    AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, adapt_to_neighbours, signed_distance_at,
+    signed_distance_map,
 };
 pub use crown::contacts;
 pub use crown::{
@@ -33,7 +34,10 @@ pub use crown::{
 pub use error::DesignError;
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
-pub use thickness::{crown_thickness_map, wall_thickness_map};
+pub use thickness::{
+    CrownThicknessQuery, THICKNESS_TOLERANCE_MM, ThicknessMeasurement, ThicknessSample,
+    crown_thickness_map, signed_wall_thickness_at, wall_thickness_map,
+};
 
 pub mod margin;
 pub mod orient;
