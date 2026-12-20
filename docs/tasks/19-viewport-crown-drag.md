@@ -1,0 +1,3 @@
+# Tools G4a/G4c: move, rotate and scale the crown directly in the viewport
+
+In the Anatomy step, let the user drag the crown: plain drag moves on the view plane, Ctrl+drag rotates around the insertion axis, Shift+drag scales uniformly, Ctrl+Shift+drag scales along the drag direction; arrow keys nudge 0.05 mm. Add a 'keep minimum thickness' option (on by default): after each change the outer surface is pushed out wherever it comes closer to the inner surface than the material minimum (`Material` in dentcraft-case). Math in `dentcraft-design` with unit tests (transform composition; min-thickness push leaves no sample below the minimum).

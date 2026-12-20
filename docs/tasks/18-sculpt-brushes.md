@@ -1,0 +1,3 @@
+# Tools G5a/G5c: sculpt brushes a technician expects
+
+The owner finds DentCraft has too few tools. In the sculpt/free-form step (find it in `crates/dentcraft/src/`; if there is none, add one after Anatomy), provide brushes: add, remove (Shift), smooth, flatten, grab (drag surface), crease, with size and strength sliders and a falloff curve; the margin band and the inner surface are always held fixed; a 'protect selected area' toggle (on by default) masks painted regions; undo/redo per stroke. Geometry in `dentcraft-design` (pure functions on a mesh + stroke samples, unit-tested: add raises a flat patch by roughly strength x falloff; smooth reduces curvature; margin vertices never move). Keep the existing styling and keyboard conventions; show shortcuts in tooltips.

@@ -1,0 +1,3 @@
+# Tools G1a/G1b/G1c: precise margin editing
+
+In the Margin step add: (a) a small 2D section bubble near the pointer showing the scan profile across the margin under the cursor, with the current margin point marked; (b) after a detection, each extra click adds a guide point and re-runs detection through all guide points; (c) a magnetic trace mode that snaps each traced segment to the strongest curvature ridge nearby (Ctrl suspends snapping); (d) drag an existing margin point along the surface. Pure geometry (section profile, ridge snapping) in `dentcraft-design`/`dentcraft-mesh` with unit tests on a synthetic prepared tooth (snapped points land within 0.05 mm of the true shoulder edge).

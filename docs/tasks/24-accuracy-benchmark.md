@@ -1,0 +1,3 @@
+# Accuracy: measure how close DentCraft crowns are to reference crowns
+
+The owner finds results inaccurate. Build an accuracy benchmark in `dentcraft-cli`: `dentcraft-cli compare <ours.stl> <reference.stl> [--margin <points>]` aligns the two meshes (ICP on the inner surface and margin region), then reports in mm: mean and max surface deviation, margin line deviation, inner-surface (cement gap) deviation, occlusal deviation, min wall thickness of each, and writes a coloured deviation PLY. Unit tests on synthetic meshes with a known offset/rotation (recovered within 0.01 mm / 0.1 degrees). Document in `docs/accuracy.md` how to run it on the owner's local reference set (paths are local only; never commit scans).
