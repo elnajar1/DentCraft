@@ -64,8 +64,8 @@ enum Command {
         #[command(subcommand)]
         command: LibraryCommand,
     },
-    /// Export one or many ready cases (.dentcraft) into one ZIP with per-unit/bridge STLs and
-    /// open JSON sidecars.
+    /// Export one or many ready cases (.dentcraft) into one ZIP with per-unit STLs and open JSON
+    /// sidecars.
     ExportZip {
         /// One or more ready .dentcraft case files.
         #[arg(required = true, value_name = "CASE")]
@@ -302,6 +302,9 @@ fn run(command: Command) -> Result<String, String> {
                     "  {} + {} ({} triangles)\n",
                     entry.stl_path, entry.json_path, entry.triangles
                 ));
+            }
+            for warning in &report.warnings {
+                text.push_str(&format!("warning: {warning}\n"));
             }
             Ok(text)
         }
@@ -589,6 +592,85 @@ mod tests {
                     "tooth {expected_tooth}: rotated vertex {p_cam:?} != expected {expected:?}"
                 );
             }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_zip_warns_about_skipped_pontic_and_missing_crown_and_records_bridge() {
+        use dentcraft_case::{Material, Scan, ScanRole};
+        use dentcraft_design::{StumpParams, prepared_stump};
+        use dentcraft_io::{ExportMetadata, read_zip};
+
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-cli-export-bridge-warn-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let die = prepared_stump(&StumpParams {
+            segments: 96,
+            wall_steps: 8,
+            ..Default::default()
+        })
+        .unwrap();
+        let scan_path = dir.join("upper.stl");
+        save_mesh(&scan_path, &die.mesh).unwrap();
+
+        let t = |code| Fdi::new(code).unwrap();
+        let mut case = Case::new("Upper Bridge");
+        case.material = Material::zirconia();
+        case.set_unit(t(24), RestorationKind::Crown);
+        case.set_unit(t(25), RestorationKind::Pontic);
+        case.set_unit(t(26), RestorationKind::Crown);
+        case.set_unit(t(16), RestorationKind::Crown);
+        assert!(case.set_connected(t(24), t(25), true));
+        assert!(case.set_connected(t(25), t(26), true));
+        case.scans.push(Scan {
+            role: ScanRole::Upper,
+            file: PathBuf::from("upper.stl"),
+        });
+        for tooth in [t(24), t(26)] {
+            let td = case.design.teeth.entry(tooth).or_default();
+            td.margin = Some(die.margin.clone());
+            td.insertion_axis = Some(die.axis);
+        }
+        // Tooth 16 intentionally has no saved margin; tooth 25 is a pontic.
+        let case_path = dir.join("bridge.dentcraft");
+        case.save(&case_path).unwrap();
+
+        let zip_path = dir.join("bridge.zip");
+        let output = run(Command::ExportZip {
+            cases: vec![case_path],
+            out: zip_path.clone(),
+            axis_z: false,
+            tooth_library: None,
+            no_simplify: true,
+            grid_step: Some(0.1),
+        })
+        .unwrap();
+
+        assert!(output.contains("warning:"), "{output}");
+        assert!(output.contains("25 pontic"), "{output}");
+        assert!(output.contains("16 crown"), "{output}");
+
+        let entries = read_zip(&std::fs::read(&zip_path).unwrap()).unwrap();
+        let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Upper_Bridge_24_crown.stl",
+                "Upper_Bridge_24_crown.json",
+                "Upper_Bridge_26_crown.stl",
+                "Upper_Bridge_26_crown.json",
+            ]
+        );
+        for json_idx in [1usize, 3] {
+            let meta = ExportMetadata::from_json_bytes(&entries[json_idx].1).unwrap();
+            assert_eq!(meta.kind, "crown");
+            assert_eq!(meta.bridge, Some(vec![t(24), t(25), t(26)]));
         }
 
         std::fs::remove_dir_all(&dir).unwrap();

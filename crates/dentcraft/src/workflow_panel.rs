@@ -1459,9 +1459,7 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                 if small_button(ui, "Export ZIP\u{2026}", ready && !busy, true)
-                    .on_hover_text(
-                        "Save per-unit/bridge STLs and open JSON metadata into one ZIP archive",
-                    )
+                    .on_hover_text("Save per-unit STLs and open JSON metadata into one ZIP archive")
                     .on_disabled_hover_text("No crown is built yet")
                     .clicked()
                 {
@@ -1491,6 +1489,13 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
             }
             if let Some(error) = &card.error {
                 ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+            }
+            for warning in &card.warnings {
+                ui.label(
+                    RichText::new(format!("Warning: {warning}"))
+                        .size(SIZE_SMALL)
+                        .color(p.danger),
+                );
             }
             if let Some(summary) = &card.summary {
                 ui.label(RichText::new(summary).size(SIZE_SMALL).color(p.text));

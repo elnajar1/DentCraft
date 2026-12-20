@@ -12,9 +12,9 @@ use dentcraft_mesh::TriMesh;
 
 pub use cam_export::{
     DENTCRAFT_VERSION, EXPORT_METADATA_FORMAT, EXPORT_METADATA_VERSION, ExportCasePackage,
-    ExportMetadata, ExportParameters, ExportUnitInfo, ExportUnitMesh, ExportZipEntry,
-    ExportZipOptions, ExportZipReport, bridge_file_stem, build_export_zip, merge_meshes,
-    rotate_mesh, rotation_to_plus_z, sanitize_name, unit_file_stem, write_export_zip,
+    ExportMetadata, ExportParameters, ExportSkippedUnit, ExportUnitInfo, ExportUnitMesh,
+    ExportZipEntry, ExportZipOptions, ExportZipReport, build_export_zip, rotate_mesh,
+    rotation_to_plus_z, sanitize_name, unit_file_stem, write_export_zip,
 };
 pub use obj::{read_obj, write_obj};
 pub use ply::{read_ply, write_ply_binary};

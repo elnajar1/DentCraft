@@ -6,7 +6,7 @@
 //! and inconsistent winding consequently cannot define a global inside/outside.
 //! Supply consistently outward-oriented scans covering the contact region.
 
-use dentcraft_mesh::{Bvh, TriMesh};
+use dentcraft_mesh::{Aabb, Bvh, TriMesh};
 use glam::DVec3;
 use rayon::prelude::*;
 
@@ -18,6 +18,179 @@ use crate::{DesignError, InnerSurface, geometry::unit_axis};
 
 /// Residual distance accepted by the contact solver, in millimetres.
 pub const CONTACT_TOLERANCE_MM: f64 = 0.001;
+
+/// Scan within this distance (mm) of the preparation is not a neighbour.
+pub const NEIGHBOUR_EXCLUDE_MM: f64 = 1.5;
+/// Scan farther than this (mm) outside the crown's bounds is ignored.
+pub const NEIGHBOUR_KEEP_MM: f64 = 6.0;
+/// The margin polygon, projected onto the occlusal plane, is grown by this much (mm) when
+/// excluding what belongs to the prepared tooth itself (root/stump wall and gum cuff).
+pub const NEIGHBOUR_MARGIN_GROW_MM: f64 = 0.8;
+/// A neighbour triangle is at least this high, in mm along the insertion axis above the
+/// margin's lowest point minus this much (excludes deep gum and model base plate).
+pub const NEIGHBOUR_BELOW_MARGIN_MM: f64 = 1.0;
+/// Along the mesial (or distal) direction a neighbour starts at most this far (mm) behind the
+/// crown's own extreme.
+pub const NEIGHBOUR_BEHIND_EXTREME_MM: f64 = 1.5;
+/// Along the mesial (or distal) direction a neighbour reaches at most this far (mm) beyond the
+/// crown's own extreme.
+pub const NEIGHBOUR_BEYOND_EXTREME_MM: f64 = 4.0;
+/// Buccolingual slack (mm) added to the crown's half-depth when selecting proximal neighbours.
+pub const NEIGHBOUR_BESIDE_CROWN_MM: f64 = 1.0;
+
+/// Positions and triangles of one part of a cropped scan.
+type CroppedPart = (Vec<DVec3>, Vec<[u32; 3]>);
+
+fn crop_scan(
+    scan: &TriMesh,
+    bounds: &Aabb,
+    keep: f64,
+    exclude: Option<(&TriMesh, &Bvh)>,
+    classify: impl Fn(DVec3) -> Option<usize>,
+) -> [Option<TriMesh>; 2] {
+    let (lo, hi) = (
+        bounds.min - DVec3::splat(keep),
+        bounds.max + DVec3::splat(keep),
+    );
+    let mut parts: [CroppedPart; 2] = Default::default();
+    let mut map = [vec![u32::MAX; scan.positions.len()], vec![]];
+    map[1] = map[0].clone();
+    for (i, tri) in scan.triangles.iter().enumerate() {
+        let [a, b, c] = tri.map(|v| scan.positions[v as usize]);
+        let centre = (a + b + c) / 3.0;
+        if centre.cmplt(lo).any()
+            || centre.cmpgt(hi).any()
+            || scan.triangle_cross(i).length_squared() < 1e-24
+        {
+            continue;
+        }
+        if let Some((mesh, bvh)) = exclude
+            && bvh
+                .closest_point(mesh, centre)
+                .is_some_and(|h| h.distance < NEIGHBOUR_EXCLUDE_MM)
+        {
+            continue;
+        }
+        if let Some(k) = classify(centre) {
+            let (positions, triangles) = &mut parts[k];
+            let tri = tri.map(|v| {
+                let slot = &mut map[k][v as usize];
+                if *slot == u32::MAX {
+                    *slot = positions.len() as u32;
+                    positions.push(scan.positions[v as usize]);
+                }
+                *slot
+            });
+            triangles.push(tri);
+        }
+    }
+    parts.map(|(positions, triangles)| {
+        (!triangles.is_empty()).then(|| TriMesh::new(positions, triangles))
+    })
+}
+
+/// Whether the 2-D point `q` lies inside `ring` or within `grow` of its boundary. Fewer than
+/// three vertices exclude nothing.
+pub fn inside_grown(ring: &[(f64, f64)], q: (f64, f64), grow: f64) -> bool {
+    let n = ring.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        if (a.1 > q.1) != (b.1 > q.1) && q.0 < (b.0 - a.0) * (q.1 - a.1) / (b.1 - a.1) + a.0 {
+            inside = !inside;
+        }
+        let ab = (b.0 - a.0, b.1 - a.1);
+        let len2 = ab.0 * ab.0 + ab.1 * ab.1;
+        if len2 > 0.0 {
+            let t = (((q.0 - a.0) * ab.0 + (q.1 - a.1) * ab.1) / len2).clamp(0.0, 1.0);
+            let dx = a.0 + t * ab.0 - q.0;
+            let dy = a.1 + t * ab.1 - q.1;
+            if dx * dx + dy * dy <= grow * grow {
+                return true;
+            }
+        }
+    }
+    inside
+}
+
+/// Crops the mesial and distal neighbour teeth from a jaw `scan` around a prepared tooth.
+///
+/// A triangle qualifies when it is near `crown`, away from the preparation (`region`), above
+/// deep gum and the model base ([`NEIGHBOUR_BELOW_MARGIN_MM`] below the margin's highest point
+/// along `axis`), outside the `margin` polygon grown by [`NEIGHBOUR_MARGIN_GROW_MM`] in the
+/// occlusal plane, and within the crown's mesial or distal band. A side with no such triangle
+/// returns `None`.
+pub fn crop_neighbours(
+    scan: &TriMesh,
+    region: &[u32],
+    margin: &[DVec3],
+    axis: DVec3,
+    mesial: DVec3,
+    crown: &TriMesh,
+) -> [Option<TriMesh>; 2] {
+    let (Some(axis), Some(bounds)) = (axis.try_normalize(), crown.bounds()) else {
+        return [None, None];
+    };
+    let mesial = mesial - axis * mesial.dot(axis);
+    let Some(mesial) = mesial.try_normalize() else {
+        return [None, None];
+    };
+    let lateral = axis.cross(mesial);
+    let flat = |p: DVec3| (p.dot(mesial), p.dot(lateral));
+    let ring: Vec<_> = margin.iter().map(|&p| flat(p)).collect();
+    let floor = margin
+        .iter()
+        .map(|p| p.dot(axis))
+        .fold(f64::NEG_INFINITY, f64::max)
+        - NEIGHBOUR_BELOW_MARGIN_MM;
+    let extent = |d: DVec3| {
+        crown
+            .positions
+            .iter()
+            .map(|p| p.dot(d))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                (lo.min(v), hi.max(v))
+            })
+    };
+    let (u_min, u_max) = extent(mesial);
+    let (v_min, v_max) = extent(lateral);
+    let (v_centre, v_half) = ((v_min + v_max) / 2.0, (v_max - v_min) / 2.0);
+    let band = |c: DVec3, extreme: f64, sign: f64| {
+        let d = (c.dot(mesial) - extreme) * sign;
+        (-NEIGHBOUR_BEHIND_EXTREME_MM..=NEIGHBOUR_BEYOND_EXTREME_MM).contains(&d)
+            && (c.dot(lateral) - v_centre).abs() <= v_half + NEIGHBOUR_BESIDE_CROWN_MM
+    };
+    let prep = TriMesh::new(
+        scan.positions.clone(),
+        region
+            .iter()
+            .filter_map(|&t| scan.triangles.get(t as usize).copied())
+            .collect(),
+    );
+    let bvh = Bvh::build(&prep);
+    let exclude = (!prep.triangles.is_empty()).then_some((&prep, &bvh));
+    crop_scan(scan, &bounds, NEIGHBOUR_KEEP_MM, exclude, |c| {
+        if c.dot(axis) < floor || inside_grown(&ring, flat(c), NEIGHBOUR_MARGIN_GROW_MM) {
+            None
+        } else if band(c, u_max, 1.0) {
+            Some(0)
+        } else if band(c, u_min, -1.0) {
+            Some(1)
+        } else {
+            None
+        }
+    })
+}
+
+/// Crops the part of the antagonist scan near the crown's bounding box.
+pub fn antagonist_near(scan: &TriMesh, bounds: &Aabb) -> Option<TriMesh> {
+    let [near, _] = crop_scan(scan, bounds, NEIGHBOUR_KEEP_MM, None, |_| Some(0));
+    near
+}
 
 /// Contact distances and bounded deformation controls, all in mm.
 #[derive(Clone, Copy, Debug)]

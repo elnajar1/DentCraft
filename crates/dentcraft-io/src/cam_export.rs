@@ -50,16 +50,6 @@ pub fn unit_file_stem(case_name: &str, tooth: Fdi, kind: RestorationKind) -> Str
     )
 }
 
-/// File stem (without extension) for a multi-unit bridge: `<case>_bridge_<t1>-<t2>-...`.
-pub fn bridge_file_stem(case_name: &str, teeth: &[Fdi]) -> String {
-    let list = teeth
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("-");
-    format!("{}_bridge_{list}", sanitize_name(case_name))
-}
-
 /// Proper rigid rotation (determinant `+1`) that maps `axis` onto `+Z` (`(0, 0, 1)`).
 ///
 /// Degenerate (zero or non-finite) axes return the identity rotation. An axis pointing along `-Z`
@@ -85,24 +75,6 @@ pub fn rotate_mesh(mesh: &TriMesh, rotation: DQuat) -> TriMesh {
     }
     let positions = mesh.positions.iter().map(|&p| rotation * p).collect();
     TriMesh::new(positions, mesh.triangles.clone())
-}
-
-/// Concatenates several meshes into a single `TriMesh`, offsetting triangle indices cleanly.
-pub fn merge_meshes(meshes: &[&TriMesh]) -> TriMesh {
-    let vertex_total: usize = meshes.iter().map(|m| m.positions.len()).sum();
-    let tri_total: usize = meshes.iter().map(|m| m.triangles.len()).sum();
-    let mut positions = Vec::with_capacity(vertex_total);
-    let mut triangles = Vec::with_capacity(tri_total);
-    for mesh in meshes {
-        let base = positions.len() as u32;
-        positions.extend_from_slice(&mesh.positions);
-        triangles.extend(
-            mesh.triangles
-                .iter()
-                .map(|&[a, b, c]| [a + base, b + base, c + base]),
-        );
-    }
-    TriMesh::new(positions, triangles)
 }
 
 /// Resolved design parameters stored in the open JSON sidecar.
@@ -172,14 +144,18 @@ pub struct ExportMetadata {
     pub format_version: u32,
     pub dentcraft_version: String,
     pub case_name: String,
-    /// FDI tooth number for a single unit; omitted for a multi-unit bridge.
+    /// FDI tooth number for this unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tooth: Option<Fdi>,
-    /// All FDI tooth numbers in this mesh (length 1 for a single unit, >1 for a bridge).
+    /// All FDI tooth numbers in this mesh (length 1 for a single unit).
     pub teeth: Vec<Fdi>,
-    /// Restoration kind (`"crown"`, `"coping"`, `"inlay"`, `"onlay"`, `"veneer"`, `"pontic"`, or
-    /// `"bridge"` for a multi-unit bridge).
+    /// Restoration kind (`"crown"`, `"coping"`, `"inlay"`, `"onlay"`, `"veneer"`).
     pub kind: String,
+    /// Ordered FDI tooth numbers of the connected bridge this unit belongs to, when part of a
+    /// multi-unit bridge. Units are still exported as separate STLs until connector and pontic
+    /// geometry exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<Vec<Fdi>>,
     pub material: Material,
     /// Unit insertion axis `[x, y, z]` in the exported STL's coordinate frame.
     /// Equals `[0.0, 0.0, 1.0]` when exported with `--axis-z` / CAM `+Z` alignment.
@@ -189,7 +165,7 @@ pub struct ExportMetadata {
     /// Original unit insertion axis in scan coordinates before `+Z` alignment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_insertion_axis: Option<[f64; 3]>,
-    /// Resolved design parameters (of the single unit, or primary abutment of a bridge).
+    /// Resolved design parameters of this unit.
     pub parameters: ExportParameters,
     /// Per-tooth kind, resolved parameters and optional margin polyline.
     pub units: Vec<ExportUnitInfo>,
@@ -215,16 +191,29 @@ pub struct ExportUnitMesh {
     pub margin: Option<Vec<DVec3>>,
 }
 
-/// One ready case (its metadata, bridge groupings and built unit meshes) to include in a ZIP.
+/// One unit of a case that was skipped during export (for example a pontic without geometry or a
+/// prepared unit without a built crown).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportSkippedUnit {
+    pub case_name: String,
+    pub tooth: Fdi,
+    pub kind: RestorationKind,
+    pub reason: String,
+}
+
+/// One ready case (its metadata, bridge groupings, built unit meshes and skipped units) to include
+/// in a ZIP archive.
 #[derive(Clone, Debug)]
 pub struct ExportCasePackage {
     pub case_name: String,
     pub material: Material,
     /// Connected unit groups along the arch (from `Case::bridges()`). Any group with more than
-    /// one tooth where every tooth is present in `units` is exported as a single bridge STL +
-    /// sidecar; all other ready units are exported individually.
+    /// one tooth is recorded in each member unit's JSON `bridge` field; each unit is exported as
+    /// its own STL until connector and pontic geometry exist.
     pub bridges: Vec<Vec<Fdi>>,
     pub units: Vec<ExportUnitMesh>,
+    /// Units of this case that were not exported (pontics, units without a crown/margin).
+    pub skipped: Vec<ExportSkippedUnit>,
 }
 
 /// Options controlling ZIP archive generation.
@@ -237,6 +226,8 @@ pub struct ExportZipOptions {
 /// One STL + JSON pair written into a ZIP archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportZipEntry {
+    /// Index of the source [`ExportCasePackage`] in the slice passed to [`build_export_zip`].
+    pub case_index: usize,
     pub stl_path: String,
     pub json_path: String,
     pub teeth: Vec<Fdi>,
@@ -249,11 +240,13 @@ pub struct ExportZipEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportZipReport {
     pub entries: Vec<ExportZipEntry>,
+    pub skipped: Vec<ExportSkippedUnit>,
+    pub warnings: Vec<String>,
     pub zip_bytes: usize,
 }
 
-/// Packages one or more ready cases into an in-memory ZIP archive containing binary STLs and
-/// companion open JSON sidecars.
+/// Packages one or more ready cases into an in-memory ZIP archive containing per-unit binary STLs
+/// and companion open JSON sidecars.
 pub fn build_export_zip(
     cases: &[ExportCasePackage],
     options: ExportZipOptions,
@@ -265,8 +258,10 @@ pub fn build_export_zip(
     let mut writer = ZipWriter::new();
     let mut used_folders: HashSet<String> = HashSet::new();
     let mut entries = Vec::new();
+    let mut all_skipped = Vec::new();
+    let mut warnings = Vec::new();
 
-    for case in cases {
+    for (case_index, case) in cases.iter().enumerate() {
         let folder_prefix = if multi_case {
             let base = sanitize_name(&case.case_name);
             let folder = unique_name(&base, &mut used_folders);
@@ -275,22 +270,84 @@ pub fn build_export_zip(
             String::new()
         };
 
-        let grouped = group_case_units(case);
-        for item in grouped {
-            let (stl_name, json_name, stl_bytes, json_bytes, triangles, teeth) =
-                encode_export_item(&case.case_name, &case.material, item, options)?;
+        let mut bridge_by_tooth: BTreeMap<Fdi, Vec<Fdi>> = BTreeMap::new();
+        for group in &case.bridges {
+            if group.len() > 1 {
+                for &tooth in group {
+                    bridge_by_tooth.insert(tooth, group.clone());
+                }
+            }
+        }
+
+        let mut ordered_units: Vec<&ExportUnitMesh> = case.units.iter().collect();
+        ordered_units.sort_by_key(|u| (u.tooth.arch() as u8, u.tooth.arch_index()));
+
+        let mut used_stems: HashSet<String> = HashSet::new();
+        for unit in ordered_units {
+            let bridge = bridge_by_tooth.get(&unit.tooth).cloned();
+            let base_stem = unit_file_stem(&case.case_name, unit.tooth, unit.kind);
+            let stem = unique_name(&base_stem, &mut used_stems);
+            let (stl_name, json_name, stl_bytes, json_bytes, triangles) = encode_export_unit(
+                &case.case_name,
+                &case.material,
+                &stem,
+                unit,
+                bridge,
+                options,
+            )?;
             let stl_path = format!("{folder_prefix}{stl_name}");
             let json_path = format!("{folder_prefix}{json_name}");
             writer.add_file(&stl_path, &stl_bytes)?;
             writer.add_file(&json_path, &json_bytes)?;
             entries.push(ExportZipEntry {
+                case_index,
                 stl_path,
                 json_path,
-                teeth,
+                teeth: vec![unit.tooth],
                 triangles,
                 stl_bytes: stl_bytes.len(),
                 json_bytes: json_bytes.len(),
             });
+        }
+
+        // Collect explicitly skipped units plus any bridge teeth absent from both exported and
+        // skipped lists so a missing bridge member can never disappear silently.
+        let exported_teeth: HashSet<Fdi> = case.units.iter().map(|u| u.tooth).collect();
+        let skipped_teeth: HashSet<Fdi> = case.skipped.iter().map(|s| s.tooth).collect();
+        let mut extra_missing: Vec<Fdi> = case
+            .bridges
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|t| !exported_teeth.contains(t) && !skipped_teeth.contains(t))
+            .collect();
+        extra_missing.sort_by_key(|t| (t.arch() as u8, t.arch_index()));
+        extra_missing.dedup();
+
+        let mut warning_parts: Vec<String> = case
+            .skipped
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} {} ({})",
+                    s.tooth,
+                    s.kind.label().to_lowercase(),
+                    s.reason
+                )
+            })
+            .collect();
+        for tooth in extra_missing {
+            warning_parts.push(format!("{tooth} (not exported)"));
+        }
+        all_skipped.extend(case.skipped.iter().cloned());
+        if !warning_parts.is_empty() {
+            let joined = warning_parts.join(", ");
+            let message = if multi_case {
+                format!("Case '{}' skipped units: {joined}", case.case_name)
+            } else {
+                format!("Skipped units: {joined}")
+            };
+            warnings.push(message);
         }
     }
 
@@ -301,6 +358,8 @@ pub fn build_export_zip(
     let zip_bytes = writer.finish()?;
     let report = ExportZipReport {
         entries,
+        skipped: all_skipped,
+        warnings,
         zip_bytes: zip_bytes.len(),
     };
     Ok((zip_bytes, report))
@@ -330,122 +389,23 @@ pub fn write_export_zip(
     Ok(report)
 }
 
-enum GroupedItem<'a> {
-    Single(&'a ExportUnitMesh),
-    Bridge(Vec<&'a ExportUnitMesh>),
-}
+type EncodedUnit = (String, String, Vec<u8>, Vec<u8>, usize);
 
-fn group_case_units(case: &ExportCasePackage) -> Vec<GroupedItem<'_>> {
-    let by_tooth: BTreeMap<Fdi, &ExportUnitMesh> =
-        case.units.iter().map(|u| (u.tooth, u)).collect();
-    let mut visited: HashSet<Fdi> = HashSet::new();
-    let mut out = Vec::new();
-
-    for group in &case.bridges {
-        if group.len() > 1 && group.iter().all(|t| by_tooth.contains_key(t)) {
-            let members: Vec<&ExportUnitMesh> = group
-                .iter()
-                .filter_map(|t| {
-                    visited.insert(*t);
-                    by_tooth.get(t).copied()
-                })
-                .collect();
-            if members.len() > 1 {
-                out.push(GroupedItem::Bridge(members));
-            }
-        } else {
-            for &tooth in group {
-                if let Some(&unit) = by_tooth.get(&tooth)
-                    && visited.insert(tooth)
-                {
-                    out.push(GroupedItem::Single(unit));
-                }
-            }
-        }
-    }
-
-    // Any remaining ready units not listed in `bridges`, sorted along the arch.
-    let mut remaining: Vec<&ExportUnitMesh> = case
-        .units
-        .iter()
-        .filter(|u| !visited.contains(&u.tooth))
-        .collect();
-    remaining.sort_by_key(|u| (u.tooth.arch() as u8, u.tooth.arch_index()));
-    for unit in remaining {
-        out.push(GroupedItem::Single(unit));
-    }
-    out
-}
-
-fn common_bridge_axis(members: &[&ExportUnitMesh]) -> DVec3 {
-    let abutment_sum: DVec3 = members
-        .iter()
-        .filter(|u| u.kind.has_preparation())
-        .filter_map(|u| u.insertion_axis.try_normalize())
-        .sum();
-    if let Some(axis) = abutment_sum.try_normalize() {
-        return axis;
-    }
-    members
-        .iter()
-        .find_map(|u| u.insertion_axis.try_normalize())
-        .unwrap_or(DVec3::Z)
-}
-
-type EncodedItem = (String, String, Vec<u8>, Vec<u8>, usize, Vec<Fdi>);
-
-fn encode_export_item(
+fn encode_export_unit(
     case_name: &str,
     material: &Material,
-    item: GroupedItem<'_>,
+    stem: &str,
+    unit: &ExportUnitMesh,
+    bridge: Option<Vec<Fdi>>,
     options: ExportZipOptions,
-) -> Result<EncodedItem, String> {
-    let (stem, tooth, teeth, kind, scan_axis, raw_mesh, primary_params, members) = match item {
-        GroupedItem::Single(unit) => {
-            let stem = unit_file_stem(case_name, unit.tooth, unit.kind);
-            let axis = unit.insertion_axis.try_normalize().unwrap_or(DVec3::Z);
-            (
-                stem,
-                Some(unit.tooth),
-                vec![unit.tooth],
-                unit.kind.label().to_lowercase(),
-                axis,
-                unit.mesh.clone(),
-                unit.parameters.clone(),
-                vec![unit],
-            )
-        }
-        GroupedItem::Bridge(members) => {
-            let teeth: Vec<Fdi> = members.iter().map(|u| u.tooth).collect();
-            let stem = bridge_file_stem(case_name, &teeth);
-            let axis = common_bridge_axis(&members);
-            let refs: Vec<&TriMesh> = members.iter().map(|u| &u.mesh).collect();
-            let merged = merge_meshes(&refs);
-            let primary_params = members
-                .iter()
-                .find(|u| u.kind.has_preparation())
-                .unwrap_or(&members[0])
-                .parameters
-                .clone();
-            (
-                stem,
-                None,
-                teeth,
-                "bridge".to_owned(),
-                axis,
-                merged,
-                primary_params,
-                members,
-            )
-        }
-    };
-
+) -> Result<EncodedUnit, String> {
+    let scan_axis = unit.insertion_axis.try_normalize().unwrap_or(DVec3::Z);
     let rotation = if options.axis_z {
         rotation_to_plus_z(scan_axis)
     } else {
         DQuat::IDENTITY
     };
-    let final_mesh = rotate_mesh(&raw_mesh, rotation);
+    let final_mesh = rotate_mesh(&unit.mesh, rotation);
     let stored_axis = if options.axis_z {
         [0.0, 0.0, 1.0]
     } else {
@@ -454,33 +414,31 @@ fn encode_export_item(
 
     let stl_name = format!("{stem}.stl");
     let json_name = format!("{stem}.json");
-    let units: Vec<ExportUnitInfo> = members
-        .into_iter()
-        .map(|u| ExportUnitInfo {
-            tooth: u.tooth,
-            kind: u.kind,
-            parameters: u.parameters.clone(),
-            margin_mm: u
-                .margin
-                .as_ref()
-                .map(|pts| pts.iter().map(|&p| (rotation * p).to_array()).collect()),
-        })
-        .collect();
+    let unit_info = ExportUnitInfo {
+        tooth: unit.tooth,
+        kind: unit.kind,
+        parameters: unit.parameters.clone(),
+        margin_mm: unit
+            .margin
+            .as_ref()
+            .map(|pts| pts.iter().map(|&p| (rotation * p).to_array()).collect()),
+    };
 
     let metadata = ExportMetadata {
         format: EXPORT_METADATA_FORMAT.to_owned(),
         format_version: EXPORT_METADATA_VERSION,
         dentcraft_version: DENTCRAFT_VERSION.to_owned(),
         case_name: case_name.to_owned(),
-        tooth,
-        teeth: teeth.clone(),
-        kind,
+        tooth: Some(unit.tooth),
+        teeth: vec![unit.tooth],
+        kind: unit.kind.label().to_lowercase(),
+        bridge,
         material: material.clone(),
         insertion_axis: stored_axis,
         axis_aligned_z: options.axis_z,
         scan_insertion_axis: options.axis_z.then_some(scan_axis.to_array()),
-        parameters: primary_params,
-        units,
+        parameters: unit.parameters.clone(),
+        units: vec![unit_info],
         mesh_file: stl_name.clone(),
     };
 
@@ -494,18 +452,19 @@ fn encode_export_item(
         stl_bytes,
         json.into_bytes(),
         final_mesh.triangle_count(),
-        teeth,
     ))
 }
 
+/// Returns a name distinct from every previously used name under case-insensitive comparison
+/// (safe for Windows and macOS extraction), preserving the original casing of `base`.
 fn unique_name(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_owned()) {
+    if used.insert(base.to_lowercase()) {
         return base.to_owned();
     }
     let mut n = 2usize;
     loop {
         let candidate = format!("{base}_{n}");
-        if used.insert(candidate.clone()) {
+        if used.insert(candidate.to_lowercase()) {
             return candidate;
         }
         n += 1;
@@ -576,6 +535,7 @@ mod tests {
                 parameters: ExportParameters::from_case(&case_a, t(36), true, Some(0.002)),
                 margin: Some(vec![DVec3::new(5.0, -2.0, 1.0), DVec3::new(6.0, -2.0, 1.0)]),
             }],
+            skipped: Vec::new(),
         };
 
         // Single-case ZIP (flat layout) without axis-z.
@@ -585,6 +545,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].case_index, 0);
+        assert!(report.warnings.is_empty());
         let entries = read_zip(&bytes).unwrap();
         let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, vec!["Smith_J_36_crown.stl", "Smith_J_36_crown.json"]);
@@ -594,12 +556,14 @@ mod tests {
         assert_eq!(meta.tooth, Some(t(36)));
         assert_eq!(meta.teeth, vec![t(36)]);
         assert_eq!(meta.kind, "crown");
+        assert_eq!(meta.bridge, None);
         assert_eq!(meta.material, Material::lithium_disilicate());
         assert!(!meta.axis_aligned_z);
         assert_eq!(meta.scan_insertion_axis, None);
         assert!((DVec3::from_array(meta.insertion_axis) - axis_a).length() < 1e-12);
 
-        // Multi-case ZIP with duplicate case names and a 2-unit connected bridge, with axis_z.
+        // Multi-case ZIP with duplicate case names and splinted 14-15, with axis_z.
+        // Units are exported as separate STLs with bridge membership recorded in JSON.
         let mut case_b = Case::new("Smith, J.");
         case_b.material = Material::zirconia();
         case_b.set_unit(t(14), RestorationKind::Crown);
@@ -628,10 +592,15 @@ mod tests {
                     margin: None,
                 },
             ],
+            skipped: Vec::new(),
         };
 
-        let (zip_z, _) =
+        let (zip_z, report_z) =
             build_export_zip(&[pkg_a.clone(), pkg_b], ExportZipOptions { axis_z: true }).unwrap();
+        assert_eq!(report_z.entries.len(), 3);
+        assert_eq!(report_z.entries[0].case_index, 0);
+        assert_eq!(report_z.entries[1].case_index, 1);
+        assert_eq!(report_z.entries[2].case_index, 1);
         let entries_z = read_zip(&zip_z).unwrap();
         let names_z: Vec<&str> = entries_z.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
@@ -639,8 +608,10 @@ mod tests {
             vec![
                 "Smith_J/Smith_J_36_crown.stl",
                 "Smith_J/Smith_J_36_crown.json",
-                "Smith_J_2/Smith_J_bridge_15-14.stl",
-                "Smith_J_2/Smith_J_bridge_15-14.json",
+                "Smith_J_2/Smith_J_15_crown.stl",
+                "Smith_J_2/Smith_J_15_crown.json",
+                "Smith_J_2/Smith_J_14_crown.stl",
+                "Smith_J_2/Smith_J_14_crown.json",
             ]
         );
 
@@ -674,15 +645,128 @@ mod tests {
             assert!((best.z - p.dot(axis_a)).abs() < 1e-4);
         }
 
-        // Check bridge JSON & merged triangle count.
-        let bridge_mesh = read_stl(&entries_z[2].1).unwrap();
-        assert_eq!(bridge_mesh.triangle_count(), 8);
-        let meta_b: ExportMetadata = serde_json::from_slice(&entries_z[3].1).unwrap();
-        assert_eq!(meta_b.tooth, None);
-        assert_eq!(meta_b.teeth, vec![t(15), t(14)]);
-        assert_eq!(meta_b.kind, "bridge");
-        assert_eq!(meta_b.insertion_axis, [0.0, 0.0, 1.0]);
-        assert_eq!(meta_b.units.len(), 2);
+        // Splinted 14-15: each unit is its own single-shell STL with bridge membership in JSON.
+        for (stl_idx, json_idx, expected_tooth) in [(2usize, 3usize, t(15)), (4, 5, t(14))] {
+            let mesh = read_stl(&entries_z[stl_idx].1).unwrap();
+            assert_eq!(mesh.triangle_count(), 4);
+            assert_eq!(mesh.connected_components().len(), 1);
+            let meta: ExportMetadata = serde_json::from_slice(&entries_z[json_idx].1).unwrap();
+            assert_eq!(meta.tooth, Some(expected_tooth));
+            assert_eq!(meta.teeth, vec![expected_tooth]);
+            assert_eq!(meta.kind, "crown");
+            assert_eq!(meta.bridge, Some(vec![t(15), t(14)]));
+            assert_eq!(meta.insertion_axis, [0.0, 0.0, 1.0]);
+            assert_eq!(meta.units.len(), 1);
+        }
+    }
+
+    #[test]
+    fn bridge_with_pontic_exports_separate_units_records_bridge_and_warns_skipped() {
+        let mut case = Case::new("Bridge Case");
+        case.set_unit(t(24), RestorationKind::Crown);
+        case.set_unit(t(25), RestorationKind::Pontic);
+        case.set_unit(t(26), RestorationKind::Crown);
+        case.set_unit(t(46), RestorationKind::Crown);
+        assert!(case.set_connected(t(24), t(25), true));
+        assert!(case.set_connected(t(25), t(26), true));
+
+        let pkg = ExportCasePackage {
+            case_name: case.name.clone(),
+            material: case.material.clone(),
+            bridges: case.bridges(),
+            units: vec![
+                ExportUnitMesh {
+                    tooth: t(24),
+                    kind: RestorationKind::Crown,
+                    mesh: unit_tetrahedron(DVec3::ZERO),
+                    insertion_axis: DVec3::Z,
+                    parameters: ExportParameters::from_case(&case, t(24), false, None),
+                    margin: None,
+                },
+                ExportUnitMesh {
+                    tooth: t(26),
+                    kind: RestorationKind::Crown,
+                    mesh: unit_tetrahedron(DVec3::new(16.0, 0.0, 0.0)),
+                    insertion_axis: DVec3::Z,
+                    parameters: ExportParameters::from_case(&case, t(26), false, None),
+                    margin: None,
+                },
+            ],
+            skipped: vec![
+                ExportSkippedUnit {
+                    case_name: case.name.clone(),
+                    tooth: t(25),
+                    kind: RestorationKind::Pontic,
+                    reason: "pontic geometry is not yet supported".into(),
+                },
+                ExportSkippedUnit {
+                    case_name: case.name.clone(),
+                    tooth: t(46),
+                    kind: RestorationKind::Crown,
+                    reason: "no crown built".into(),
+                },
+            ],
+        };
+
+        let (bytes, report) = build_export_zip(&[pkg], ExportZipOptions { axis_z: false }).unwrap();
+        let entries = read_zip(&bytes).unwrap();
+        let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Bridge_Case_24_crown.stl",
+                "Bridge_Case_24_crown.json",
+                "Bridge_Case_26_crown.stl",
+                "Bridge_Case_26_crown.json",
+            ]
+        );
+        for json_idx in [1usize, 3] {
+            let meta = ExportMetadata::from_json_bytes(&entries[json_idx].1).unwrap();
+            assert_eq!(meta.kind, "crown");
+            assert_eq!(meta.bridge, Some(vec![t(24), t(25), t(26)]));
+        }
+        assert_eq!(report.skipped.len(), 2);
+        assert_eq!(report.warnings.len(), 1);
+        let warning = &report.warnings[0];
+        assert!(warning.contains("25 pontic"), "{warning}");
+        assert!(warning.contains("46 crown"), "{warning}");
+    }
+
+    #[test]
+    fn case_insensitive_folder_names_do_not_collide() {
+        let make_pkg = |name: &str| {
+            let mut case = Case::new(name);
+            case.set_unit(t(36), RestorationKind::Crown);
+            ExportCasePackage {
+                case_name: case.name.clone(),
+                material: case.material.clone(),
+                bridges: case.bridges(),
+                units: vec![ExportUnitMesh {
+                    tooth: t(36),
+                    kind: RestorationKind::Crown,
+                    mesh: unit_tetrahedron(DVec3::ZERO),
+                    insertion_axis: DVec3::Z,
+                    parameters: ExportParameters::from_case(&case, t(36), false, None),
+                    margin: None,
+                }],
+                skipped: Vec::new(),
+            }
+        };
+
+        let (bytes, _) = build_export_zip(
+            &[make_pkg("Smith"), make_pkg("SMITH"), make_pkg("smith_2")],
+            ExportZipOptions::default(),
+        )
+        .unwrap();
+        let entries = read_zip(&bytes).unwrap();
+        let folders: Vec<&str> = entries
+            .iter()
+            .filter(|(n, _)| n.ends_with(".stl"))
+            .map(|(n, _)| n.split('/').next().unwrap())
+            .collect();
+        assert_eq!(folders, vec!["Smith", "SMITH_2", "smith_2_2"]);
+        let lower: HashSet<String> = folders.iter().map(|f| f.to_lowercase()).collect();
+        assert_eq!(lower.len(), folders.len());
     }
 
     #[test]
@@ -693,6 +777,7 @@ mod tests {
             material: Material::zirconia(),
             bridges: Vec::new(),
             units: Vec::new(),
+            skipped: Vec::new(),
         };
         assert!(build_export_zip(&[empty_case], ExportZipOptions::default()).is_err());
     }

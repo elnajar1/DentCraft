@@ -8,16 +8,14 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+dentcraft-anatomy.workspace = true
+dentcraft-case.workspace = true
+dentcraft-io.workspace = true
 dentcraft-mesh.workspace = true
 glam = { version = "0.34.1", features = ["serde"] }
 rayon.workspace = true
 spade.workspace = true
 thiserror = "2.0.21"
-
-[dev-dependencies]
-dentcraft-anatomy.workspace = true
-dentcraft-case.workspace = true
-dentcraft-io.workspace = true
 
 [lints]
 workspace = true

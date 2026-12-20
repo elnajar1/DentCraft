@@ -14,6 +14,7 @@ const EOCD_SIG: u32 = 0x0605_4b50;
 
 const METHOD_STORED: u16 = 0;
 const METHOD_DEFLATE: u16 = 8;
+const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
 const FLAG_UTF8: u16 = 0x0800;
 const VERSION_NEEDED: u16 = 20;
 const VERSION_MADE_BY: u16 = (3 << 8) | 20;
@@ -211,9 +212,31 @@ pub fn read_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         {
             return Err(format!("malformed ZIP local header for '{name}'"));
         }
+        let local_flags = read_u16(bytes, local_offset + 6).unwrap();
+        let local_method = read_u16(bytes, local_offset + 8).unwrap();
+        let local_crc = read_u32(bytes, local_offset + 14).unwrap();
+        let local_comp_size = read_u32(bytes, local_offset + 18).unwrap() as usize;
+        let local_uncomp_size = read_u32(bytes, local_offset + 22).unwrap() as usize;
         let local_name_len = read_u16(bytes, local_offset + 26).unwrap() as usize;
         let local_extra_len = read_u16(bytes, local_offset + 28).unwrap() as usize;
-        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let local_name_end = local_offset + 30 + local_name_len;
+        if local_name_end > cd_offset {
+            return Err(format!("truncated ZIP local header for '{name}'"));
+        }
+        if &bytes[local_offset + 30..local_name_end] != name.as_bytes() {
+            return Err(format!("ZIP local header name mismatch for '{name}'"));
+        }
+        if local_method != method {
+            return Err(format!("ZIP local header method mismatch for '{name}'"));
+        }
+        if local_flags & FLAG_DATA_DESCRIPTOR == 0
+            && (local_crc != expected_crc
+                || local_comp_size != comp_size
+                || local_uncomp_size != uncomp_size)
+        {
+            return Err(format!("ZIP local header CRC/size mismatch for '{name}'"));
+        }
+        let data_start = local_name_end + local_extra_len;
         let data_end = data_start
             .checked_add(comp_size)
             .ok_or_else(|| format!("ZIP data bounds overflow for '{name}'"))?;
@@ -327,5 +350,91 @@ mod tests {
         archive[36] ^= 0x01;
         let err = read_zip(&archive).unwrap_err();
         assert!(err.contains("CRC-32"), "{err}");
+    }
+
+    #[test]
+    fn local_header_crc_and_sizes_match_central_directory() {
+        let mut writer = ZipWriter::new();
+        let big = "DentCraft dental CAD crown export\n".repeat(200);
+        let fixtures: [(&str, &[u8]); 3] = [
+            ("empty.txt", b""),
+            ("tiny.txt", b"hi"),
+            ("case_a/crown.json", big.as_bytes()),
+        ];
+        for (name, data) in fixtures {
+            writer.add_file(name, data).unwrap();
+        }
+        let archive = writer.finish().unwrap();
+
+        let eocd_pos = archive.len() - 22;
+        assert_eq!(read_u32(&archive, eocd_pos), Some(EOCD_SIG));
+        let entry_count = read_u16(&archive, eocd_pos + 10).unwrap() as usize;
+        let cd_size = read_u32(&archive, eocd_pos + 12).unwrap() as usize;
+        let cd_offset = read_u32(&archive, eocd_pos + 16).unwrap() as usize;
+        assert_eq!(entry_count, fixtures.len());
+        assert_eq!(cd_offset + cd_size, eocd_pos);
+
+        let mut cursor = cd_offset;
+        let mut deflated_local_offset = None;
+        for (expected_name, expected_data) in fixtures {
+            assert_eq!(read_u32(&archive, cursor), Some(CENTRAL_DIR_HEADER_SIG));
+            let cd_flags = read_u16(&archive, cursor + 8).unwrap();
+            let cd_method = read_u16(&archive, cursor + 10).unwrap();
+            let cd_crc = read_u32(&archive, cursor + 16).unwrap();
+            let cd_comp = read_u32(&archive, cursor + 20).unwrap();
+            let cd_uncomp = read_u32(&archive, cursor + 24).unwrap();
+            let cd_name_len = read_u16(&archive, cursor + 28).unwrap() as usize;
+            let cd_extra_len = read_u16(&archive, cursor + 30).unwrap() as usize;
+            let cd_comment_len = read_u16(&archive, cursor + 32).unwrap() as usize;
+            let local_offset = read_u32(&archive, cursor + 42).unwrap() as usize;
+            let cd_name = &archive[cursor + 46..cursor + 46 + cd_name_len];
+            cursor += 46 + cd_name_len + cd_extra_len + cd_comment_len;
+
+            assert_eq!(cd_name, expected_name.as_bytes());
+            assert_eq!(cd_crc, crc32fast::hash(expected_data));
+            assert_eq!(cd_uncomp as usize, expected_data.len());
+
+            // Verify the corresponding local file header independently.
+            assert_eq!(
+                read_u32(&archive, local_offset),
+                Some(LOCAL_FILE_HEADER_SIG)
+            );
+            let local_flags = read_u16(&archive, local_offset + 6).unwrap();
+            let local_method = read_u16(&archive, local_offset + 8).unwrap();
+            let local_crc = read_u32(&archive, local_offset + 14).unwrap();
+            let local_comp = read_u32(&archive, local_offset + 18).unwrap();
+            let local_uncomp = read_u32(&archive, local_offset + 22).unwrap();
+            let local_name_len = read_u16(&archive, local_offset + 26).unwrap() as usize;
+            let local_name = &archive[local_offset + 30..local_offset + 30 + local_name_len];
+
+            assert_eq!(local_flags, cd_flags, "{expected_name}");
+            assert_eq!(local_method, cd_method, "{expected_name}");
+            assert_eq!(local_crc, cd_crc, "{expected_name}");
+            assert_eq!(local_comp, cd_comp, "{expected_name}");
+            assert_eq!(local_uncomp, cd_uncomp, "{expected_name}");
+            assert_eq!(local_name, cd_name, "{expected_name}");
+
+            if cd_method == METHOD_DEFLATE {
+                assert!(
+                    local_comp < local_uncomp,
+                    "deflated entry must have distinct compressed and uncompressed sizes"
+                );
+                deflated_local_offset = Some(local_offset);
+            }
+        }
+        assert_eq!(cursor, cd_offset + cd_size);
+
+        // Tampering with local-header CRC or swapping local-header sizes must be rejected.
+        let off = deflated_local_offset.expect("expected at least one deflated entry");
+        let mut bad_crc = archive.clone();
+        bad_crc[off + 14] ^= 0xff;
+        assert!(read_zip(&bad_crc).is_err());
+
+        let mut swapped_sizes = archive;
+        let comp = swapped_sizes[off + 18..off + 22].to_vec();
+        let uncomp = swapped_sizes[off + 22..off + 26].to_vec();
+        swapped_sizes[off + 18..off + 22].copy_from_slice(&uncomp);
+        swapped_sizes[off + 22..off + 26].copy_from_slice(&comp);
+        assert!(read_zip(&swapped_sizes).is_err());
     }
 }

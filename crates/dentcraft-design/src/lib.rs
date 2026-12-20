@@ -2,6 +2,7 @@
 //! distances are millimetres, and angles in the public API are degrees.
 
 pub mod axis;
+pub mod case_export;
 pub mod crown;
 pub mod error;
 pub mod inner;
@@ -21,8 +22,12 @@ pub use axis::{
     best_insertion_axis_with_margin, best_insertion_axis_with_margin_and_params,
     best_insertion_axis_with_params, undercut_map, undercut_map_with_params,
 };
+pub use case_export::{MAX_SIMPLIFY_ERROR_MM, SavedCaseBuildOptions, build_saved_case_package};
 pub use contacts::{
-    AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, adapt_to_neighbours, signed_distance_map,
+    AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, NEIGHBOUR_BEHIND_EXTREME_MM,
+    NEIGHBOUR_BELOW_MARGIN_MM, NEIGHBOUR_BESIDE_CROWN_MM, NEIGHBOUR_BEYOND_EXTREME_MM,
+    NEIGHBOUR_EXCLUDE_MM, NEIGHBOUR_KEEP_MM, NEIGHBOUR_MARGIN_GROW_MM, adapt_to_neighbours,
+    antagonist_near, crop_neighbours, signed_distance_map,
 };
 pub use crown::contacts;
 pub use crown::{
