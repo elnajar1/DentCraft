@@ -65,6 +65,11 @@ pub trait Tool {
     fn picks_surface(&self) -> bool {
         true
     }
+    /// Whether the tool uses Ctrl as a modifier on clicks and handle drags (e.g. suspending
+    /// magnetic snapping), so expert mode does not hijack Ctrl for additive object selection.
+    fn uses_ctrl(&self) -> bool {
+        false
+    }
     /// The pointer moved over the viewport (or left it: `None`).
     fn hover(&mut self, _pointer: Option<&Pointer>) {}
     /// A primary click that was not a drag.
@@ -139,6 +144,10 @@ impl Tools {
 
     pub fn picks_surface(&self) -> bool {
         self.active.as_ref().is_some_and(|t| t.picks_surface())
+    }
+
+    pub fn uses_ctrl(&self) -> bool {
+        self.active.as_ref().is_some_and(|t| t.uses_ctrl())
     }
 
     pub fn handles(&self) -> Vec<DVec3> {

@@ -818,7 +818,9 @@ fn margin_section(ui: &mut Ui, card: &MarginCard, case: &Case, p: &Palette) -> O
                         action = Some(StepAction::MagneticTrace);
                     }
                     if small_button(ui, "Trace by hand", true, false)
-                        .on_hover_text("Click points along the finish line without ridge snapping")
+                        .on_hover_text(
+                            "Click points along the finish line; the line follows the edge between them",
+                        )
                         .clicked()
                     {
                         action = Some(StepAction::TraceByHand);

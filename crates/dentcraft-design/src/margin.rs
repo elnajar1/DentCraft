@@ -4211,4 +4211,217 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn trace_segment_and_trace_mixed_reject_degenerate_inputs() {
+        // Empty mesh is rejected by both MarginTracer and margin_section.
+        let empty = TriMesh::default();
+        assert!(matches!(
+            MarginTracer::new(Arc::new(empty.clone())),
+            Err(DesignError::EmptyRegion)
+        ));
+        assert!(
+            margin_section(&empty, &Bvh::build(&empty), DVec3::ZERO, DVec3::Z, &[], 1.5,).is_none()
+        );
+
+        let die = prepared_tooth(&ToothParams::default()).unwrap();
+        let tracer = MarginTracer::new(Arc::new(die.mesh.clone())).unwrap();
+        let n = die.margin.len();
+        let p0 = die.margin[0];
+        let p1 = die.margin[n / 4];
+        let p2 = die.margin[n / 2];
+
+        // `trace_segment`: identical endpoints return a single finite surface point without error.
+        for magnetic in [false, true] {
+            let single = tracer.trace_segment(p0, p0, magnetic).unwrap();
+            assert_eq!(single.len(), 1);
+            assert!(single[0].is_finite());
+            // Non-finite endpoints are rejected.
+            assert_eq!(
+                tracer.trace_segment(DVec3::NAN, p1, magnetic),
+                Err(DesignError::InvalidMargin)
+            );
+            assert_eq!(
+                tracer.trace_segment(p0, DVec3::INFINITY, magnetic),
+                Err(DesignError::InvalidMargin)
+            );
+        }
+
+        // `trace_mixed`: fewer than 3 waypoints are rejected.
+        let wp = |point, snap| TraceWaypoint {
+            point,
+            snap_point: snap,
+            snap_segment: snap,
+        };
+        assert_eq!(tracer.trace_mixed(&[]), Err(DesignError::InvalidMargin));
+        assert_eq!(
+            tracer.trace_mixed(&[wp(p0, true)]),
+            Err(DesignError::InvalidMargin)
+        );
+        assert_eq!(
+            tracer.trace_mixed(&[wp(p0, true), wp(p1, false)]),
+            Err(DesignError::InvalidMargin)
+        );
+
+        // `trace_mixed`: NaN / non-finite waypoints are rejected.
+        assert_eq!(
+            tracer.trace_mixed(&[wp(p0, true), wp(DVec3::NAN, false), wp(p2, true)]),
+            Err(DesignError::InvalidMargin)
+        );
+
+        // `trace_mixed`: duplicate waypoints (all equal, consecutive, or non-adjacent) are rejected.
+        for snap in [false, true] {
+            assert!(tracer.trace_mixed(&[wp(p0, snap); 3]).is_err());
+            assert!(
+                tracer
+                    .trace_mixed(&[wp(p0, snap), wp(p1, snap), wp(p2, snap), wp(p2, snap)])
+                    .is_err()
+            );
+            assert!(
+                tracer
+                    .trace_mixed(&[wp(p0, snap), wp(p1, snap), wp(p0, snap), wp(p2, snap)])
+                    .is_err()
+            );
+        }
+
+        // Disconnected island: neither `trace_segment` nor `trace_mixed` may jump across components.
+        let mut split = die.mesh.clone();
+        let island = TriMesh::new(
+            vec![
+                DVec3::splat(50.0),
+                DVec3::new(51.0, 50.0, 50.0),
+                DVec3::new(50.0, 51.0, 50.0),
+                DVec3::new(50.0, 50.0, 51.0),
+            ],
+            vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+        );
+        split.merge(&island);
+        let split_tracer = MarginTracer::new(Arc::new(split)).unwrap();
+        for magnetic in [false, true] {
+            assert_eq!(
+                split_tracer.trace_segment(p0, DVec3::splat(50.0), magnetic),
+                Err(DesignError::InvalidMargin)
+            );
+        }
+        assert_eq!(
+            split_tracer.trace_mixed(&[wp(p0, true), wp(p1, true), wp(DVec3::splat(50.0), false),]),
+            Err(DesignError::InvalidMargin)
+        );
+    }
+
+    #[test]
+    fn noisy_scan_accuracy_for_ridge_snap_magnetic_segment_and_mixed_trace() {
+        for finish in [FinishLine::Shoulder, FinishLine::Chamfer] {
+            let params = ToothParams {
+                finish,
+                smooth_passes: 8,
+                noise_mm: 0.02,
+                tilt_deg: 23.0,
+                ..Default::default()
+            };
+            let clean = prepared_tooth(&ToothParams {
+                noise_mm: 0.0,
+                ..params.clone()
+            })
+            .unwrap();
+            let die = prepared_tooth(&params).unwrap();
+            let tracer = MarginTracer::new(Arc::new(die.mesh.clone())).unwrap();
+            let n = clean.margin.len();
+            let outward = |p: DVec3| (p - die.axis * p.dot(die.axis)).normalize();
+
+            // Ridge snapping from off-edge clicks on a tilted noisy scan lands within 0.05 mm
+            // of the true finish line.
+            for k in 0..8 {
+                let on_edge = clean.margin[k * n / 8];
+                for query in [
+                    on_edge - outward(on_edge) * 0.25,
+                    on_edge - die.axis * 0.22 + outward(on_edge) * 0.02,
+                ] {
+                    let snapped = tracer.snap_to_ridge(query, RIDGE_SNAP_RADIUS_MM).unwrap();
+                    let err = distance_to_curve(&[snapped], &clean.margin);
+                    assert!(
+                        err <= 0.05,
+                        "noisy {finish:?} k={k}: snap_to_ridge strayed {err:.4} mm"
+                    );
+                }
+            }
+
+            // Magnetic segment on the tilted noisy scan stays within 0.05 mm at both vertices
+            // and segment midpoints.
+            let a_off = clean.margin[0] - outward(clean.margin[0]) * 0.25;
+            let b_off = clean.margin[n / 4] - outward(clean.margin[n / 4]) * 0.25;
+            let seg = tracer.trace_segment(a_off, b_off, true).unwrap();
+            assert!(seg.len() >= 10);
+            let mut seg_samples = seg.clone();
+            seg_samples.extend(seg.windows(2).map(|w| w[0].lerp(w[1], 0.5)));
+            let seg_err = distance_to_curve(&seg_samples, &clean.margin);
+            assert!(
+                seg_err <= 0.05,
+                "noisy {finish:?}: magnetic segment strayed {seg_err:.4} mm"
+            );
+
+            // Mixed trace on the tilted noisy scan: magnetic waypoints stay on the finish line
+            // while a Ctrl-pinned waypoint remains anchored off-edge.
+            let w = [0, n / 4, n / 2, 3 * n / 4].map(|idx| {
+                let edge = clean.margin[idx];
+                edge - outward(edge) * 0.25
+            });
+            let mixed = tracer
+                .trace_mixed(&[
+                    TraceWaypoint {
+                        point: w[0],
+                        snap_point: true,
+                        snap_segment: true,
+                    },
+                    TraceWaypoint {
+                        point: w[1],
+                        snap_point: true,
+                        snap_segment: true,
+                    },
+                    TraceWaypoint {
+                        point: w[2],
+                        snap_point: false,
+                        snap_segment: false,
+                    },
+                    TraceWaypoint {
+                        point: w[3],
+                        snap_point: true,
+                        snap_segment: true,
+                    },
+                ])
+                .unwrap();
+            let pinned_dist = mixed
+                .points
+                .iter()
+                .map(|p| p.distance(w[2]))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                pinned_dist <= 0.08,
+                "noisy {finish:?}: pinned Ctrl waypoint drifted {pinned_dist:.4} mm"
+            );
+            let snapped_dist = mixed
+                .points
+                .iter()
+                .map(|p| p.distance(clean.margin[0]))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                snapped_dist <= 0.05,
+                "noisy {finish:?}: magnetic waypoint drifted {snapped_dist:.4} mm"
+            );
+
+            // Section bubble profile on the tilted noisy scan marks both margin and ridge snap.
+            let cursor = clean.margin[0] - outward(clean.margin[0]) * 0.25;
+            let sec = tracer
+                .section_at(cursor, die.axis, &clean.margin, 1.5, true)
+                .expect("noisy section");
+            assert!(sec.segments.len() >= 10);
+            let mp = sec.margin_point.expect("noisy margin_point");
+            let sp = sec.snapped_point.expect("noisy snapped_point");
+            assert!(
+                sp.distance(mp) <= 0.05,
+                "noisy {finish:?}: section snap {sp:?} drifted {:.4} mm from margin {mp:?}",
+                sp.distance(mp)
+            );
+        }
+    }
 }
