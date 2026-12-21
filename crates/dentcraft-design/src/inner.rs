@@ -1127,15 +1127,22 @@ fn triangulate(
             mesh.positions.push(frame.lift(p, cell.height));
         }
     }
-    let edges = (0..n).map(|i| [i, (i + 1) % n]).collect();
-    let mut conflict = false;
-    let cdt =
-        ConstrainedDelaunayTriangulation::<Vertex>::try_bulk_load_cdt(vertices, edges, |_| {
-            conflict = true
-        })
+    let mut cdt = ConstrainedDelaunayTriangulation::<Vertex>::bulk_load(vertices)
         .map_err(|_| DesignError::Triangulation)?;
-    if conflict {
-        return Err(DesignError::Triangulation);
+    let mut handles = vec![None; n];
+    for vertex in cdt.vertices() {
+        let idx = vertex.data().index as usize;
+        if idx < n {
+            handles[idx] = Some(vertex.fix());
+        }
+    }
+    for i in 0..n {
+        let a = handles[i].ok_or(DesignError::Triangulation)?;
+        let b = handles[(i + 1) % n].ok_or(DesignError::Triangulation)?;
+        if !cdt.can_add_constraint(a, b) {
+            return Err(DesignError::Triangulation);
+        }
+        let _ = cdt.add_constraint(a, b);
     }
     for face in cdt.inner_faces() {
         let v = face.vertices().map(|v| *v.data());
@@ -1880,5 +1887,24 @@ mod tests {
         // One Newton step lands within 0.1 µm above the target. Demanding 0.1 nm
         // instead costs a bisection of about 15 queries.
         assert!(queries.get() <= points * 3, "{} queries", queries.get());
+    }
+
+    #[test]
+    fn inner_surface_is_deterministic_across_repeated_runs() {
+        let die = crate::prepared_tooth(&crate::ToothParams {
+            segments: 96,
+            wall_steps: 12,
+            ..Default::default()
+        })
+        .unwrap();
+        let params = InnerSurfaceParams {
+            grid_step: 0.08,
+            ..Default::default()
+        };
+        let first = inner_surface(&die.mesh, &die.region, &die.margin, die.axis, &params).unwrap();
+        let second = inner_surface(&die.mesh, &die.region, &die.margin, die.axis, &params).unwrap();
+        assert_eq!(first.mesh.positions, second.mesh.positions);
+        assert_eq!(first.mesh.triangles, second.mesh.triangles);
+        assert_eq!(first.boundary, second.boundary);
     }
 }
