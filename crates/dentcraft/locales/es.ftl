@@ -104,7 +104,9 @@ issue-missing-jaw-scan =
 
 ## Material
 
-material-zirconia = Zirconio monolítico
+material-zirconia = Zirconio 3Y monolítico
+material-zirconia-4y = Zirconio 4Y monolítico
+material-zirconia-5y = Zirconio 5Y monolítico
 material-lithium-disilicate = Disilicato de litio
 material-printed-resin = Resina impresa (permanente)
 material-pmma = PMMA (provisional)

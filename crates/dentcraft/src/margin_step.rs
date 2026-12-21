@@ -1044,7 +1044,7 @@ impl MarginStep {
                         s.leave_manual(Mode::Edit);
                     }
                 }
-                Ok(_) => self.error = Some("No margin found there".to_owned()),
+                Ok(_) => self.error = Some(tr!("error-no-margin-there")),
                 Err(e) => self.error = Some(e),
             }
             return;
@@ -1063,7 +1063,7 @@ impl MarginStep {
                 }
                 Ok(_) => {
                     s.manual_curve.clear();
-                    self.error = Some("No margin found there".to_owned());
+                    self.error = Some(tr!("error-no-margin-there"));
                 }
                 Err(e) => {
                     s.manual_curve.clear();
@@ -1105,7 +1105,7 @@ impl MarginStep {
         let margin = match result {
             Ok(m) if m.points.len() >= 3 => m.points,
             Ok(_) => {
-                self.error = Some("No margin found there".to_owned());
+                self.error = Some(tr!("error-no-margin-there"));
                 return;
             }
             Err(e) => {
@@ -1162,7 +1162,7 @@ impl MarginStep {
             Some(Slot::Ready(t, _)) => Ok(Some(t.clone())),
             Some(Slot::Failed(e)) => Err(e.clone()),
             Some(Slot::Building) => Ok(None),
-            None => Err("The scan is no longer loaded".to_owned()),
+            None => Err(tr!("error-scan-unloaded")),
         }
     }
 
@@ -1217,7 +1217,7 @@ impl MarginStep {
                 return;
             }
             None => {
-                self.error = Some("The scan is no longer loaded".to_owned());
+                self.error = Some(tr!("error-scan-unloaded"));
                 self.waiting.pop_front();
                 return;
             }
