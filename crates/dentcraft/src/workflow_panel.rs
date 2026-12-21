@@ -1326,6 +1326,16 @@ fn pontic_base_section(ui: &mut Ui, card: &PonticBaseCard, p: &Palette) -> Optio
                         });
                     });
                 }
+                if report.max_shortfall > 0.05 {
+                    ui.label(
+                        RichText::new(format!(
+                            "Shortfall: {} mm below target",
+                            widgets::fmt_mm(report.max_shortfall, 2)
+                        ))
+                        .size(SIZE_SMALL)
+                        .color(p.danger),
+                    );
+                }
             }
             if !card.has_jaw_scan {
                 ui.label(

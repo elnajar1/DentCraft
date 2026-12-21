@@ -603,8 +603,9 @@ impl DentCraftApp {
                 .and_then(|c| c.mesh.bounds());
             return tooth_view::frame_bounds(margin, crown);
         }
+        let neighbours = self.pontic_neighbour_anchors(tooth);
         self.pontic
-            .crown(&self.case, &self.objects, tooth)
+            .crown(&self.case, &self.objects, tooth, &neighbours)
             .and_then(|c| c.mesh.bounds())
     }
 
@@ -1198,10 +1199,11 @@ impl DentCraftApp {
     /// Every unit of the case with its current crown.
     fn export_plan(&self) -> Vec<PlanItem> {
         export_step::plan(&self.case.units, |tooth| {
-            let base = self
-                .anatomy
-                .crown(&self.case, tooth)
-                .or_else(|| self.pontic.crown(&self.case, &self.objects, tooth))?;
+            let base = self.anatomy.crown(&self.case, tooth).or_else(|| {
+                let neighbours = self.pontic_neighbour_anchors(tooth);
+                self.pontic
+                    .crown(&self.case, &self.objects, tooth, &neighbours)
+            })?;
             Some(
                 self.contacts
                     .adapted(&self.case, &self.objects, tooth, &base)
@@ -1936,7 +1938,11 @@ impl DentCraftApp {
                         .adapted(&self.case, &self.objects, tooth, &base)
                         .unwrap_or(base)
                 })
-                .or_else(|| self.pontic.crown(&self.case, &self.objects, tooth));
+                .or_else(|| {
+                    let neighbours = self.pontic_neighbour_anchors(tooth);
+                    self.pontic
+                        .crown(&self.case, &self.objects, tooth, &neighbours)
+                });
             if let Some(c) = crown {
                 parts.push(DesignPart {
                     kind: PartKind::Crown,
@@ -2651,9 +2657,10 @@ impl DentCraftApp {
                     inner.error.filter(|_| inner.has_margin && inner.has_axis),
                 )
             }),
-            pontic: self
-                .tooth
-                .map(|t| self.pontic.card(&self.case, &self.objects, t)),
+            pontic: self.tooth.map(|t| {
+                let neighbours = self.pontic_neighbour_anchors(t);
+                self.pontic.card(&self.case, &self.objects, t, &neighbours)
+            }),
             contacts: self.tooth.map(|t| {
                 let inner = self.inner.card(&self.case.design, &self.case.material, t);
                 let base = self.anatomy.crown(&self.case, t);
@@ -3037,7 +3044,11 @@ impl DentCraftApp {
                 .filter_map(|u| {
                     self.anatomy
                         .crown(&self.case, u.tooth)
-                        .or_else(|| self.pontic.crown(&self.case, &self.objects, u.tooth))?
+                        .or_else(|| {
+                            let neighbours = self.pontic_neighbour_anchors(u.tooth);
+                            self.pontic
+                                .crown(&self.case, &self.objects, u.tooth, &neighbours)
+                        })?
                         .mesh
                         .bounds()
                 })
@@ -3319,7 +3330,10 @@ impl DentCraftApp {
         let contacts = self
             .contacts
             .card(&self.case, &self.objects, tooth, base.as_ref(), None);
-        let pontic = self.pontic.card(&self.case, &self.objects, tooth);
+        let pontic_neighbours = self.pontic_neighbour_anchors(tooth);
+        let pontic = self
+            .pontic
+            .card(&self.case, &self.objects, tooth, &pontic_neighbours);
         let cards = [
             (
                 "Insertion axis",

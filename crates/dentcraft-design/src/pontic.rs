@@ -43,6 +43,9 @@ const SANITARY_EDGE_RELIEF_MM: f64 = 0.3;
 const TARGET_BASE_EDGE_MM: f64 = 0.35;
 /// Adaptive refinement threshold (mm) on triangle midpoints and centroids.
 const ADAPTIVE_ERROR_MM: f64 = 0.015;
+/// Minimum dot product between a gingiva face normal and the occlusal axis for a face to count
+/// as ridge tissue rather than a steep neighbouring tooth wall (~70° max ridge slope).
+const MIN_TISSUE_NORMAL_DOT: f64 = 0.35;
 /// Safety cap on vertices during conformal refinement.
 const MAX_VERTICES: usize = 80_000;
 
@@ -126,6 +129,12 @@ pub struct PonticBaseReport {
     pub mean_contact_distance: f64,
     /// Effective target clearance used at the contact zone (mm).
     pub target_clearance: f64,
+    /// Maximum clearance shortfall across the tissue-facing base (mm): the largest amount by
+    /// which any sample falls below its profile target (e.g. ceiling clamp or solver fallback).
+    pub max_shortfall: f64,
+    /// Number of base vertices where the height solver used a bounded fallback or hit the
+    /// occlusal ceiling clamp instead of reaching the target clearance.
+    pub clamped_vertices: usize,
     /// Number of tissue-facing base triangles adapted to the ridge.
     pub base_triangles: usize,
 }
@@ -205,6 +214,10 @@ pub fn pontic_base(
     let pontic_height = (bounds_z.1 - bounds_z.0).max(0.5);
     let min_thick = (0.25 * pontic_height).clamp(0.1, 0.5);
 
+    // Drop disconnected elevated surfaces (such as the occlusal cap of an adjacent abutment
+    // separated from the ridge by its filtered vertical walls) that do not lie under the base.
+    let gingiva_field = gingiva_field.restrict_to_base_hits(&mesh, &base_verts, frame, ray_top)?;
+
     let seed_heights =
         compute_gingiva_seed_heights(&mesh, &base_verts, frame, &gingiva_field, ray_top)?;
 
@@ -220,19 +233,21 @@ pub fn pontic_base(
         min_thick,
     };
 
-    let solved_base: Vec<(usize, f64)> = base_verts
+    let solved_base: Vec<(usize, f64, bool)> = base_verts
         .par_iter()
         .map(|&v| {
             let p = mesh.positions[v];
             let xy = frame.project(p);
-            let h = solver.solve_xy(xy, seed_heights[v]);
-            (v, h)
+            let (h, clamped) = solver.solve_xy(xy, seed_heights[v]);
+            (v, h, clamped)
         })
         .collect();
 
     let mut is_base_vert = vec![false; mesh.positions.len()];
-    for &(v, h) in &solved_base {
+    let mut clamped_vert = vec![false; mesh.positions.len()];
+    for &(v, h, clamped) in &solved_base {
         is_base_vert[v] = true;
+        clamped_vert[v] = clamped;
         let xy = frame.project(mesh.positions[v]);
         mesh.positions[v] = frame.lift(xy, h);
     }
@@ -249,9 +264,10 @@ pub fn pontic_base(
 
     // Targeted adaptive subdivision on any base triangle whose edge midpoints or centroid
     // still deviate from the analytical target distance (e.g., over sharp ridge crests or noise).
-    adaptive_refine_base(&mut mesh, &mut is_base, &solver);
+    adaptive_refine_base(&mut mesh, &mut is_base, &mut clamped_vert, &solver);
 
-    let report = measure_report(&mesh, &is_base, frame, lateral, &gingiva_field, params);
+    let clamped_vertices = clamped_vert.iter().filter(|&&c| c).count();
+    let report = measure_report(&mesh, &is_base, &solver, clamped_vertices);
     let base_triangles = is_base
         .iter()
         .enumerate()
@@ -366,6 +382,27 @@ impl GingivaField {
             }
         }
 
+        // Ignore faces nearly parallel to the occlusal axis (or facing away) so vertical walls
+        // of neighbouring abutment teeth do not act as gingiva tissue.
+        let tissue_tris: Vec<u32> = (0..mesh.triangles.len())
+            .filter(|&i| {
+                mesh.triangle_cross(i).normalize_or_zero().dot(occlusal) >= MIN_TISSUE_NORMAL_DOT
+            })
+            .map(|i| i as u32)
+            .collect();
+        if tissue_tris.is_empty() {
+            return Err(DesignError::NoSurfaceSamples);
+        }
+        let mesh = if tissue_tris.len() < mesh.triangles.len() {
+            mesh.extract_triangles(&tissue_tris)
+        } else {
+            mesh
+        };
+
+        Ok(Self::from_clean_tissue(mesh, occlusal))
+    }
+
+    fn from_clean_tissue(mesh: TriMesh, occlusal: DVec3) -> Self {
         let tri_normals: Vec<DVec3> = (0..mesh.triangles.len())
             .map(|i| mesh.triangle_cross(i).normalize_or_zero())
             .collect();
@@ -399,13 +436,62 @@ impl GingivaField {
         }
 
         let bvh = Bvh::build(&mesh);
-        Ok(Self {
+        Self {
             mesh,
             bvh,
             tri_normals,
             vertex_normals,
             edge_normals,
-        })
+        }
+    }
+
+    /// Retains only the connected tissue components that are actually hit by downward rays from
+    /// the pontic's base vertices. When vertical walls of an adjacent tooth were removed above,
+    /// its occlusal top cap becomes a separate component outside the pontic footprint and is
+    /// discarded here.
+    fn restrict_to_base_hits(
+        self,
+        pontic: &TriMesh,
+        base_verts: &[usize],
+        frame: Frame,
+        ray_top: f64,
+    ) -> Result<Self, DesignError> {
+        let components = self.mesh.connected_components();
+        if components.len() <= 1 {
+            return Ok(self);
+        }
+        let mut tri_comp = vec![0usize; self.mesh.triangles.len()];
+        for (c, tris) in components.iter().enumerate() {
+            for &t in tris {
+                tri_comp[t as usize] = c;
+            }
+        }
+        let hit_tris: Vec<u32> = base_verts
+            .par_iter()
+            .filter_map(|&v| {
+                let xy = frame.project(pontic.positions[v]);
+                let origin = frame.lift(xy, ray_top);
+                self.bvh
+                    .raycast(&self.mesh, origin, -frame.w)
+                    .map(|hit| hit.triangle)
+            })
+            .collect();
+        if hit_tris.is_empty() {
+            return Err(DesignError::NoSurfaceSamples);
+        }
+        let mut keep_comp = vec![false; components.len()];
+        for t in hit_tris {
+            keep_comp[tri_comp[t as usize]] = true;
+        }
+        if keep_comp.iter().all(|&k| k) {
+            return Ok(self);
+        }
+        let kept: Vec<u32> = (0..self.mesh.triangles.len())
+            .filter(|&i| keep_comp[tri_comp[i]])
+            .map(|i| i as u32)
+            .collect();
+        let submesh = self.mesh.extract_triangles(&kept);
+        Ok(Self::from_clean_tissue(submesh, frame.w))
     }
 
     fn max_height(&self, frame: Frame) -> f64 {
@@ -987,9 +1073,10 @@ impl HeightSolver<'_> {
             + pontic_base_profile_relief(self.params.base_type, nx, ny)
     }
 
-    fn solve_xy(&self, xy: DVec2, seed_h: f64) -> f64 {
+    /// Returns `(solved_height, clamped_or_fallback)`.
+    fn solve_xy(&self, xy: DVec2, seed_h: f64) -> (f64, bool) {
         let target_d = self.target_distance(xy);
-        let h_target = self.solve_signed_distance(xy, seed_h, target_d);
+        let (h_target, fallback) = self.solve_signed_distance(xy, seed_h, target_d);
         let ceiling = self
             .occlusal_bvh
             .raycast(
@@ -1006,31 +1093,49 @@ impl HeightSolver<'_> {
                 )
             })
             .map_or(self.z_max_pontic, |hit| self.frame.height(hit.point));
-        h_target.min(ceiling - self.min_thick)
+        let max_h = ceiling - self.min_thick;
+        if h_target > max_h + 1e-6 {
+            (max_h, true)
+        } else {
+            (h_target.min(max_h), fallback)
+        }
     }
 
-    fn solve_signed_distance(&self, xy: DVec2, h0: f64, target_d: f64) -> f64 {
+    /// Solves `signed_distance(lift(xy, h)) == target_d` along the occlusal axis. Returns
+    /// `(height, used_fallback)`; when the expanding search cannot bracket `target_d`, falls
+    /// back to a bounded axial height (`h0 + max(target_d, 0)` upward, or closest bracket sample
+    /// downward) rather than letting the vertex rise unboundedly.
+    fn solve_signed_distance(&self, xy: DVec2, h0: f64, target_d: f64) -> (f64, bool) {
         let sd = |h: f64| self.gingiva.signed_distance(self.frame.lift(xy, h));
         let s0 = sd(h0);
-        if !s0.is_finite() || (s0 - target_d).abs() < 1e-5 {
-            return h0;
+        if !s0.is_finite() {
+            return (h0 + target_d.max(0.0), true);
+        }
+        if (s0 - target_d).abs() < 1e-5 {
+            return (h0, false);
         }
         if s0 < target_d {
+            let max_rise = (target_d.max(0.0) * 4.0 + 2.0).min(15.0);
             let mut lo = h0;
             let mut step = (target_d - s0).max(0.05);
-            let mut hi = h0 + step;
+            let mut hi = (h0 + step).min(h0 + max_rise);
             let mut s_hi = sd(hi);
+            let mut prev_s = s0;
             for _ in 0..16 {
-                if s_hi >= target_d || hi - h0 > 30.0 {
+                if !s_hi.is_finite() || s_hi >= target_d || hi >= h0 + max_rise - 1e-9 {
                     break;
                 }
+                if s_hi <= prev_s + 1e-5 {
+                    break;
+                }
+                prev_s = s_hi;
                 lo = hi;
                 step *= 2.0;
-                hi = h0 + step;
+                hi = (h0 + step).min(h0 + max_rise);
                 s_hi = sd(hi);
             }
-            if s_hi < target_d {
-                return hi;
+            if !s_hi.is_finite() || s_hi < target_d {
+                return (h0 + target_d.max(0.0), true);
             }
             for _ in 0..28 {
                 let mid = 0.5 * (lo + hi);
@@ -1040,7 +1145,7 @@ impl HeightSolver<'_> {
                     hi = mid;
                 }
             }
-            0.5 * (lo + hi)
+            (0.5 * (lo + hi), false)
         } else {
             let mut hi = h0;
             let mut step = (s0 - target_d).max(0.05);
@@ -1054,7 +1159,7 @@ impl HeightSolver<'_> {
                     best_err = err;
                     best_h = lo;
                 }
-                if s_lo <= target_d || h0 - lo > 10.0 {
+                if !s_lo.is_finite() || s_lo <= target_d || h0 - lo > 10.0 {
                     break;
                 }
                 let prev = s_lo;
@@ -1066,8 +1171,8 @@ impl HeightSolver<'_> {
                     break;
                 }
             }
-            if s_lo > target_d {
-                return best_h;
+            if !s_lo.is_finite() || s_lo > target_d {
+                return (best_h, true);
             }
             for _ in 0..28 {
                 let mid = 0.5 * (lo + hi);
@@ -1077,7 +1182,7 @@ impl HeightSolver<'_> {
                     lo = mid;
                 }
             }
-            0.5 * (lo + hi)
+            (0.5 * (lo + hi), false)
         }
     }
 }
@@ -1200,13 +1305,25 @@ fn blend_side_walls(
 
 /// Refines any base triangle whose edge midpoints or centroid deviate from the target distance
 /// by more than [`ADAPTIVE_ERROR_MM`] and snaps the newly added vertices onto the target surface.
-fn adaptive_refine_base(mesh: &mut TriMesh, is_base: &mut Vec<bool>, solver: &HeightSolver<'_>) {
+fn adaptive_refine_base(
+    mesh: &mut TriMesh,
+    is_base: &mut Vec<bool>,
+    clamped_vert: &mut Vec<bool>,
+    solver: &HeightSolver<'_>,
+) {
     for _ in 0..3 {
         let bad_tris: Vec<usize> = is_base
             .par_iter()
             .enumerate()
             .filter_map(|(i, &base)| {
                 if !base {
+                    return None;
+                }
+                let t = mesh.triangles[i];
+                if clamped_vert[t[0] as usize]
+                    && clamped_vert[t[1] as usize]
+                    && clamped_vert[t[2] as usize]
+                {
                     return None;
                 }
                 let [a, b, c] = mesh.triangle(i);
@@ -1232,6 +1349,9 @@ fn adaptive_refine_base(mesh: &mut TriMesh, is_base: &mut Vec<bool>, solver: &He
         for i in bad_tris {
             let t = mesh.triangles[i];
             for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                if clamped_vert[a as usize] && clamped_vert[b as usize] {
+                    continue;
+                }
                 let edge = if a < b { (a, b) } else { (b, a) };
                 if mesh.positions[a as usize].distance(mesh.positions[b as usize]) > 0.03 {
                     marked.insert(edge);
@@ -1242,7 +1362,8 @@ fn adaptive_refine_base(mesh: &mut TriMesh, is_base: &mut Vec<bool>, solver: &He
             break;
         }
         let created = split_marked_edges(mesh, is_base, &marked);
-        let snapped: Vec<(u32, f64)> = created
+        clamped_vert.resize(mesh.positions.len(), false);
+        let snapped: Vec<(u32, f64, bool)> = created
             .par_iter()
             .map(|&idx| {
                 let p = mesh.positions[idx as usize];
@@ -1251,10 +1372,12 @@ fn adaptive_refine_base(mesh: &mut TriMesh, is_base: &mut Vec<bool>, solver: &He
                     .gingiva
                     .ray_height(solver.frame, xy, solver.ray_top)
                     .unwrap_or_else(|| solver.frame.height(p));
-                (idx, solver.solve_xy(xy, seed))
+                let (h, clamped) = solver.solve_xy(xy, seed);
+                (idx, h, clamped)
             })
             .collect();
-        for (idx, h) in snapped {
+        for (idx, h, clamped) in snapped {
+            clamped_vert[idx as usize] = clamped;
             let xy = solver.frame.project(mesh.positions[idx as usize]);
             mesh.positions[idx as usize] = solver.frame.lift(xy, h);
         }
@@ -1264,17 +1387,15 @@ fn adaptive_refine_base(mesh: &mut TriMesh, is_base: &mut Vec<bool>, solver: &He
 fn measure_report(
     mesh: &TriMesh,
     is_base: &[bool],
-    frame: Frame,
-    lateral: LateralExtent,
-    gingiva: &GingivaField,
-    params: &PonticBaseParams,
+    solver: &HeightSolver<'_>,
+    clamped_vertices: usize,
 ) -> PonticBaseReport {
     let base_indices: Vec<usize> = is_base
         .iter()
         .enumerate()
         .filter_map(|(i, &b)| b.then_some(i))
         .collect();
-    let per_tri: Vec<(f64, f64, f64, usize)> = base_indices
+    let per_tri: Vec<(f64, f64, f64, usize, f64)> = base_indices
         .par_iter()
         .map(|&i| {
             let [a, b, c] = mesh.triangle(i);
@@ -1291,20 +1412,24 @@ fn measure_report(
             let mut max_c = f64::NEG_INFINITY;
             let mut sum_c = 0.0;
             let mut cnt_c = 0usize;
+            let mut max_s = 0.0_f64;
             for p in samples {
-                let d = gingiva.signed_distance(p);
+                let d = solver.gingiva.signed_distance(p);
                 if !d.is_finite() {
                     continue;
                 }
                 min_d = min_d.min(d);
-                let (nx, ny) = lateral.normalize(frame.project(p));
-                if pontic_base_profile_relief(params.base_type, nx, ny) < 1e-6 {
+                let (nx, ny) = solver.lateral.normalize(solver.frame.project(p));
+                let relief = pontic_base_profile_relief(solver.params.base_type, nx, ny);
+                let target = solver.params.effective_clearance() + relief;
+                max_s = max_s.max((target - d).max(0.0));
+                if relief < 1e-6 {
                     max_c = max_c.max(d);
                     sum_c += d;
                     cnt_c += 1;
                 }
             }
-            (min_d, max_c, sum_c, cnt_c)
+            (min_d, max_c, sum_c, cnt_c, max_s)
         })
         .collect();
 
@@ -1312,11 +1437,13 @@ fn measure_report(
     let mut max_contact_distance = f64::NEG_INFINITY;
     let mut sum_contact = 0.0;
     let mut count_contact = 0usize;
-    for (mn, mx, s, c) in per_tri {
+    let mut max_shortfall = 0.0_f64;
+    for (mn, mx, s, c, ms) in per_tri {
         min_distance = min_distance.min(mn);
         max_contact_distance = max_contact_distance.max(mx);
         sum_contact += s;
         count_contact += c;
+        max_shortfall = max_shortfall.max(ms);
     }
     let mean_contact_distance = if count_contact > 0 {
         sum_contact / count_contact as f64
@@ -1330,7 +1457,9 @@ fn measure_report(
         min_distance,
         max_contact_distance,
         mean_contact_distance,
-        target_clearance: params.effective_clearance(),
+        target_clearance: solver.params.effective_clearance(),
+        max_shortfall,
+        clamped_vertices,
         base_triangles: base_indices.len(),
     }
 }
@@ -1821,5 +1950,151 @@ mod tests {
 
         let built = pontic_base(&ridge, &soup, &params).unwrap();
         assert_base_matches_profile(&ridge, &built, &params, 0.05);
+    }
+
+    #[test]
+    fn steep_neighbouring_wall_does_not_pull_base_into_a_fin() {
+        let ridge = synthetic_ridge(10.0, 8.0, 48, 40, 1.5, 0.0);
+        let pontic = closed_block(3.5, 3.0, 1.5, 9.0);
+
+        // Case 1: separate tall (7 mm) and short (3 mm) abutment blocks 0.5 mm from the pontic.
+        let mut ridge_with_abutments = ridge.clone();
+        let mut tall_abutment = closed_block(2.5, 3.5, -1.0, 7.5);
+        for p in &mut tall_abutment.positions {
+            p.x += 6.5; // -X wall sits at x = 4.0 (0.5 mm from pontic +X wall at 3.5)
+        }
+        ridge_with_abutments.merge(&tall_abutment);
+        let mut short_abutment = closed_block(2.5, 3.5, -1.0, 3.5);
+        for p in &mut short_abutment.positions {
+            p.x -= 6.5; // +X wall sits at x = -4.0 (0.5 mm from pontic -X wall at -3.5)
+        }
+        ridge_with_abutments.merge(&short_abutment);
+
+        // Case 2: continuous jaw mesh where the ridge itself steps steeply up 7 mm at x = 4.0.
+        let mut continuous_wall = synthetic_ridge(10.0, 8.0, 80, 40, 1.5, 0.0);
+        for p in &mut continuous_wall.positions {
+            if p.x > 4.01 {
+                p.z += 7.0;
+            }
+        }
+
+        for (label, gingiva) in [
+            ("abutment blocks", &ridge_with_abutments),
+            ("continuous steep wall", &continuous_wall),
+        ] {
+            for (base_type, clearance, max_expected_z) in [
+                (PonticBaseType::Sanitary, 0.0, 3.6),
+                (PonticBaseType::ModifiedRidgeLap, 0.5, 2.6),
+            ] {
+                let params = PonticBaseParams {
+                    base_type,
+                    clearance,
+                    occlusal: DVec3::Z,
+                    facial: Some(DVec3::Y),
+                    ..PonticBaseParams::default()
+                };
+                let built = pontic_base(gingiva, &pontic, &params).unwrap();
+                assert_base_matches_profile(&ridge, &built, &params, 0.05);
+                let max_base_z = built
+                    .base_triangles
+                    .iter()
+                    .flat_map(|&ti| built.mesh.triangle(ti as usize))
+                    .map(|p| p.z)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                assert!(
+                    max_base_z <= max_expected_z,
+                    "{label} {base_type:?} formed a fin: max_base_z = {max_base_z:.3} > {max_expected_z}"
+                );
+                assert!(
+                    built.report.base_triangles < 6_000,
+                    "{label} {base_type:?} exploded to {} base triangles",
+                    built.report.base_triangles
+                );
+                assert!(
+                    built.report.max_shortfall <= 0.05,
+                    "{label} {base_type:?} unexpected shortfall {:.4}",
+                    built.report.max_shortfall
+                );
+                assert_eq!(built.report.clamped_vertices, 0, "{label} {base_type:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn solver_fallback_is_bounded_and_shortfall_is_reported() {
+        // Direct solver test: a vertical wall 0.5 mm away keeps signed distance <= 0.5 mm at
+        // every height, so target_d = 2.0 cannot be reached; the fallback must stay at h0 + target.
+        let floor_and_wall = TriMesh::new(
+            vec![
+                DVec3::new(-5.0, -5.0, 0.0),
+                DVec3::new(4.0, -5.0, 0.0),
+                DVec3::new(4.0, 5.0, 0.0),
+                DVec3::new(-5.0, 5.0, 0.0),
+                DVec3::new(4.0, -5.0, 20.0),
+                DVec3::new(4.0, 5.0, 20.0),
+            ],
+            vec![
+                [0, 1, 2],
+                [0, 2, 3], // floor (+Z)
+                [1, 4, 5],
+                [1, 5, 2], // vertical wall (-X, facing x = 3.5)
+            ],
+        );
+        let field = GingivaField::from_clean_tissue(floor_and_wall, DVec3::Z);
+        let pontic = closed_block(3.5, 3.0, 1.5, 9.0);
+        let frame = Frame {
+            origin: DVec3::ZERO,
+            u: DVec3::X,
+            v: DVec3::Y,
+            w: DVec3::Z,
+        };
+        let lateral = LateralExtent::from_mesh(&pontic, frame);
+        let occlusal_bvh = Bvh::build(&pontic);
+        let params = PonticBaseParams {
+            base_type: PonticBaseType::Sanitary,
+            clearance: 0.0,
+            occlusal: DVec3::Z,
+            facial: Some(DVec3::Y),
+            ..PonticBaseParams::default()
+        };
+        let solver = HeightSolver {
+            frame,
+            lateral,
+            gingiva: &field,
+            occlusal_mesh: &pontic,
+            occlusal_bvh: &occlusal_bvh,
+            params: &params,
+            ray_top: 25.0,
+            z_max_pontic: 9.0,
+            min_thick: 0.5,
+        };
+        let (h, fallback) = solver.solve_signed_distance(DVec2::new(3.5, 0.0), 0.0, 2.0);
+        assert!(fallback, "unreachable target must report fallback");
+        assert!(
+            (h - 2.0).abs() < 1e-9,
+            "fallback must be bounded at seed + target (2.0), got {h}"
+        );
+
+        // End-to-end test: a short pontic cannot leave a 2.0 mm sanitary gap without hitting the
+        // occlusal ceiling clamp; the report must disclose the shortfall without exploding triangles.
+        let ridge = synthetic_ridge(10.0, 8.0, 32, 24, 1.0, 0.0);
+        let short_pontic = closed_block(3.5, 3.0, 1.0, 2.5);
+        let built = pontic_base(&ridge, &short_pontic, &params).unwrap();
+        assert!(built.mesh.is_closed());
+        assert!(built.mesh.is_consistently_oriented());
+        assert!(
+            built.report.clamped_vertices > 0,
+            "expected clamped vertices on short pontic"
+        );
+        assert!(
+            built.report.max_shortfall > 0.5,
+            "expected > 0.5 mm shortfall on short pontic, got {:.4}",
+            built.report.max_shortfall
+        );
+        assert!(
+            built.report.base_triangles < 6_000,
+            "shortfall must not cause triangle explosion: {}",
+            built.report.base_triangles
+        );
     }
 }
