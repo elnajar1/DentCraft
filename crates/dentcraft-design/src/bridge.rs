@@ -47,30 +47,119 @@ pub struct MergedBridge {
 }
 
 impl MergedBridge {
-    /// Returns a simplified copy within `max_error` (mm) with every abutment margin vertex locked,
-    /// certified to remain closed, manifold and free of self-intersections both in `f64` and after
-    /// `f32` STL quantization. Falls back to locking sharp connector seams first, and to the
-    /// unsimplified merged mesh if simplification cannot preserve those invariants.
-    pub fn simplified(&self, max_error: f64) -> TriMesh {
+    /// Returns a mesh certified to remain closed, oriented, single-component and free of
+    /// self-intersections both in `f64` and after `f32` STL quantization, with every abutment
+    /// margin kept within [`MAX_MARGIN_DEVIATION_MM`].
+    ///
+    /// When `simplify_max_error` is `Some(max_error)`, simplifies within `max_error` (mm) with
+    /// every abutment margin vertex locked, falling back to locking sharp connector seams and then
+    /// to the unsimplified merged mesh. On the unsimplified path (and on simplification fallback),
+    /// validates the mesh after `f32` quantization and cleans sub-`f32` seam slivers if needed.
+    pub fn export_mesh(&self, simplify_max_error: Option<f64>) -> Result<TriMesh, DesignError> {
+        if let Some(max_error) = simplify_max_error
+            && (!max_error.is_finite() || max_error < 0.0)
+        {
+            return Err(DesignError::InvalidParameter(
+                "max_error must be finite and non-negative",
+            ));
+        }
+
+        let margin_points: Vec<DVec3> = self
+            .margin_vertices
+            .iter()
+            .filter_map(|&v| self.mesh.positions.get(v as usize).copied())
+            .collect();
         let mut margin_locked = vec![false; self.mesh.positions.len()];
         for &v in &self.margin_vertices {
             if let Some(slot) = margin_locked.get_mut(v as usize) {
                 *slot = true;
             }
         }
-        if let Some(mesh) = try_certified_decimate(&self.mesh, max_error, margin_locked.clone()) {
-            return mesh;
+
+        if let Some(max_error) = simplify_max_error {
+            if let Some(mesh) =
+                try_certified_decimate(&self.mesh, max_error, margin_locked.clone(), &margin_points)
+            {
+                return Ok(mesh);
+            }
+            let mut seam_locked = margin_locked.clone();
+            lock_sharp_creases(&self.mesh, 0.8, &mut seam_locked);
+            if let Some(mesh) =
+                try_certified_decimate(&self.mesh, max_error, seam_locked, &margin_points)
+            {
+                return Ok(mesh);
+            }
         }
-        let mut seam_locked = margin_locked;
-        lock_sharp_creases(&self.mesh, 0.8, &mut seam_locked);
-        if let Some(mesh) = try_certified_decimate(&self.mesh, max_error, seam_locked) {
-            return mesh;
+
+        if let Some(mesh) = certify_for_stl(&self.mesh, &margin_points) {
+            return Ok(mesh);
         }
-        self.mesh.clone()
+        if let Some(mesh) = try_clean_f32_slivers(&self.mesh, &margin_locked, &margin_points) {
+            return Ok(mesh);
+        }
+        Err(DesignError::BridgeMergeFailed(
+            "merged mesh does not remain a closed, self-intersection-free manifold after f32 STL quantization"
+                .into(),
+        ))
+    }
+
+    /// Returns a simplified copy within `max_error` (mm) with every abutment margin vertex locked,
+    /// certified to remain closed, manifold and free of self-intersections both in `f64` and after
+    /// `f32` STL quantization. Falls back to locking sharp connector seams first, and to the
+    /// `f32`-certified unsimplified mesh if simplification cannot preserve those invariants.
+    pub fn simplified(&self, max_error: f64) -> Result<TriMesh, DesignError> {
+        self.export_mesh(Some(max_error))
     }
 }
 
-fn try_certified_decimate(mesh: &TriMesh, max_error: f64, locked: Vec<bool>) -> Option<TriMesh> {
+fn is_valid_solid(mesh: &TriMesh) -> bool {
+    mesh.is_closed()
+        && mesh.non_manifold_edge_count() == 0
+        && mesh.is_consistently_oriented()
+        && mesh.connected_components().len() == 1
+        && mesh.signed_volume() > 0.0
+        && !mesh.has_self_intersections()
+}
+
+fn quantize_for_stl(mesh: &TriMesh) -> TriMesh {
+    let mut quantized = TriMesh::new(
+        mesh.positions
+            .iter()
+            .map(|p| p.as_vec3().as_dvec3())
+            .collect(),
+        mesh.triangles.clone(),
+    );
+    quantized.weld(0.0);
+    quantized
+}
+
+fn certify_for_stl(mesh: &TriMesh, margin_points: &[DVec3]) -> Option<TriMesh> {
+    if !is_valid_solid(mesh) {
+        return None;
+    }
+    let quantized = quantize_for_stl(mesh);
+    if !is_valid_solid(&quantized) {
+        return None;
+    }
+    if !margin_points.is_empty() {
+        let (_, max_dev) = locate_margin_vertices(&quantized, margin_points).ok()?;
+        if max_dev > MAX_MARGIN_DEVIATION_MM {
+            return None;
+        }
+    }
+    if quantized.triangle_count() == mesh.triangle_count() {
+        Some(mesh.clone())
+    } else {
+        Some(quantized)
+    }
+}
+
+fn try_certified_decimate(
+    mesh: &TriMesh,
+    max_error: f64,
+    locked: Vec<bool>,
+    margin_points: &[DVec3],
+) -> Option<TriMesh> {
     let (candidate, _) = decimate(
         mesh,
         &DecimateOptions {
@@ -81,32 +170,61 @@ fn try_certified_decimate(mesh: &TriMesh, max_error: f64, locked: Vec<bool>) -> 
         },
     )
     .ok()?;
-    if !candidate.is_closed()
-        || candidate.non_manifold_edge_count() > 0
-        || !candidate.is_consistently_oriented()
-        || candidate.connected_components().len() != 1
-        || candidate.has_self_intersections()
-    {
+    certify_for_stl(&candidate, margin_points)
+}
+
+fn try_clean_f32_slivers(
+    mesh: &TriMesh,
+    margin_locked: &[bool],
+    margin_points: &[DVec3],
+) -> Option<TriMesh> {
+    let max_coord = mesh
+        .positions
+        .iter()
+        .flat_map(|p| p.to_array())
+        .map(f64::abs)
+        .fold(1.0_f64, f64::max);
+    let ulp = ((max_coord as f32).next_up() - (max_coord as f32)) as f64;
+    let short_edge_sq = (ulp * 16.0).max(1e-4).powi(2);
+
+    let mut local_locked = vec![true; mesh.positions.len()];
+    let mut f32_seen: HashMap<[u32; 3], u32> = HashMap::with_capacity(mesh.positions.len());
+    for (i, &p) in mesh.positions.iter().enumerate() {
+        let key = p
+            .as_vec3()
+            .to_array()
+            .map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+        if let Some(&prev) = f32_seen.get(&key) {
+            if !margin_locked[prev as usize] {
+                local_locked[prev as usize] = false;
+            }
+            if !margin_locked[i] {
+                local_locked[i] = false;
+            }
+        } else {
+            f32_seen.insert(key, i as u32);
+        }
+    }
+    for (ti, &tri) in mesh.triangles.iter().enumerate() {
+        let pts = tri.map(|v| mesh.positions[v as usize]);
+        let qpts = pts.map(|p| p.as_vec3().as_dvec3());
+        let f64_cross = mesh.triangle_cross(ti);
+        let q_cross = (qpts[1] - qpts[0]).cross(qpts[2] - qpts[0]);
+        let bad_tri = q_cross.length_squared() <= 1e-24 || q_cross.dot(f64_cross) <= 0.0;
+        let has_short = (0..3).any(|k| pts[k].distance_squared(pts[(k + 1) % 3]) <= short_edge_sq);
+        if bad_tri || has_short {
+            for &v in &tri {
+                if !margin_locked[v as usize] {
+                    local_locked[v as usize] = false;
+                }
+            }
+        }
+    }
+    if local_locked.iter().all(|&l| l) {
         return None;
     }
-    let mut quantized = TriMesh::new(
-        candidate
-            .positions
-            .iter()
-            .map(|p| p.as_vec3().as_dvec3())
-            .collect(),
-        candidate.triangles.clone(),
-    );
-    quantized.weld(0.0);
-    if !quantized.is_closed()
-        || quantized.non_manifold_edge_count() > 0
-        || !quantized.is_consistently_oriented()
-        || quantized.connected_components().len() != 1
-        || quantized.has_self_intersections()
-    {
-        return None;
-    }
-    Some(candidate)
+    let max_error = (ulp * 8.0).clamp(1e-4, 0.002);
+    try_certified_decimate(mesh, max_error, local_locked, margin_points)
 }
 
 fn lock_sharp_creases(mesh: &TriMesh, min_cos: f64, locked: &mut [bool]) {
@@ -204,6 +322,10 @@ pub fn merge_bridge(parts: &[BridgePart<'_>]) -> Result<MergedBridge, DesignErro
 
 /// Convenience wrapper for merging raw closed part meshes (e.g. from the CLI where separate STL
 /// files do not carry crown margin metadata).
+///
+/// Because raw meshes have no abutment margin vertex indices (`margin_vertices` is empty), callers
+/// simplifying the merged result should cap `max_error` at [`MAX_MARGIN_DEVIATION_MM`] (0.01 mm)
+/// so abutment margins cannot drift beyond tolerance.
 pub fn merge_bridge_meshes(meshes: &[&TriMesh]) -> Result<MergedBridge, DesignError> {
     let parts: Vec<BridgePart<'_>> = meshes.iter().map(|&m| BridgePart::Pontic(m)).collect();
     merge_bridge(&parts)
@@ -419,7 +541,7 @@ mod tests {
         );
 
         // Simplify with margin vertices locked, export to binary STL and reload.
-        let simplified = merged.simplified(0.002);
+        let simplified = merged.simplified(0.002).unwrap();
 
         let dir = std::env::temp_dir().join(format!(
             "dentcraft-bridge-scoreboard-{}",
@@ -507,5 +629,267 @@ mod tests {
             merge_bridge_meshes(&[&open]),
             Err(DesignError::InvalidBridgePart(_))
         ));
+    }
+
+    #[test]
+    fn unsimplified_tilted_three_unit_bridge_40mm_from_origin_round_trips_through_stl() {
+        let rot = DQuat::from_axis_angle(DVec3::new(0.4, -0.7, 0.5).normalize(), 0.52);
+        let offset = DVec3::new(31.4, -22.7, 15.8); // ~41.8 mm from origin
+        assert!(offset.length() > 40.0);
+
+        let mut c14 = build_abutment(-8.5);
+        let mut c16 = build_abutment(8.5);
+        let mut pontic = synthetic_pontic();
+        let mut conn_14_15 = synthetic_connector(-5.35, -3.2, 0.0, 3.7, 1.6, 1.2, 24);
+        let mut conn_15_16 = synthetic_connector(3.2, 5.35, 0.0, 3.7, 1.6, 1.2, 24);
+        rotate_crown(&mut c14, rot, offset);
+        rotate_crown(&mut c16, rot, offset);
+        rotate_mesh(&mut pontic, rot, offset);
+        rotate_mesh(&mut conn_14_15, rot, offset);
+        rotate_mesh(&mut conn_15_16, rot, offset);
+
+        let merged = merge_bridge(&[
+            BridgePart::Abutment(&c14),
+            BridgePart::Pontic(&pontic),
+            BridgePart::Abutment(&c16),
+            BridgePart::Connector(&conn_14_15),
+            BridgePart::Connector(&conn_15_16),
+        ])
+        .unwrap();
+
+        let export = merged.export_mesh(None).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-bridge-unsimplified-40mm-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tilted_40mm_unsimplified.stl");
+        dentcraft_io::save_mesh(&path, &export).unwrap();
+        let loaded = dentcraft_io::load_mesh(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(loaded.triangle_count(), export.triangle_count());
+        assert_eq!(loaded.connected_components().len(), 1);
+        assert!(loaded.is_closed());
+        assert_eq!(loaded.non_manifold_edge_count(), 0);
+        assert!(loaded.is_consistently_oriented());
+        assert!(loaded.signed_volume() > 0.0);
+        assert!(!loaded.has_self_intersections());
+
+        let bvh = Bvh::build(&loaded);
+        for crown in [&c14, &c16] {
+            let n = crown.margin_vertices.len();
+            for i in 0..n {
+                let a = crown.mesh.positions[crown.margin_vertices[i] as usize];
+                let b = crown.mesh.positions[crown.margin_vertices[(i + 1) % n] as usize];
+                for sample in [a, a.lerp(b, 0.5)] {
+                    let dist = bvh.closest_point(&loaded, sample).unwrap().distance;
+                    assert!(
+                        dist <= MAX_MARGIN_DEVIATION_MM,
+                        "unsimplified 40 mm margin drifted by {dist:.6} mm"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_mesh_rejects_solid_that_degenerates_under_f32_quantization() {
+        // A 1e-7 mm thick box at ~40 mm from the origin is a valid closed, oriented,
+        // self-intersection-free manifold in f64, but collapses to zero-volume duplicate faces
+        // under f32 STL quantization (1 ULP at 40 mm is ~3.8e-6 mm).
+        let base = DVec3::new(40.0, 0.0, 40.0);
+        let dz = 1e-7;
+        let positions = vec![
+            base + DVec3::new(0.0, 0.0, 0.0),
+            base + DVec3::new(1.0, 0.0, 0.0),
+            base + DVec3::new(1.0, 1.0, 0.0),
+            base + DVec3::new(0.0, 1.0, 0.0),
+            base + DVec3::new(0.0, 0.0, dz),
+            base + DVec3::new(1.0, 0.0, dz),
+            base + DVec3::new(1.0, 1.0, dz),
+            base + DVec3::new(0.0, 1.0, dz),
+        ];
+        let triangles = vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        let thin_box = TriMesh::new(positions, triangles);
+        assert!(is_valid_solid(&thin_box));
+
+        let merged = MergedBridge {
+            report: BridgeReport {
+                components: 1,
+                max_margin_deviation_mm: 0.0,
+                volume_mm3: thin_box.signed_volume(),
+                min_thickness_mm: None,
+            },
+            margin_vertices: (0..8).collect(),
+            mesh: thin_box,
+        };
+
+        assert!(matches!(
+            merged.export_mesh(None),
+            Err(DesignError::BridgeMergeFailed(_))
+        ));
+        assert!(matches!(
+            merged.simplified(0.002),
+            Err(DesignError::BridgeMergeFailed(_))
+        ));
+    }
+
+    fn build_noisy_abutment(center_x: f64, seed: f64) -> (Crown, crate::InnerSurface) {
+        let stump = StumpParams {
+            segments: 96,
+            ..Default::default()
+        };
+        let mut die = prepared_stump(&stump).unwrap();
+        // Deterministic scan-like 6 um radial noise on the steep preparation walls.
+        for p in &mut die.mesh.positions {
+            if p.z > stump.margin_height + 0.5 && p.z < stump.margin_height + stump.height - 0.5 {
+                let radial = DVec3::new(p.x, p.y, 0.0).normalize_or_zero();
+                let noise = 0.006 * (p.x * 73.0 + p.y * 41.0 + p.z * 57.0 + seed).sin();
+                *p += radial * noise;
+            }
+        }
+        let shift = DVec3::new(center_x, 0.0, 0.0);
+        for p in &mut die.mesh.positions {
+            *p += shift;
+        }
+        for p in &mut die.margin {
+            *p += shift;
+        }
+        let inner = inner_surface(
+            &die.mesh,
+            &die.region,
+            &die.margin,
+            die.axis,
+            &InnerSurfaceParams {
+                grid_step: 0.1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (mut template, cervical) = crown_template(4.0, 5.5, 48, 12).unwrap();
+        // Deterministic 15 um scan-like surface noise on the outer anatomy above the cervical ring.
+        for p in &mut template.positions {
+            if p.z > 0.8 {
+                let dir = DVec3::new(p.x, p.y, p.z * 0.3).normalize_or_zero();
+                let noise = 0.015 * (p.x * 53.0 + p.y * 67.0 + p.z * 43.0 + seed).sin();
+                *p += dir * noise;
+            }
+        }
+        let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        let crown = build_crown(
+            &inner,
+            &template,
+            &cervical,
+            placement,
+            &CrownParams::default(),
+        )
+        .unwrap();
+        (crown, inner)
+    }
+
+    #[test]
+    fn noisy_tilted_three_unit_bridge_preserves_margins_and_intaglio_interiors() {
+        let rot = DQuat::from_axis_angle(DVec3::new(-0.55, 0.62, 0.56).normalize(), 0.61);
+        let offset = DVec3::new(-24.5, 29.3, 14.2); // ~40.7 mm from origin
+
+        let (mut c14, mut inner14) = build_noisy_abutment(-8.5, 1.3);
+        let (mut c16, mut inner16) = build_noisy_abutment(8.5, 4.7);
+        let mut pontic = synthetic_pontic();
+        for p in &mut pontic.positions {
+            let dir = (*p - DVec3::new(0.0, 0.0, 4.0)).normalize_or_zero();
+            let noise = 0.015 * (p.x * 61.0 + p.y * 47.0 + p.z * 79.0).sin();
+            *p += dir * noise;
+        }
+        let mut conn_14_15 = synthetic_connector(-5.35, -3.2, 0.0, 3.7, 1.6, 1.2, 24);
+        let mut conn_15_16 = synthetic_connector(3.2, 5.35, 0.0, 3.7, 1.6, 1.2, 24);
+
+        rotate_crown(&mut c14, rot, offset);
+        rotate_crown(&mut c16, rot, offset);
+        rotate_mesh(&mut inner14.mesh, rot, offset);
+        rotate_mesh(&mut inner16.mesh, rot, offset);
+        rotate_mesh(&mut pontic, rot, offset);
+        rotate_mesh(&mut conn_14_15, rot, offset);
+        rotate_mesh(&mut conn_15_16, rot, offset);
+
+        let merged = merge_bridge(&[
+            BridgePart::Abutment(&c14),
+            BridgePart::Pontic(&pontic),
+            BridgePart::Abutment(&c16),
+            BridgePart::Connector(&conn_14_15),
+            BridgePart::Connector(&conn_15_16),
+        ])
+        .unwrap();
+
+        let dir =
+            std::env::temp_dir().join(format!("dentcraft-bridge-noisy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (label, simplify, intaglio_limit) in [
+            ("unsimplified", None, 0.001),
+            ("simplified", Some(0.002), 0.003),
+        ] {
+            let export = merged.export_mesh(simplify).unwrap();
+            let path = dir.join(format!("noisy_{label}.stl"));
+            dentcraft_io::save_mesh(&path, &export).unwrap();
+            let loaded = dentcraft_io::load_mesh(&path).unwrap();
+
+            assert_eq!(loaded.triangle_count(), export.triangle_count(), "{label}");
+            assert_eq!(loaded.connected_components().len(), 1, "{label}");
+            assert!(loaded.is_closed(), "{label}");
+            assert_eq!(loaded.non_manifold_edge_count(), 0, "{label}");
+            assert!(loaded.is_consistently_oriented(), "{label}");
+            assert!(!loaded.has_self_intersections(), "{label}");
+
+            let bvh = Bvh::build(&loaded);
+            for (crown, inner) in [(&c14, &inner14), (&c16, &inner16)] {
+                let n = crown.margin_vertices.len();
+                for i in 0..n {
+                    let a = crown.mesh.positions[crown.margin_vertices[i] as usize];
+                    let b = crown.mesh.positions[crown.margin_vertices[(i + 1) % n] as usize];
+                    for sample in [a, a.lerp(b, 0.5)] {
+                        let dist = bvh.closest_point(&loaded, sample).unwrap().distance;
+                        assert!(
+                            dist <= MAX_MARGIN_DEVIATION_MM,
+                            "{label}: noisy margin drifted by {dist:.6} mm"
+                        );
+                    }
+                }
+                // Check true 3D distance at every intaglio triangle's vertices, edge midpoints and centroid.
+                for ti in 0..inner.mesh.triangle_count() {
+                    let [a, b, c] = inner.mesh.triangle(ti);
+                    for sample in [
+                        a,
+                        b,
+                        c,
+                        a.lerp(b, 0.5),
+                        b.lerp(c, 0.5),
+                        c.lerp(a, 0.5),
+                        (a + b + c) / 3.0,
+                    ] {
+                        let dist = bvh.closest_point(&loaded, sample).unwrap().distance;
+                        assert!(
+                            dist <= intaglio_limit,
+                            "{label}: noisy intaglio triangle {ti} drifted by {dist:.6} mm (limit {intaglio_limit})"
+                        );
+                    }
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

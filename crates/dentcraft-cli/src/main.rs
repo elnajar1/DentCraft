@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, error::ErrorKind};
 use dentcraft_anatomy::{split_setup, write_library};
 use dentcraft_case::{Case, Connector, Fdi, RestorationKind, Unit};
-use dentcraft_design::merge_bridge_meshes;
+use dentcraft_design::{MAX_MARGIN_DEVIATION_MM, merge_bridge_meshes};
 use dentcraft_io::{load_mesh, save_mesh};
 use dentcraft_mesh::TriMesh;
 use dentcraft_workflow::plan;
@@ -84,7 +84,8 @@ enum BridgeCommand {
         /// Simplify the merged mesh before writing (max error controlled by --max-error).
         #[arg(long)]
         simplify: bool,
-        /// Maximum surface error in millimetres when --simplify is enabled.
+        /// Maximum surface error in millimetres when --simplify is enabled (capped at 0.01 mm
+        /// because raw mesh inputs do not carry locked abutment margin metadata).
         #[arg(long, default_value_t = 0.002, value_name = "MM")]
         max_error: f64,
     },
@@ -115,15 +116,20 @@ fn library_from_setup(setup: &TriMesh, out: &Path) -> Result<String, String> {
 }
 
 /// Loads `parts`, unions them into one closed, manifold, self-intersection-free bridge mesh,
-/// optionally simplifies within `max_error`, and writes one mesh file to `output`.
+/// optionally simplifies within `max_error` (capped at [`MAX_MARGIN_DEVIATION_MM`] because raw
+/// meshes carry no locked margin metadata), certifies the result after `f32` STL quantization,
+/// and writes one mesh file to `output`.
 fn export_bridge(
     parts: &[PathBuf],
     output: &Path,
     simplify: bool,
     max_error: f64,
 ) -> Result<String, String> {
-    if simplify && (!max_error.is_finite() || max_error < 0.0) {
-        return Err("--max-error must be a non-negative number of millimetres".into());
+    if simplify && !(0.0..=MAX_MARGIN_DEVIATION_MM).contains(&max_error) {
+        return Err(format!(
+            "--max-error must be between 0 and {MAX_MARGIN_DEVIATION_MM} mm \
+             (raw mesh inputs do not carry locked margin metadata)"
+        ));
     }
     let meshes: Vec<TriMesh> = parts
         .iter()
@@ -131,14 +137,10 @@ fn export_bridge(
         .collect::<Result<_, _>>()?;
     let refs: Vec<&TriMesh> = meshes.iter().collect();
     let merged = merge_bridge_meshes(&refs).map_err(|e| e.to_string())?;
-    let simplified;
-    let mesh = if simplify {
-        simplified = merged.simplified(max_error);
-        &simplified
-    } else {
-        &merged.mesh
-    };
-    save_mesh(output, mesh).map_err(|e| e.to_string())?;
+    let mesh = merged
+        .export_mesh(simplify.then_some(max_error))
+        .map_err(|e| e.to_string())?;
+    save_mesh(output, &mesh).map_err(|e| e.to_string())?;
     Ok(format!(
         "wrote {}: {} vertices, {} triangles, {} component, closed, volume {:.3} mm3\n",
         output.display(),
@@ -576,6 +578,56 @@ mod tests {
                     d <= MAX_MARGIN_DEVIATION_MM,
                     "margin vertex {v} shifted by {d:.6} mm"
                 );
+            }
+        }
+
+        // Simplification with --max-error above 0.01 mm is rejected so raw CLI inputs cannot
+        // silently move abutment margins past the 0.01 mm specification.
+        let err = run(Command::Bridge {
+            command: BridgeCommand::Export {
+                parts: part_paths.clone(),
+                output: dir.join("too_coarse.stl"),
+                simplify: true,
+                max_error: 0.05,
+            },
+        })
+        .unwrap_err();
+        assert!(err.contains("0.01"), "{err}");
+
+        // Simplification within the 0.01 mm cap keeps every margin vertex and edge midpoint within
+        // tolerance after STL round-trip.
+        let simplified_out = dir.join("case_16-14_bridge_simplified.stl");
+        let msg = run(Command::Bridge {
+            command: BridgeCommand::Export {
+                parts: part_paths.clone(),
+                output: simplified_out.clone(),
+                simplify: true,
+                max_error: 0.005,
+            },
+        })
+        .unwrap();
+        assert!(msg.contains("1 component, closed"), "{msg}");
+        let loaded_simplified = load_mesh(&simplified_out).unwrap();
+        assert!(loaded_simplified.is_closed());
+        assert_eq!(loaded_simplified.connected_components().len(), 1);
+        assert_eq!(loaded_simplified.non_manifold_edge_count(), 0);
+        assert!(!loaded_simplified.has_self_intersections());
+        let simplified_bvh = Bvh::build(&loaded_simplified);
+        for crown in [&c14, &c16] {
+            let n = crown.margin_vertices.len();
+            for i in 0..n {
+                let a = crown.mesh.positions[crown.margin_vertices[i] as usize];
+                let b = crown.mesh.positions[crown.margin_vertices[(i + 1) % n] as usize];
+                for sample in [a, a.lerp(b, 0.5)] {
+                    let d = simplified_bvh
+                        .closest_point(&loaded_simplified, sample)
+                        .unwrap()
+                        .distance;
+                    assert!(
+                        d <= MAX_MARGIN_DEVIATION_MM,
+                        "CLI simplified margin sample drifted by {d:.6} mm"
+                    );
+                }
             }
         }
 

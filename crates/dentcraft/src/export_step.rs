@@ -87,6 +87,15 @@ impl BridgeUnitMesh {
     }
 }
 
+/// One unit inside a planned multi-unit bridge.
+#[derive(Clone, Debug)]
+pub struct BridgeUnit {
+    pub tooth: Fdi,
+    pub kind: RestorationKind,
+    /// Built geometry for this unit (`None` when missing).
+    pub mesh: Option<BridgeUnitMesh>,
+}
+
 /// One planned export file: either a standalone restoration or a connected multi-unit bridge.
 #[derive(Clone, Debug)]
 pub enum ExportTarget {
@@ -94,10 +103,11 @@ pub enum ExportTarget {
     Bridge {
         /// Teeth of the bridge in arch order (at least two).
         teeth: Vec<Fdi>,
-        /// Built geometry for each unit of the bridge (`None` when missing).
-        units: Vec<(Fdi, Option<BridgeUnitMesh>)>,
-        /// Built connector meshes joining adjacent units of the bridge.
-        connectors: Vec<Arc<TriMesh>>,
+        /// Units of the bridge in arch order, with their built geometry when available.
+        units: Vec<BridgeUnit>,
+        /// Required connectors between adjacent units in arch order, with their built geometry
+        /// when available.
+        connectors: Vec<(Connector, Option<Arc<TriMesh>>)>,
     },
 }
 
@@ -148,14 +158,15 @@ pub fn plan_targets(
                         .and_then(|i| i.crown.clone())
                         .map(BridgeUnitMesh::Abutment)
                 };
-                (tooth, mesh)
+                BridgeUnit { tooth, kind, mesh }
             })
             .collect();
-        let connectors = case
-            .connectors
-            .iter()
-            .filter(|c| group.contains(&c.a) && group.contains(&c.b))
-            .filter_map(|&c| connector(c))
+        let connectors = group
+            .windows(2)
+            .map(|pair| {
+                let c = Connector::new(pair[0], pair[1]);
+                (c, connector(c))
+            })
             .collect();
         targets.push(ExportTarget::Bridge {
             teeth: group,
@@ -164,6 +175,81 @@ pub fn plan_targets(
         });
     }
     targets
+}
+
+fn missing_bridge_pontics(units: &[BridgeUnit]) -> Vec<Fdi> {
+    units
+        .iter()
+        .filter(|u| u.kind == RestorationKind::Pontic && u.mesh.is_none())
+        .map(|u| u.tooth)
+        .collect()
+}
+
+fn missing_bridge_connectors(
+    teeth: &[Fdi],
+    connectors: &[(Connector, Option<Arc<TriMesh>>)],
+) -> Vec<Connector> {
+    let mut missing: Vec<Connector> = connectors
+        .iter()
+        .filter(|(_, mesh)| mesh.is_none())
+        .map(|(c, _)| *c)
+        .collect();
+    for pair in teeth.windows(2) {
+        let required = Connector::new(pair[0], pair[1]);
+        if !connectors.iter().any(|(c, _)| *c == required) {
+            missing.push(required);
+        }
+    }
+    missing.sort_by_key(|c| (c.a.min(c.b), c.a.max(c.b)));
+    missing.dedup();
+    missing
+}
+
+fn format_connector(c: Connector) -> String {
+    format!("{}\u{2013}{}", c.a.min(c.b), c.a.max(c.b))
+}
+
+fn bridge_fallback_note(
+    missing_pontics: &[Fdi],
+    missing_connectors: &[Connector],
+    has_built_abutment: bool,
+) -> String {
+    let mut parts = Vec::new();
+    if !missing_pontics.is_empty() {
+        let list: Vec<String> = missing_pontics.iter().map(ToString::to_string).collect();
+        let noun = if list.len() == 1 { "pontic" } else { "pontics" };
+        parts.push(format!("Missing {noun} {}", list.join(", ")));
+    }
+    if !missing_connectors.is_empty() {
+        let list: Vec<String> = missing_connectors
+            .iter()
+            .copied()
+            .map(format_connector)
+            .collect();
+        let noun = if list.len() == 1 {
+            "connector"
+        } else {
+            "connectors"
+        };
+        let prefix = if parts.is_empty() {
+            "Missing"
+        } else {
+            "missing"
+        };
+        parts.push(format!("{prefix} {noun} {}", list.join(", ")));
+    }
+    let needs = match (!missing_pontics.is_empty(), !missing_connectors.is_empty()) {
+        (true, true) => "pontic and connector design",
+        (true, false) => "pontic design",
+        (false, true) => "connector design",
+        (false, false) => "bridge design",
+    };
+    let tail = if has_built_abutment {
+        format!("Merged bridge needs {needs}; exporting abutments as individual crowns.")
+    } else {
+        format!("Merged bridge needs {needs}.")
+    };
+    format!("{}. {tail}", parts.join("; "))
 }
 
 /// Simplification that keeps every margin vertex exactly where it is.
@@ -226,14 +312,10 @@ pub fn write_bridge(
     parts.extend(connectors.iter().copied().map(BridgePart::Connector));
 
     let merged = merge_bridge(&parts).map_err(|e| format!("Merge failed: {e}"))?;
-    let simplified;
-    let mesh = if simplify {
-        simplified = merged.simplified(MAX_ERROR_MM);
-        &simplified
-    } else {
-        &merged.mesh
-    };
-    dentcraft_io::save_mesh(path, mesh).map_err(|e| format!("Write failed: {e}"))?;
+    let mesh = merged
+        .export_mesh(simplify.then_some(MAX_ERROR_MM))
+        .map_err(|e| format!("Merge failed: {e}"))?;
+    dentcraft_io::save_mesh(path, &mesh).map_err(|e| format!("Write failed: {e}"))?;
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     Ok(Written {
         path: path.to_owned(),
@@ -422,14 +504,31 @@ impl ExportStep {
                     units,
                     connectors,
                 } => {
-                    if units.iter().all(|(_, mesh)| mesh.is_some()) && !units.is_empty() {
+                    let missing_pontics = missing_bridge_pontics(units);
+                    let missing_connectors = missing_bridge_connectors(teeth, connectors);
+                    if !missing_pontics.is_empty() || !missing_connectors.is_empty() {
+                        // Until pontic and connector geometry exist, fall back to per-crown
+                        // export for every built abutment rather than blocking or merging without
+                        // connectors.
+                        for unit in units {
+                            if let Some(BridgeUnitMesh::Abutment(crown)) = unit.mesh.clone() {
+                                let path = dir.join(file_name(case_name, unit.tooth, unit.kind));
+                                jobs.push(ExportJob::Single {
+                                    key: ExportKey::Single(unit.tooth),
+                                    tooth: unit.tooth,
+                                    path,
+                                    crown,
+                                });
+                            }
+                        }
+                    } else if !units.is_empty() && units.iter().all(|u| u.mesh.is_some()) {
                         let path = dir.join(bridge_file_name(case_name, teeth));
                         jobs.push(ExportJob::Bridge {
                             key: ExportKey::Bridge(teeth.clone()),
                             label: bridge_range_label(teeth),
                             path,
-                            units: units.iter().filter_map(|(_, m)| m.clone()).collect(),
-                            connectors: connectors.clone(),
+                            units: units.iter().filter_map(|u| u.mesh.clone()).collect(),
+                            connectors: connectors.iter().filter_map(|(_, m)| m.clone()).collect(),
                         });
                     }
                 }
@@ -567,82 +666,126 @@ impl ExportStep {
         targets: &[ExportTarget],
         anatomy_step: impl Fn(Fdi) -> Option<usize>,
     ) -> ExportCard {
-        ExportCard {
-            rows: targets
-                .iter()
-                .map(|target| match target {
-                    ExportTarget::Single(i) => ExportRow {
-                        label: format!("{} {}", i.tooth, i.kind.label()),
-                        tooth: i.tooth,
-                        crown: i
-                            .crown
-                            .as_ref()
-                            .map(|c| (c.mesh.triangle_count(), c.report.min_thickness)),
-                        result: self.results.get(&ExportKey::Single(i.tooth)).map(|r| {
+        let mut rows = Vec::new();
+        for target in targets {
+            match target {
+                ExportTarget::Single(i) => rows.push(ExportRow {
+                    label: format!("{} {}", i.tooth, i.kind.label()),
+                    tooth: i.tooth,
+                    crown: i
+                        .crown
+                        .as_ref()
+                        .map(|c| (c.mesh.triangle_count(), c.report.min_thickness)),
+                    result: self.results.get(&ExportKey::Single(i.tooth)).map(|r| {
+                        r.as_ref()
+                            .map(|w| (w.triangles, w.bytes))
+                            .map_err(Clone::clone)
+                    }),
+                    anatomy_step: anatomy_step(i.tooth),
+                    missing: None,
+                }),
+                ExportTarget::Bridge {
+                    teeth,
+                    units,
+                    connectors,
+                } => {
+                    let missing_pontics = missing_bridge_pontics(units);
+                    let missing_connectors = missing_bridge_connectors(teeth, connectors);
+                    let bridge_label = format!(
+                        "Bridge {}\u{2013}{} ({} units)",
+                        teeth[0],
+                        teeth[teeth.len() - 1],
+                        teeth.len()
+                    );
+                    if !missing_pontics.is_empty() || !missing_connectors.is_empty() {
+                        let has_built_abutment = units
+                            .iter()
+                            .any(|u| matches!(u.mesh, Some(BridgeUnitMesh::Abutment(_))));
+                        rows.push(ExportRow {
+                            label: bridge_label,
+                            tooth: teeth[0],
+                            crown: None,
+                            result: None,
+                            anatomy_step: None,
+                            missing: Some(bridge_fallback_note(
+                                &missing_pontics,
+                                &missing_connectors,
+                                has_built_abutment,
+                            )),
+                        });
+                        for unit in units.iter().filter(|u| u.kind.has_preparation()) {
+                            let crown = match &unit.mesh {
+                                Some(BridgeUnitMesh::Abutment(c)) => {
+                                    Some((c.mesh.triangle_count(), c.report.min_thickness))
+                                }
+                                _ => None,
+                            };
+                            rows.push(ExportRow {
+                                label: format!("{} {}", unit.tooth, unit.kind.label()),
+                                tooth: unit.tooth,
+                                crown,
+                                result: self.results.get(&ExportKey::Single(unit.tooth)).map(|r| {
+                                    r.as_ref()
+                                        .map(|w| (w.triangles, w.bytes))
+                                        .map_err(Clone::clone)
+                                }),
+                                anatomy_step: anatomy_step(unit.tooth),
+                                missing: None,
+                            });
+                        }
+                        continue;
+                    }
+
+                    let key = ExportKey::Bridge(teeth.clone());
+                    let missing_teeth: Vec<Fdi> = units
+                        .iter()
+                        .filter(|u| u.mesh.is_none())
+                        .map(|u| u.tooth)
+                        .collect();
+                    let ready = missing_teeth.is_empty() && !units.is_empty();
+                    let crown = ready.then(|| {
+                        let triangles: usize = units
+                            .iter()
+                            .filter_map(|u| u.mesh.as_ref().map(BridgeUnitMesh::triangle_count))
+                            .sum::<usize>()
+                            + connectors
+                                .iter()
+                                .filter_map(|(_, c)| c.as_ref().map(|m| m.triangle_count()))
+                                .sum::<usize>();
+                        let thickness = units
+                            .iter()
+                            .filter_map(|u| u.mesh.as_ref().and_then(BridgeUnitMesh::min_thickness))
+                            .fold(f64::INFINITY, f64::min);
+                        let thickness = if thickness.is_finite() {
+                            thickness
+                        } else {
+                            0.0
+                        };
+                        (triangles, thickness)
+                    });
+                    let missing = (!missing_teeth.is_empty()).then(|| {
+                        let list: Vec<String> =
+                            missing_teeth.iter().map(ToString::to_string).collect();
+                        format!("Missing: {}", list.join(", "))
+                    });
+                    let jump_tooth = missing_teeth.first().copied().unwrap_or(teeth[0]);
+                    rows.push(ExportRow {
+                        label: bridge_label,
+                        tooth: jump_tooth,
+                        crown,
+                        result: self.results.get(&key).map(|r| {
                             r.as_ref()
                                 .map(|w| (w.triangles, w.bytes))
                                 .map_err(Clone::clone)
                         }),
-                        anatomy_step: anatomy_step(i.tooth),
-                        missing: None,
-                    },
-                    ExportTarget::Bridge {
-                        teeth,
-                        units,
-                        connectors,
-                    } => {
-                        let key = ExportKey::Bridge(teeth.clone());
-                        let missing_teeth: Vec<Fdi> = units
-                            .iter()
-                            .filter(|(_, m)| m.is_none())
-                            .map(|(t, _)| *t)
-                            .collect();
-                        let ready = missing_teeth.is_empty() && !units.is_empty();
-                        let crown = ready.then(|| {
-                            let triangles: usize = units
-                                .iter()
-                                .filter_map(|(_, m)| m.as_ref().map(BridgeUnitMesh::triangle_count))
-                                .sum::<usize>()
-                                + connectors.iter().map(|c| c.triangle_count()).sum::<usize>();
-                            let thickness = units
-                                .iter()
-                                .filter_map(|(_, m)| {
-                                    m.as_ref().and_then(BridgeUnitMesh::min_thickness)
-                                })
-                                .fold(f64::INFINITY, f64::min);
-                            let thickness = if thickness.is_finite() {
-                                thickness
-                            } else {
-                                0.0
-                            };
-                            (triangles, thickness)
-                        });
-                        let missing = (!missing_teeth.is_empty()).then(|| {
-                            let list: Vec<String> =
-                                missing_teeth.iter().map(ToString::to_string).collect();
-                            format!("Missing: {}", list.join(", "))
-                        });
-                        let jump_tooth = missing_teeth.first().copied().unwrap_or(teeth[0]);
-                        ExportRow {
-                            label: format!(
-                                "Bridge {}\u{2013}{} ({} units)",
-                                teeth[0],
-                                teeth[teeth.len() - 1],
-                                teeth.len()
-                            ),
-                            tooth: jump_tooth,
-                            crown,
-                            result: self.results.get(&key).map(|r| {
-                                r.as_ref()
-                                    .map(|w| (w.triangles, w.bytes))
-                                    .map_err(Clone::clone)
-                            }),
-                            anatomy_step: missing_teeth.first().copied().and_then(&anatomy_step),
-                            missing,
-                        }
-                    }
-                })
-                .collect(),
+                        anatomy_step: missing_teeth.first().copied().and_then(&anatomy_step),
+                        missing,
+                    });
+                }
+            }
+        }
+        ExportCard {
+            rows,
             simplify: self.simplify,
             busy: self.progress.clone(),
             summary: self.summary.as_ref().map(Summary::line),
@@ -803,27 +946,58 @@ mod tests {
         assert_eq!(row(t(45)).anatomy_step, None);
     }
 
-    #[test]
-    fn plan_targets_groups_connected_bridge_units_into_one_target() {
-        let mut case = Case::new("bridge");
-        case.set_unit(t(14), RestorationKind::Crown);
-        case.set_unit(t(15), RestorationKind::Pontic);
-        case.set_unit(t(16), RestorationKind::Crown);
-        case.set_unit(t(21), RestorationKind::Crown);
-
-        let dummy_crown = Arc::new(Crown {
-            mesh: TriMesh::default(),
+    fn simple_crown_at(center_x: f64) -> Crown {
+        let mut mesh = TriMesh::uv_sphere(2.0, 12, 6);
+        let shift = DVec3::new(center_x, 0.0, 4.0);
+        for p in &mut mesh.positions {
+            *p += shift;
+        }
+        Crown {
+            mesh,
             margin_vertices: vec![],
             report: dentcraft_design::CrownReport {
                 min_thickness: 0.8,
                 thickened_area: 0.0,
                 max_thickening: 0.0,
             },
-        });
+        }
+    }
+
+    fn run_export_step(
+        step: &mut ExportStep,
+        dir: PathBuf,
+        case_name: &str,
+        targets: &[ExportTarget],
+    ) {
+        step.start(dir, case_name, targets);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while !step.update() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "export worker did not finish within 300 s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn plan_targets_groups_connected_bridge_units_and_falls_back_when_pontic_missing() {
+        let mut case = Case::new("bridge");
+        case.set_unit(t(14), RestorationKind::Crown);
+        case.set_unit(t(15), RestorationKind::Pontic);
+        case.set_unit(t(16), RestorationKind::Crown);
+        case.set_unit(t(21), RestorationKind::Crown);
+
+        let c14 = Arc::new(simple_crown_at(-6.0));
+        let c16 = Arc::new(simple_crown_at(6.0));
+        let c21 = Arc::new(simple_crown_at(0.0));
         let targets = plan_targets(
             &case,
-            |tooth| {
-                (tooth == t(14) || tooth == t(16) || tooth == t(21)).then(|| dummy_crown.clone())
+            |tooth| match tooth.code() {
+                14 => Some(c14.clone()),
+                16 => Some(c16.clone()),
+                21 => Some(c21.clone()),
+                _ => None,
             },
             |_| None,
             |_| None,
@@ -838,14 +1012,173 @@ mod tests {
             ExportTarget::Single(item) if item.tooth == t(21)
         ));
 
-        let step = ExportStep::new(None);
-        let card = step.card(&targets, |_| Some(5));
-        assert_eq!(card.rows.len(), 2);
+        let mut step = ExportStep::new(None);
+        let card = step.card(&targets, |tooth| (tooth != t(15)).then_some(5));
+        // Bridge note row + two fallback abutment rows (16, 14) + standalone 21.
+        assert_eq!(card.rows.len(), 4);
         assert_eq!(card.rows[0].label, "Bridge 16\u{2013}14 (3 units)");
         assert_eq!(card.rows[0].crown, None);
-        assert_eq!(card.rows[0].missing.as_deref(), Some("Missing: 15"));
-        assert_eq!(card.rows[1].label, "21 Crown");
-        assert_eq!(card.rows[1].crown, Some((0, 0.8)));
+        assert_eq!(card.rows[0].anatomy_step, None);
+        let note = card.rows[0].missing.as_deref().unwrap();
+        assert!(note.contains("Missing pontic 15"), "{note}");
+        assert!(note.contains("14\u{2013}15"), "{note}");
+        assert!(note.contains("15\u{2013}16"), "{note}");
+        assert!(note.contains("pontic and connector design"), "{note}");
+
+        assert_eq!(card.rows[1].label, "16 Crown");
+        assert!(card.rows[1].crown.is_some());
+        assert_eq!(card.rows[2].label, "14 Crown");
+        assert!(card.rows[2].crown.is_some());
+        assert_eq!(card.rows[3].label, "21 Crown");
+        assert!(card.rows[3].crown.is_some());
+
+        // Export writes individual STLs for both bridge abutments and standalone 21, and no merged
+        // bridge STL.
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-bridge-fallback-pontic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run_export_step(&mut step, dir.clone(), "Bridge", &targets);
+
+        let summary = step.summary().unwrap();
+        assert_eq!(summary.files, 3);
+        assert_eq!(summary.failed, 0);
+        assert!(dir.join("Bridge_16_crown.stl").exists());
+        assert!(dir.join("Bridge_14_crown.stl").exists());
+        assert!(dir.join("Bridge_21_crown.stl").exists());
+        assert!(!dir.join("Bridge_16-14_bridge.stl").exists());
+
+        let after = step.card(&targets, |_| Some(5));
+        assert!(matches!(after.rows[1].result, Some(Ok(_))));
+        assert!(matches!(after.rows[2].result, Some(Ok(_))));
+        assert!(matches!(after.rows[3].result, Some(Ok(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splinted_crowns_without_connector_show_missing_connector_and_fall_back_to_crowns() {
+        let mut case = Case::new("splint");
+        case.set_unit(t(15), RestorationKind::Crown);
+        case.set_unit(t(16), RestorationKind::Crown);
+        assert!(case.set_connected(t(15), t(16), true));
+
+        // Even when the two crowns overlap, a missing connector must block merging and fall back
+        // to individual crown STLs.
+        let c15 = Arc::new(simple_crown_at(-1.5));
+        let c16 = Arc::new(simple_crown_at(1.5));
+        let targets = plan_targets(
+            &case,
+            |tooth| match tooth.code() {
+                15 => Some(c15.clone()),
+                16 => Some(c16.clone()),
+                _ => None,
+            },
+            |_| None,
+            |_| None,
+        );
+        assert_eq!(targets.len(), 1);
+
+        let mut step = ExportStep::new(None);
+        let card = step.card(&targets, |_| Some(5));
+        assert_eq!(card.rows.len(), 3);
+        assert_eq!(card.rows[0].label, "Bridge 16\u{2013}15 (2 units)");
+        assert_eq!(card.rows[0].crown, None);
+        assert_eq!(card.rows[0].anatomy_step, None);
+        let note = card.rows[0].missing.as_deref().unwrap();
+        assert!(note.contains("Missing connector 15\u{2013}16"), "{note}");
+        assert!(note.contains("connector design"), "{note}");
+        assert_eq!(card.rows[1].label, "16 Crown");
+        assert!(card.rows[1].crown.is_some());
+        assert_eq!(card.rows[2].label, "15 Crown");
+        assert!(card.rows[2].crown.is_some());
+
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-bridge-fallback-splint-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run_export_step(&mut step, dir.clone(), "Splint", &targets);
+
+        let summary = step.summary().unwrap();
+        assert_eq!(summary.files, 2);
+        assert_eq!(summary.failed, 0);
+        assert!(dir.join("Splint_16_crown.stl").exists());
+        assert!(dir.join("Splint_15_crown.stl").exists());
+        assert!(!dir.join("Splint_16-15_bridge.stl").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn complete_bridge_with_pontic_and_connectors_exports_as_one_bridge_stl() {
+        let mut case = Case::new("full_bridge");
+        case.set_unit(t(14), RestorationKind::Crown);
+        case.set_unit(t(15), RestorationKind::Pontic);
+        case.set_unit(t(16), RestorationKind::Crown);
+
+        let c14 = Arc::new(simple_crown_at(-6.0));
+        let c16 = Arc::new(simple_crown_at(6.0));
+        let mut pontic = TriMesh::uv_sphere(2.0, 12, 6);
+        for p in &mut pontic.positions {
+            *p += DVec3::new(0.0, 0.0, 4.0);
+        }
+        let pontic = Arc::new(pontic);
+        let k1 = Arc::new(connector_bar(-4.6, -1.4, 4.0, 1.0, 0.8));
+        let k2 = Arc::new(connector_bar(1.4, 4.6, 4.0, 1.0, 0.8));
+
+        let targets = plan_targets(
+            &case,
+            |tooth| match tooth.code() {
+                14 => Some(c14.clone()),
+                16 => Some(c16.clone()),
+                _ => None,
+            },
+            |tooth| (tooth == t(15)).then(|| pontic.clone()),
+            |c| {
+                if c == Connector::new(t(14), t(15)) {
+                    Some(k1.clone())
+                } else if c == Connector::new(t(15), t(16)) {
+                    Some(k2.clone())
+                } else {
+                    None
+                }
+            },
+        );
+
+        let mut step = ExportStep::new(None);
+        let card = step.card(&targets, |_| Some(5));
+        assert_eq!(card.rows.len(), 1);
+        assert_eq!(card.rows[0].label, "Bridge 16\u{2013}14 (3 units)");
+        assert!(card.rows[0].crown.is_some());
+        assert_eq!(card.rows[0].missing, None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-bridge-full-export-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run_export_step(&mut step, dir.clone(), "FullBridge", &targets);
+
+        let summary = step.summary().unwrap();
+        assert_eq!(summary.files, 1);
+        assert_eq!(summary.failed, 0);
+        let bridge_path = dir.join("FullBridge_16-14_bridge.stl");
+        assert!(bridge_path.exists());
+        assert!(!dir.join("FullBridge_14_crown.stl").exists());
+        assert!(!dir.join("FullBridge_16_crown.stl").exists());
+
+        let loaded = dentcraft_io::load_mesh(&bridge_path).unwrap();
+        assert_eq!(loaded.connected_components().len(), 1);
+        assert!(loaded.is_closed());
+        assert_eq!(loaded.non_manifold_edge_count(), 0);
+        assert!(!loaded.has_self_intersections());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -911,17 +1244,26 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("dentcraft-bridge-export-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(bridge_file_name("Bridge", &[t(16), t(15), t(14)]));
-        let written = write_bridge(&[&c14, &c16], &[&pontic], &[&k1, &k2], &path, true).unwrap();
-        let loaded = dentcraft_io::load_mesh(&path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        for simplify in [true, false] {
+            let name = if simplify {
+                bridge_file_name("Bridge", &[t(16), t(15), t(14)])
+            } else {
+                bridge_file_name("BridgeUnsimplified", &[t(16), t(15), t(14)])
+            };
+            let path = dir.join(name);
+            let written =
+                write_bridge(&[&c14, &c16], &[&pontic], &[&k1, &k2], &path, simplify).unwrap();
+            let loaded = dentcraft_io::load_mesh(&path).unwrap();
 
-        assert_eq!(written.bytes, 84 + 50 * written.triangles as u64);
-        assert_eq!(loaded.connected_components().len(), 1);
-        assert!(loaded.is_closed());
-        assert_eq!(loaded.non_manifold_edge_count(), 0);
-        assert!(loaded.is_consistently_oriented());
-        assert!(!loaded.has_self_intersections());
+            assert_eq!(written.bytes, 84 + 50 * written.triangles as u64);
+            assert_eq!(loaded.triangle_count(), written.triangles);
+            assert_eq!(loaded.connected_components().len(), 1);
+            assert!(loaded.is_closed());
+            assert_eq!(loaded.non_manifold_edge_count(), 0);
+            assert!(loaded.is_consistently_oriented());
+            assert!(!loaded.has_self_intersections());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
