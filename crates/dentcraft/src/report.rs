@@ -221,15 +221,15 @@ fn exported_mesh_for(
     Some((mesh, file, written.bytes))
 }
 
-/// Builds a [`DesignReport`] for the app's open case, using exported STLs in `target_dir` when
-/// available and falling back to live in-memory crowns otherwise.
+/// Builds a [`DesignReport`] for the app's open case, using an exported STL in `target_dir` only
+/// when it was written from the unit's current crown, and falling back to the live in-memory crown
+/// otherwise.
 pub fn build_app_report(input: &AppReportInput<'_>, target_dir: &Path) -> DesignReport {
     let fallback_case_id = input
         .doc_path
         .and_then(|p| p.file_stem())
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.trim().is_empty());
-    let library = Some(input.anatomy.library_label());
 
     let mut unit_extras: BTreeMap<Fdi, UnitReportExtras> = BTreeMap::new();
     for unit in &input.case.units {
@@ -237,6 +237,7 @@ pub fn build_app_report(input: &AppReportInput<'_>, target_dir: &Path) -> Design
         let design = input.case.design.teeth.get(&tooth);
         let margin = design.and_then(|t| t.margin.as_deref());
         let contact_targets = design.map(|t| t.contacts).unwrap_or_default();
+        let library = Some(input.anatomy.library_label_for(input.case, tooth));
 
         let base: Option<Arc<Crown>> = input.anatomy.crown(input.case, tooth);
         let adapted: Option<Arc<Crown>> = base
@@ -246,34 +247,36 @@ pub fn build_app_report(input: &AppReportInput<'_>, target_dir: &Path) -> Design
             .as_ref()
             .and_then(|b| input.contacts.report(input.case, input.objects, tooth, b));
         let live_crown = adapted.or(base);
-        let crown_report = live_crown.as_ref().map(|c| c.report);
 
-        let exported = exported_mesh_for(input.export.written(tooth), target_dir);
-        let extras = if let Some((mesh, file, bytes)) = exported {
-            unit_extras_from_live(LiveUnitInput {
-                mesh: &mesh,
-                file: Some(file),
-                file_bytes: Some(bytes),
-                margin,
-                crown_report,
-                contact_report,
-                contact_targets,
-                library: library.clone(),
-            })
-        } else if let Some(crown) = live_crown {
-            unit_extras_from_live(LiveUnitInput {
-                mesh: &crown.mesh,
-                file: None,
-                file_bytes: None,
-                margin,
-                crown_report,
-                contact_report,
-                contact_targets,
-                library: library.clone(),
-            })
+        let extras = if let Some(crown) = live_crown {
+            let crown_report = Some(crown.report);
+            let exported = exported_mesh_for(input.export.written_for(tooth, &crown), target_dir);
+            if let Some((mesh, file, bytes)) = exported {
+                unit_extras_from_live(LiveUnitInput {
+                    mesh: &mesh,
+                    file: Some(file),
+                    file_bytes: Some(bytes),
+                    margin,
+                    crown_report,
+                    contact_report,
+                    contact_targets,
+                    library,
+                })
+            } else {
+                unit_extras_from_live(LiveUnitInput {
+                    mesh: &crown.mesh,
+                    file: None,
+                    file_bytes: None,
+                    margin,
+                    crown_report,
+                    contact_report,
+                    contact_targets,
+                    library,
+                })
+            }
         } else {
             UnitReportExtras {
-                library: library.clone(),
+                library,
                 mesh: None,
                 quality_checks: None,
             }
@@ -445,5 +448,215 @@ mod tests {
                 "missing check {expected_id}"
             );
         }
+    }
+
+    #[test]
+    fn report_after_design_edit_uses_live_crown_not_stale_stl() {
+        use crate::anatomy_step::LibrarySource;
+        use crate::export_step::PlanItem;
+
+        let dir =
+            std::env::temp_dir().join(format!("dentcraft-app-report-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (crown_v1, margin) = test_crown_and_margin();
+        let crown_v1 = Arc::new(crown_v1);
+        let tooth = Fdi::new(36).unwrap();
+        let mut case = Case::new("Edit-36");
+        case.set_unit(tooth, RestorationKind::Crown);
+        let d = case.design.teeth.entry(tooth).or_default();
+        d.margin = Some(margin.clone());
+        d.insertion_axis = Some(DVec3::Z);
+
+        let mut anatomy = AnatomyStep::new(None, LibrarySource::default());
+        anatomy.set_built_for_test(&case, tooth, crown_v1.clone(), false);
+        let contacts = ContactsStep::new(None);
+        let mut export = ExportStep::new(None);
+        export.simplify = true;
+        export.start(
+            dir.clone(),
+            &case.name,
+            &[PlanItem {
+                tooth,
+                kind: RestorationKind::Crown,
+                crown: Some(crown_v1.clone()),
+            }],
+        );
+        while export.busy() {
+            export.update();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let written = export.written_for(tooth, &crown_v1).unwrap().clone();
+        assert!(written.triangles < crown_v1.mesh.triangle_count());
+
+        // Before any design edit, the report uses the exported STL in the same folder.
+        let before = build_app_report(
+            &AppReportInput {
+                case: &case,
+                doc_path: None,
+                objects: &[],
+                anatomy: &anatomy,
+                contacts: &contacts,
+                export: &export,
+            },
+            &dir,
+        );
+        let before_mesh = before.units[0].mesh.as_ref().unwrap();
+        assert_eq!(before_mesh.file.as_deref(), Some("Edit-36_36_crown.stl"));
+        assert_eq!(before_mesh.file_bytes, Some(written.bytes));
+        assert_eq!(before_mesh.triangles, written.triangles);
+
+        // After a design edit (before the new crown finishes building), the stale STL must not be
+        // paired with the edited parameters.
+        case.design
+            .teeth
+            .entry(tooth)
+            .or_default()
+            .anatomy
+            .cusp_height = 0.8;
+        let pending = build_app_report(
+            &AppReportInput {
+                case: &case,
+                doc_path: None,
+                objects: &[],
+                anatomy: &anatomy,
+                contacts: &contacts,
+                export: &export,
+            },
+            &dir,
+        );
+        assert_eq!(pending.units[0].parameters.anatomy.cusp_height_scale, 0.8);
+        assert_eq!(pending.units[0].mesh, None);
+        assert_eq!(pending.units[0].quality_checks, None);
+
+        // Once the edited crown is built, the report describes the new live crown with file: None
+        // rather than loading the stale STL left in the export folder.
+        let crown_v2 = Arc::new(test_crown_and_margin().0);
+        anatomy.set_built_for_test(&case, tooth, crown_v2.clone(), false);
+        let after = build_app_report(
+            &AppReportInput {
+                case: &case,
+                doc_path: None,
+                objects: &[],
+                anatomy: &anatomy,
+                contacts: &contacts,
+                export: &export,
+            },
+            &dir,
+        );
+        let after_mesh = after.units[0].mesh.as_ref().unwrap();
+        assert_eq!(after_mesh.file, None);
+        assert_eq!(after_mesh.file_bytes, None);
+        assert_eq!(after_mesh.triangles, crown_v2.mesh.triangle_count());
+        assert_ne!(after_mesh.triangles, written.triangles);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn report_credits_tooth_library_only_for_served_teeth() {
+        use crate::anatomy_step::{LibrarySource, PARAMETRIC_LIBRARY_LABEL};
+
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-app-report-molars-lib-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a minimal valid open dome STL for a molars-only library serving 36.
+        let (rows, cols) = (10, 40);
+        let mut positions = Vec::new();
+        for r in 0..rows {
+            let phi = std::f64::consts::FRAC_PI_2 * r as f64 / rows as f64;
+            for c in 0..cols {
+                let th = std::f64::consts::TAU * c as f64 / cols as f64;
+                positions.push(DVec3::new(
+                    3.5 * phi.cos() * th.cos(),
+                    4.5 * phi.cos() * th.sin(),
+                    7.0 * phi.sin(),
+                ));
+            }
+        }
+        let top = positions.len() as u32;
+        positions.push(DVec3::new(0.0, 0.0, 7.0));
+        let v = |r: usize, c: usize| (r * cols + c % cols) as u32;
+        let mut triangles = Vec::new();
+        for c in 0..cols {
+            for r in 0..rows - 1 {
+                triangles.push([v(r, c), v(r, c + 1), v(r + 1, c + 1)]);
+                triangles.push([v(r, c), v(r + 1, c + 1), v(r + 1, c)]);
+            }
+            triangles.push([v(rows - 1, c), v(rows - 1, c + 1), top]);
+        }
+        let dome = TriMesh::new(positions, triangles);
+        std::fs::write(dir.join("molar.stl"), dentcraft_io::write_stl_binary(&dome)).unwrap();
+        std::fs::write(
+            dir.join("library.json"),
+            r#"{ "teeth": [ { "file": "molar.stl", "serves": [36], "occlusal": [0, 0, 1],
+                "facial": [0, 1, 0], "cervical": [0, 4.5, 0] } ] }"#,
+        )
+        .unwrap();
+
+        let lib_name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let source = LibrarySource::load(Some(&dir));
+        let mut anatomy = AnatomyStep::new(None, source);
+        let contacts = ContactsStep::new(None);
+        let export = ExportStep::new(None);
+
+        let t14 = Fdi::new(14).unwrap();
+        let t36 = Fdi::new(36).unwrap();
+        let mut case = Case::new("Molar-Lib-Case");
+        case.set_unit(t14, RestorationKind::Crown);
+        case.set_unit(t36, RestorationKind::Crown);
+
+        let report = build_app_report(
+            &AppReportInput {
+                case: &case,
+                doc_path: None,
+                objects: &[],
+                anatomy: &anatomy,
+                contacts: &contacts,
+                export: &export,
+            },
+            &dir,
+        );
+        let u14 = report.units.iter().find(|u| u.tooth == t14).unwrap();
+        let u36 = report.units.iter().find(|u| u.tooth == t36).unwrap();
+        assert_eq!(
+            u14.parameters.anatomy.library.as_deref(),
+            Some(PARAMETRIC_LIBRARY_LABEL)
+        );
+        assert_eq!(
+            u36.parameters.anatomy.library.as_deref(),
+            Some(lib_name.as_str())
+        );
+
+        // If a served tooth fell back to parametric during fitting, report parametric for it too.
+        let crown = Arc::new(test_crown_and_margin().0);
+        anatomy.set_built_for_test(&case, t36, crown, false);
+        let fallback_report = build_app_report(
+            &AppReportInput {
+                case: &case,
+                doc_path: None,
+                objects: &[],
+                anatomy: &anatomy,
+                contacts: &contacts,
+                export: &export,
+            },
+            &dir,
+        );
+        let u36_fb = fallback_report
+            .units
+            .iter()
+            .find(|u| u.tooth == t36)
+            .unwrap();
+        assert_eq!(
+            u36_fb.parameters.anatomy.library.as_deref(),
+            Some(PARAMETRIC_LIBRARY_LABEL)
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

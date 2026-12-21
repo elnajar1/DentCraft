@@ -2975,9 +2975,7 @@ impl DentCraftApp {
             && let Some(s) = self.export.summary().cloned()
         {
             eprintln!("dentcraft: export to {}: {}", s.dir.display(), s.line());
-            if s.files > 0 {
-                self.write_design_report(&s.dir);
-            } else if !self.case.units.is_empty() && self.screenshot.is_some() {
+            if s.files == 0 && !self.case.units.is_empty() && self.screenshot.is_some() {
                 // The step errors say why, and the run ends here: report them first.
                 self.collect_step_errors();
                 for error in std::mem::take(&mut self.step_failures) {

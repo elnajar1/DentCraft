@@ -8,10 +8,11 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, error::ErrorKind};
 use dentcraft_anatomy::{split_setup, write_library};
 use dentcraft_case::{
-    Case, Connector, DesignReport, Fdi, MeshStats, QualityReport, ReportOptions, RestorationKind,
-    Unit, UnitReportExtras, mesh_quality_checks, unit_export_file_name,
+    Case, Connector, DesignReport, Fdi, MeshStats, QualityCheck, QualityReport, QualityStatus,
+    ReportOptions, RestorationKind, Unit, UnitReportExtras, mesh_quality_checks,
+    unit_export_file_name,
 };
-use dentcraft_io::{load_mesh, save_mesh};
+use dentcraft_io::{IoError, load_mesh, save_mesh};
 use dentcraft_mesh::{Bvh, TriMesh};
 use dentcraft_workflow::plan;
 use serde::Serialize;
@@ -256,6 +257,14 @@ fn mesh_stats_for_report(
     }
 }
 
+fn io_error_reason(err: &IoError) -> String {
+    match err {
+        IoError::Io { source, .. } => source.to_string(),
+        IoError::Malformed { message, .. } => message.clone(),
+        IoError::Unsupported { .. } => "unsupported file type (expected .stl, .ply or .obj)".into(),
+    }
+}
+
 fn find_unit_mesh(
     dirs: &[PathBuf],
     case_name: &str,
@@ -271,7 +280,6 @@ fn find_unit_mesh(
         }
     }
     candidates.push(format!("{tooth}_{}.stl", kind.label().to_lowercase()));
-    candidates.push(format!("{tooth}.stl"));
     for dir in dirs {
         for name in &candidates {
             let path = dir.join(name);
@@ -312,6 +320,7 @@ fn generate_report(
         .filter(|s| !s.trim().is_empty());
 
     let mut unit_extras = BTreeMap::new();
+    let mut notes = Vec::new();
     for unit in &case.units {
         if let Some(mesh_path) = find_unit_mesh(
             &search_dirs,
@@ -320,16 +329,39 @@ fn generate_report(
             unit.tooth,
             unit.kind,
         ) {
-            let mesh = load_mesh(&mesh_path).map_err(|e| {
-                format!(
-                    "failed to load exported mesh {} for tooth {}: {e}",
-                    mesh_path.display(),
-                    unit.tooth
-                )
-            })?;
             let file = mesh_path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned());
+            let mesh = match load_mesh(&mesh_path) {
+                Ok(mesh) => mesh,
+                Err(err) => {
+                    let name = file.as_deref().unwrap_or("mesh");
+                    let reason = io_error_reason(&err);
+                    notes.push(format!(
+                        "note: skipped mesh stats for tooth {} ({name}): {reason}\n",
+                        unit.tooth
+                    ));
+                    unit_extras.insert(
+                        unit.tooth,
+                        UnitReportExtras {
+                            library: None,
+                            mesh: None,
+                            quality_checks: Some(QualityReport::from_checks(vec![QualityCheck {
+                                id: "mesh_load".into(),
+                                name: "Exported mesh".into(),
+                                status: QualityStatus::NotChecked,
+                                measured: None,
+                                limit: None,
+                                unit: None,
+                                detail: format!(
+                                    "Skipped mesh statistics: could not load {name} ({reason})."
+                                ),
+                            }])),
+                        },
+                    );
+                    continue;
+                }
+            };
             let file_bytes = std::fs::metadata(&mesh_path).ok().map(|m| m.len());
             let stats = mesh_stats_for_report(&mesh, file, file_bytes);
             let margin_dev = case
@@ -367,11 +399,13 @@ fn generate_report(
     };
     let report = DesignReport::from_case(&case, &options);
     let (json_path, html_path) = report.write_to_dir(&out_dir).map_err(|e| e.to_string())?;
-    Ok(format!(
+    let mut output = notes.concat();
+    output.push_str(&format!(
         "wrote {}\nwrote {}\n",
         json_path.display(),
         html_path.display()
-    ))
+    ));
+    Ok(output)
 }
 
 fn run(command: Command) -> Result<String, String> {
@@ -623,6 +657,99 @@ mod tests {
         assert!(html_text.contains("<style>"));
         assert!(!html_text.contains("http://"));
         assert!(!html_text.contains("https://"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn report_command_skips_unreadable_mesh_with_note() {
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-cli-report-corrupt-mesh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut case = Case::new("Corrupt-Case");
+        let t14 = Fdi::new(14).unwrap();
+        let t36 = Fdi::new(36).unwrap();
+        case.set_unit(t14, RestorationKind::Crown);
+        case.set_unit(t36, RestorationKind::Crown);
+        let case_path = dir.join("case.dentcraft");
+        case.save(&case_path).unwrap();
+
+        // Tooth 14 has a valid exported STL; tooth 36 has a corrupted STL that fails to load.
+        let good_stl = unit_export_file_name(&case.name, t14, RestorationKind::Crown);
+        let bad_stl = unit_export_file_name(&case.name, t36, RestorationKind::Crown);
+        save_mesh(&dir.join(&good_stl), &tetrahedron()).unwrap();
+        std::fs::write(dir.join(&bad_stl), b"not a valid stl").unwrap();
+
+        let output = run(Command::Report {
+            case: case_path,
+            out: None,
+            export_dir: None,
+            patient: None,
+        })
+        .unwrap();
+        assert!(
+            output.contains("skipped mesh stats for tooth 36"),
+            "{output}"
+        );
+        assert!(output.contains("report.json"), "{output}");
+
+        let json_text = std::fs::read_to_string(dir.join("report.json")).unwrap();
+        assert!(
+            !json_text.contains("dentcraft-cli-report-corrupt-mesh"),
+            "local directory path must not appear in report.json"
+        );
+        let parsed = DesignReport::from_json(&json_text).unwrap();
+        let u14 = parsed.units.iter().find(|u| u.tooth == t14).unwrap();
+        let u36 = parsed.units.iter().find(|u| u.tooth == t36).unwrap();
+        assert!(u14.mesh.is_some());
+        assert_eq!(u36.mesh, None);
+        let q36 = u36
+            .quality_checks
+            .as_ref()
+            .expect("mesh load note recorded");
+        assert_eq!(q36.status, QualityStatus::NotChecked);
+        assert_eq!(q36.checks.len(), 1);
+        assert_eq!(q36.checks[0].id, "mesh_load");
+        assert!(q36.checks[0].detail.contains(&bad_stl));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn report_command_ignores_bare_tooth_stl_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-cli-report-bare-tooth-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut case = Case::new("Bare-File-Case");
+        let t36 = Fdi::new(36).unwrap();
+        case.set_unit(t36, RestorationKind::Crown);
+        let case_path = dir.join("case.dentcraft");
+        case.save(&case_path).unwrap();
+
+        // A bare `36.stl` in the case folder could be an unrelated scan or library file.
+        save_mesh(&dir.join("36.stl"), &tetrahedron()).unwrap();
+
+        run(Command::Report {
+            case: case_path,
+            out: None,
+            export_dir: None,
+            patient: None,
+        })
+        .unwrap();
+
+        let json_text = std::fs::read_to_string(dir.join("report.json")).unwrap();
+        let parsed = DesignReport::from_json(&json_text).unwrap();
+        assert_eq!(parsed.units.len(), 1);
+        assert_eq!(parsed.units[0].mesh, None);
+        assert_eq!(parsed.units[0].quality_checks, None);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

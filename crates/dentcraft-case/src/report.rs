@@ -74,9 +74,6 @@ pub struct DesignReport {
     pub generated_at: String,
     /// DentCraft version string (`CARGO_PKG_VERSION`).
     pub dentcraft_version: String,
-    /// Optional user case notes, when non-empty.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notes: Option<String>,
     /// Oriented jaw coordinate frame, when set on the case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jaw_frame: Option<JawFrame>,
@@ -676,10 +673,6 @@ impl DesignReport {
             .dentcraft_version
             .clone()
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
-        let notes = {
-            let trimmed = case.notes.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        };
         let material = MaterialReport::from(&case.material);
 
         let mut connectors: Vec<ConnectorReport> = case
@@ -747,7 +740,6 @@ impl DesignReport {
             patient_name,
             generated_at,
             dentcraft_version,
-            notes,
             jaw_frame: case.design.jaw_frame,
             material,
             connectors,
@@ -1125,13 +1117,6 @@ fn render_html(report: &DesignReport) -> String {
         report.units.len()
     );
     let _ = writeln!(out, "</div>");
-    if let Some(notes) = &report.notes {
-        let _ = writeln!(
-            out,
-            "<p class=\"muted\" style=\"margin:12px 0 0\"><strong>Notes:</strong> {}</p>",
-            escape_html(notes)
-        );
-    }
     if !report.case_issues.is_empty() {
         let _ = writeln!(
             out,
@@ -1652,10 +1637,8 @@ mod tests {
         assert!(!json.contains("patient_name"), "{json}");
         assert_eq!(via_serde.generated_at, "2026-12-16T21:00:00Z");
         assert_eq!(via_serde.dentcraft_version, "0.2.1");
-        assert_eq!(
-            via_serde.notes.as_deref(),
-            Some("Check distal contact on 16.")
-        );
+        assert!(!json.contains("Check distal contact"), "{json}");
+        assert!(!json.contains("\"notes\""), "{json}");
         assert_eq!(via_serde.jaw_frame, case.design.jaw_frame);
 
         // Material limits.
@@ -1768,9 +1751,10 @@ mod tests {
     fn html_is_self_contained_and_escapes_special_characters() {
         let mut case = sample_case();
         case.name = "Case <1 & \"2\">".into();
-        case.notes = "Check <script>alert(1)</script>".into();
+        case.notes = "Private patient note: Jane Doe".into();
         let mesh = sample_mesh_stats();
         let mut options = ReportOptions {
+            patient_name: Some("Patient <script>alert(1)</script>".into()),
             generated_at: Some("2026-12-16T21:00:00Z".into()),
             ..Default::default()
         };
@@ -1785,7 +1769,13 @@ mod tests {
                 ))),
             },
         );
-        let html = DesignReport::from_case(&case, &options).to_html();
+        let report = DesignReport::from_case(&case, &options);
+        let json = report.to_json();
+        assert!(
+            !json.contains("Private patient note"),
+            "case notes must not be exported to JSON"
+        );
+        let html = report.to_html();
         assert!(html.starts_with("<!DOCTYPE html>"));
         assert!(html.contains("<style>"));
         assert!(
@@ -1801,6 +1791,11 @@ mod tests {
             "must not load external stylesheets"
         );
         assert!(!html.contains("<script"), "must escape or omit script tags");
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(
+            !html.contains("Private patient note"),
+            "case notes must not be exported to HTML"
+        );
         assert!(html.contains("Case &lt;1 &amp; &quot;2&quot;&gt;"));
         assert!(html.contains("12,400"));
         assert!(html.contains("196.75 mm\u{b3}"));

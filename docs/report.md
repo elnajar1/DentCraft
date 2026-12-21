@@ -21,16 +21,17 @@ dentcraft-cli report path/to/case.dentcraft --out path/to/out --export-dir path/
   supplied.
 
 For each unit, the CLI looks for `<sanitized-case>_<FDI>_<kind>.stl` (matching the desktop export
-name), then `<FDI>_<kind>.stl` and `<FDI>.stl`. When a mesh is found, mesh statistics and
-mesh/margin quality checks are computed automatically.
+name), then `<FDI>_<kind>.stl`. When a mesh is found and loads cleanly, mesh statistics and
+mesh/margin quality checks are computed automatically; if a matching mesh cannot be loaded, the
+report is still written without that unit's mesh statistics and records a `mesh_load` note.
 
 ### Desktop application (`dentcraft`)
 
 - **File → Save design report…** opens a folder picker (defaulting to the last export folder, or
   the open `.dentcraft` case's folder) and writes `report.json` and `report.html` with live mesh
-  statistics, crown thickness checks and contact adaptation results.
-- Exporting STLs from the **Finish & export** step (or `--export <DIR>`) also writes `report.json`
-  and `report.html` automatically beside the exported STLs.
+  statistics, crown thickness checks and contact adaptation results. An exported STL in the target
+  folder is referenced only when it was written from the unit's current crown; after a design edit,
+  the report uses the live crown without a stale file reference.
 
 ## Privacy
 
@@ -38,6 +39,8 @@ mesh/margin quality checks are computed automatically.
   the name is empty or `"Untitled case"`, or `"untitled-case"` otherwise.
 - `patient_name` is **omitted** from both `report.json` and `report.html` unless explicitly
   supplied by the user.
+- Free-text case notes (`case.notes`) are **omitted** so private identifiers in notes are not
+  exported.
 - Local directory paths are never embedded; exported meshes are recorded by basename only.
 
 ## Units and conventions
@@ -61,7 +64,6 @@ mesh/margin quality checks are computed automatically.
 | `patient_name` | `string` | no | Present only when explicitly supplied by the user. |
 | `generated_at` | `string` | yes | UTC generation timestamp (`YYYY-MM-DDTHH:MM:SSZ`). |
 | `dentcraft_version` | `string` | yes | DentCraft version string (e.g. `"0.2.1"`). |
-| `notes` | `string` | no | Trimmed case notes, omitted when empty. |
 | `jaw_frame` | `JawFrame` | no | Oriented jaw frame (`origin`, `occlusal`, `forward`, optional `upper`), omitted if not set. |
 | `material` | `MaterialReport` | yes | Case-level material and design limits. |
 | `connectors` | `ConnectorReport[]` | no | Bridge connectors ordered along the arch; omitted when empty. |
@@ -164,6 +166,7 @@ Standard check IDs:
 | `proximal_contact_mesial` | Measured mesial contact distance vs target. |
 | `proximal_contact_distal` | Measured distal contact distance vs target. |
 | `occlusal_contact` | Measured occlusal distance vs target clearance. |
+| `mesh_load` | Recorded as `not_checked` when a matching exported mesh could not be loaded (report is still written without mesh stats for that unit). |
 
 ### `MeshStats`
 

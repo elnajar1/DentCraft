@@ -115,7 +115,7 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
 
 enum Message {
     Progress(String),
-    Done(Fdi, Result<Written, String>),
+    Done(Fdi, Result<(Written, Arc<Crown>), String>),
     /// The worker stopped early; these teeth get the error unless they already have a result.
     Crashed(Vec<Fdi>, String),
     Finished,
@@ -169,7 +169,7 @@ pub struct ExportStep {
     pub simplify: bool,
     rx: Option<Receiver<Message>>,
     progress: Option<String>,
-    results: BTreeMap<Fdi, Result<Written, String>>,
+    results: BTreeMap<Fdi, Result<(Written, Arc<Crown>), String>>,
     summary: Option<Summary>,
     /// Where the running export writes.
     dir: Option<PathBuf>,
@@ -237,7 +237,8 @@ impl ExportStep {
                     n + 1
                 )));
                 poke();
-                let _ = tx.send(Message::Done(tooth, write_crown(&crown, &path, simplify)));
+                let result = write_crown(&crown, &path, simplify).map(|w| (w, crown));
+                let _ = tx.send(Message::Done(tooth, result));
             }
         };
         crate::crash::spawn_worker("export", work, move |result| {
@@ -276,7 +277,7 @@ impl ExportStep {
             self.summary = Some(Summary {
                 dir: self.dir.take().unwrap_or_default(),
                 files: written.clone().count(),
-                bytes: written.map(|w| w.bytes).sum(),
+                bytes: written.map(|(w, _)| w.bytes).sum(),
                 failed: self.results.values().filter(|r| r.is_err()).count(),
             });
             for (tooth, result) in &self.results {
@@ -293,9 +294,13 @@ impl ExportStep {
         self.summary.as_ref()
     }
 
-    /// The last successfully written STL of `tooth`, when present.
-    pub fn written(&self, tooth: Fdi) -> Option<&Written> {
-        self.results.get(&tooth).and_then(|r| r.as_ref().ok())
+    /// The last successfully written STL of `tooth`, only when it came from `crown`.
+    pub fn written_for(&self, tooth: Fdi, crown: &Arc<Crown>) -> Option<&Written> {
+        self.results
+            .get(&tooth)
+            .and_then(|r| r.as_ref().ok())
+            .filter(|(_, exported)| Arc::ptr_eq(exported, crown))
+            .map(|(w, _)| w)
     }
 
     /// The card for `items`; `anatomy_step(tooth)` is the Anatomy step's index for the tooth.
@@ -316,7 +321,7 @@ impl ExportStep {
                         .map(|c| (c.mesh.triangle_count(), c.report.min_thickness)),
                     result: self.results.get(&i.tooth).map(|r| {
                         r.as_ref()
-                            .map(|w| (w.triangles, w.bytes))
+                            .map(|(w, _)| (w.triangles, w.bytes))
                             .map_err(Clone::clone)
                     }),
                     anatomy_step: anatomy_step(i.tooth),
