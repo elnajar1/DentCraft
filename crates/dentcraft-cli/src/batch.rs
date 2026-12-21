@@ -276,6 +276,13 @@ fn discover_case_dirs(dir: &Path, out_dir: &Path) -> Result<Vec<PathBuf>, String
 }
 
 fn is_output_dir_entry(entry_path: &Path, out_dir: &Path, canonical_out: Option<&Path>) -> bool {
+    if entry_path
+        .file_name()
+        .is_some_and(|name| name == DEFAULT_OUT_DIR_NAME)
+        || entry_path.join(MANIFEST_FILE_NAME).is_file()
+    {
+        return true;
+    }
     if let (Some(canon_out), Ok(canon_entry)) = (canonical_out, std::fs::canonicalize(entry_path)) {
         if canon_entry == canon_out {
             return true;
@@ -1464,6 +1471,57 @@ mod tests {
         assert_eq!(nested_manifest.cases[0].id, "01-good");
         assert_eq!(nested_manifest.summary.ready_cases, 1);
         assert_eq!(nested_manifest.summary.failed_cases, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_skips_previous_output_dirs_across_different_out_flags() {
+        let root = temp_dir("different-out-flags");
+        let input = root.join("cases");
+        write_good_saved_margin_case(&input.join("01-good"), "Good Prep", 36);
+
+        // 1. Default output creates cases/batch-out.
+        let (first, first_manifest) = run_batch(&input, &test_options(None, 1, None)).unwrap();
+        let default_out = input.join(DEFAULT_OUT_DIR_NAME);
+        assert_eq!(first_manifest, default_out.join(MANIFEST_FILE_NAME));
+        assert_eq!(first.cases.len(), 1);
+        assert_eq!(first.summary.ready_cases, 1);
+        assert_eq!(first.summary.failed_cases, 0);
+
+        // 2. Subsequent run to an external --out must skip cases/batch-out.
+        let elsewhere = root.join("elsewhere");
+        let (second, second_manifest) =
+            run_batch(&input, &test_options(Some(elsewhere.clone()), 1, None)).unwrap();
+        assert_eq!(second_manifest, elsewhere.join(MANIFEST_FILE_NAME));
+        assert_eq!(second.cases.len(), 1);
+        assert_eq!(second.cases[0].id, "01-good");
+        assert_eq!(second.summary.ready_cases, 1);
+        assert_eq!(second.summary.failed_cases, 0);
+
+        // 3. Run with --out cases/results creates another output dir inside cases/.
+        let custom_in_dir = input.join("results");
+        let (third, third_manifest) =
+            run_batch(&input, &test_options(Some(custom_in_dir.clone()), 1, None)).unwrap();
+        assert_eq!(third_manifest, custom_in_dir.join(MANIFEST_FILE_NAME));
+        assert_eq!(third.cases.len(), 1);
+        assert_eq!(third.cases[0].id, "01-good");
+        assert_eq!(third.summary.ready_cases, 1);
+        assert_eq!(third.summary.failed_cases, 0);
+
+        // 4. Plain batch run (default --out) must skip cases/results (which has a manifest).
+        let (fourth, fourth_manifest) = run_batch(&input, &test_options(None, 1, None)).unwrap();
+        assert_eq!(fourth_manifest, default_out.join(MANIFEST_FILE_NAME));
+        assert_eq!(fourth.cases.len(), 1);
+        assert_eq!(fourth.cases[0].id, "01-good");
+        assert_eq!(fourth.summary.ready_cases, 1);
+        assert_eq!(fourth.summary.failed_cases, 0);
+
+        // 5. Even without a manifest inside cases/batch-out, it is still skipped by name,
+        //    while cases/results is skipped because of its batch-manifest.json.
+        std::fs::remove_file(default_out.join(MANIFEST_FILE_NAME)).unwrap();
+        let discovered = discover_case_dirs(&input, &elsewhere).unwrap();
+        assert_eq!(discovered, vec![input.join("01-good")]);
 
         let _ = std::fs::remove_dir_all(&root);
     }
