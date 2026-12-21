@@ -15,6 +15,7 @@ use eframe::egui;
 use glam::{DVec3, Quat, Vec3};
 
 use crate::history::History;
+use crate::i18n::tr;
 use crate::objects::SceneObject;
 use crate::theme::Palette;
 use crate::tools::{Tool, rgb};
@@ -331,7 +332,7 @@ impl OrientStep {
             .and_then(|i| objects[i].loaded())
             .map(|l| l.mesh.clone())
         else {
-            self.error = Some("No jaw scan to orient".to_owned());
+            self.error = Some(tr!("error-no-jaw-orient"));
             self.note = None;
             return;
         };
