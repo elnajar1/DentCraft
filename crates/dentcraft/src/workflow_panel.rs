@@ -10,7 +10,9 @@ use eframe::egui::{
 use crate::anatomy_step::{AnatomyParam, NUDGE_MM};
 use crate::app::group_thousands;
 use crate::chart::{ON_FILL, kind_color};
-use crate::connectors_step::{ConnectorsCard, RED_SUMMARY_NOTE, status_color, status_label};
+use crate::connectors_step::{
+    ConnectorRowState, ConnectorsCard, RED_SUMMARY_NOTE, status_color, status_label,
+};
 use crate::contacts_step::{
     ContactParam, ContactsCard, MAP_MAX_MM, MAP_MIN_MM, NO_ANTAGONIST, THIN_WARNING, distance_color,
 };
@@ -1412,12 +1414,13 @@ fn connectors_section(ui: &mut Ui, card: &ConnectorsCard, p: &Palette) {
                 );
             }
             for row in &card.rows {
-                let state_color = status_color(row.status, p);
-                let border_color = match row.status {
-                    Some(dentcraft_design::ConnectorStatus::BelowMinimum) => {
-                        p.danger.gamma_multiply(0.55)
-                    }
-                    Some(dentcraft_design::ConnectorStatus::Marginal) => {
+                let state_color = status_color(row.state, p);
+                let border_color = match row.state {
+                    ConnectorRowState::Measured(
+                        dentcraft_design::ConnectorStatus::BelowMinimum,
+                    )
+                    | ConnectorRowState::Error => p.danger.gamma_multiply(0.55),
+                    ConnectorRowState::Measured(dentcraft_design::ConnectorStatus::Marginal) => {
                         p.warning.gamma_multiply(0.45)
                     }
                     _ => p.border,
@@ -1443,7 +1446,7 @@ fn connectors_section(ui: &mut Ui, card: &ConnectorsCard, p: &Palette) {
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new(status_label(row.status))
+                                    RichText::new(status_label(row.state))
                                         .size(SIZE_SMALL)
                                         .color(state_color)
                                         .strong(),
@@ -1479,9 +1482,14 @@ fn connectors_section(ui: &mut Ui, card: &ConnectorsCard, p: &Palette) {
                             });
                         });
                         if let Some(note) = &row.note {
-                            let note_color = match row.status {
-                                Some(dentcraft_design::ConnectorStatus::BelowMinimum) => p.danger,
-                                Some(dentcraft_design::ConnectorStatus::Marginal) => p.warning,
+                            let note_color = match row.state {
+                                ConnectorRowState::Measured(
+                                    dentcraft_design::ConnectorStatus::BelowMinimum,
+                                )
+                                | ConnectorRowState::Error => p.danger,
+                                ConnectorRowState::Measured(
+                                    dentcraft_design::ConnectorStatus::Marginal,
+                                ) => p.warning,
                                 _ => p.text_dim,
                             };
                             ui.add(
@@ -1950,7 +1958,7 @@ mod tests {
                     connector: dentcraft_case::Connector::new(t16, t15),
                     area_mm2: Some(11.2),
                     min_area_mm2: case.material.min_connector_area,
-                    status: Some(dentcraft_design::ConnectorStatus::Ok),
+                    state: ConnectorRowState::Measured(dentcraft_design::ConnectorStatus::Ok),
                     note: None,
                     min_loops: Vec::new(),
                 },
@@ -1958,7 +1966,9 @@ mod tests {
                     connector: dentcraft_case::Connector::new(t15, t14),
                     area_mm2: Some(6.4),
                     min_area_mm2: case.material.min_connector_area,
-                    status: Some(dentcraft_design::ConnectorStatus::BelowMinimum),
+                    state: ConnectorRowState::Measured(
+                        dentcraft_design::ConnectorStatus::BelowMinimum,
+                    ),
                     note: Some(crate::connectors_step::RAISE_CONNECTOR_NOTE.to_owned()),
                     min_loops: Vec::new(),
                 },

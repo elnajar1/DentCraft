@@ -25,7 +25,9 @@ pub use axis::{
 pub use connector::{
     CONNECTOR_MARGINAL_FACTOR, ConnectorCheck, ConnectorMeasureParams, ConnectorMeasurement,
     ConnectorSlice, ConnectorStatus, check_connector_area, check_connector_area_with_params,
-    classify_connector_area, measure_connector_area, measure_connector_area_with_params,
+    check_units_connector_area, check_units_connector_area_with_params, classify_connector_area,
+    measure_connector_area, measure_connector_area_with_params, measure_units_connector_area,
+    measure_units_connector_area_with_params, meshes_touch,
 };
 pub use contacts::{
     AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, adapt_to_neighbours, signed_distance_map,

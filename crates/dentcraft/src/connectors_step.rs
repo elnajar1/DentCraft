@@ -9,8 +9,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use dentcraft_case::{Case, Connector, Fdi};
-use dentcraft_design::{ConnectorStatus, Crown, check_connector_area, classify_connector_area};
+use dentcraft_case::{Case, Connector, Fdi, RestorationKind};
+use dentcraft_design::{
+    ConnectorCheck, ConnectorStatus, Crown, DesignError, check_units_connector_area,
+};
 use dentcraft_mesh::TriMesh;
 use dentcraft_render::Overlay;
 use eframe::egui;
@@ -29,17 +31,30 @@ pub const MARGINAL_CONNECTOR_NOTE: &str =
 pub const RED_SUMMARY_NOTE: &str = "One or more connectors are below the material minimum. \
                                     Raise the connector size to fix; you can still continue.";
 
+/// Display state of a single connector row in the Connectors step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectorRowState {
+    /// Measured minimum cross-section area compared against the material minimum.
+    Measured(ConnectorStatus),
+    /// Waiting for one or both abutment crowns to be built.
+    Pending,
+    /// One or both missing endpoints are pontics, whose geometry is not available yet.
+    Unavailable,
+    /// Measurement failed (for example an empty, degenerate or invalid unit mesh).
+    Error,
+}
+
 /// One connector's measured cross-section row in the Connectors step card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConnectorRow {
     pub connector: Connector,
-    /// Measured minimum closed cross-section area in mm², or `None` when unit geometry is missing.
+    /// Measured minimum closed cross-section area in mm², or `None` when not measured.
     pub area_mm2: Option<f64>,
     /// Required minimum cross-section area from the active material, in mm².
     pub min_area_mm2: f64,
-    /// Green / amber / red state once measured; `None` while waiting for unit meshes.
-    pub status: Option<ConnectorStatus>,
-    /// Guidance or missing-unit note for this connector.
+    /// Current display state: traffic-light status, pending, unavailable pontic, or error.
+    pub state: ConnectorRowState,
+    /// Guidance, missing-unit, pontic-availability, or measurement-error note.
     pub note: Option<String>,
     /// Closed 3D loop(s) at the bottleneck slice, drawn in the viewport during this step.
     pub min_loops: Vec<Vec<DVec3>>,
@@ -60,27 +75,31 @@ impl ConnectorsCard {
     pub fn has_below_minimum(&self) -> bool {
         self.rows
             .iter()
-            .any(|row| row.status == Some(ConnectorStatus::BelowMinimum))
+            .any(|row| row.state == ConnectorRowState::Measured(ConnectorStatus::BelowMinimum))
     }
 }
 
-/// Colour for a connector status in the active palette.
-pub fn status_color(status: Option<ConnectorStatus>, p: &Palette) -> egui::Color32 {
-    match status {
-        Some(ConnectorStatus::Ok) => p.ok,
-        Some(ConnectorStatus::Marginal) => p.warning,
-        Some(ConnectorStatus::BelowMinimum) => p.danger,
-        None => p.text_dim,
+/// Colour for a connector row state in the active palette.
+pub fn status_color(state: ConnectorRowState, p: &Palette) -> egui::Color32 {
+    match state {
+        ConnectorRowState::Measured(ConnectorStatus::Ok) => p.ok,
+        ConnectorRowState::Measured(ConnectorStatus::Marginal) => p.warning,
+        ConnectorRowState::Measured(ConnectorStatus::BelowMinimum) | ConnectorRowState::Error => {
+            p.danger
+        }
+        ConnectorRowState::Pending | ConnectorRowState::Unavailable => p.text_dim,
     }
 }
 
-/// Short badge label for a connector status.
-pub fn status_label(status: Option<ConnectorStatus>) -> &'static str {
-    match status {
-        Some(ConnectorStatus::Ok) => "OK",
-        Some(ConnectorStatus::Marginal) => "Marginal",
-        Some(ConnectorStatus::BelowMinimum) => "Too small",
-        None => "Pending",
+/// Short badge label for a connector row state.
+pub fn status_label(state: ConnectorRowState) -> &'static str {
+    match state {
+        ConnectorRowState::Measured(ConnectorStatus::Ok) => "OK",
+        ConnectorRowState::Measured(ConnectorStatus::Marginal) => "Marginal",
+        ConnectorRowState::Measured(ConnectorStatus::BelowMinimum) => "Too small",
+        ConnectorRowState::Pending => "Pending",
+        ConnectorRowState::Unavailable => "Unavailable",
+        ConnectorRowState::Error => "Error",
     }
 }
 
@@ -93,6 +112,7 @@ pub fn ordered_connectors(connectors: &[Connector]) -> Vec<Connector> {
 
 /// Combines multiple triangle meshes into one mesh by concatenating vertices and offsetting
 /// triangle indices.
+#[cfg(test)]
 pub fn combine_meshes(meshes: &[&TriMesh]) -> TriMesh {
     let vertex_count = meshes.iter().map(|m| m.positions.len()).sum();
     let tri_count = meshes.iter().map(|m| m.triangles.len()).sum();
@@ -110,15 +130,25 @@ pub fn combine_meshes(meshes: &[&TriMesh]) -> TriMesh {
     TriMesh::new(positions, triangles)
 }
 
-/// Evaluates one connector on a single merged or connected mesh between two unit centres.
-pub fn evaluate_connector_on_mesh(
+fn measurement_error_note(err: &DesignError) -> String {
+    let detail = match err {
+        DesignError::EmptyRegion => "mesh has no triangles".to_owned(),
+        DesignError::DegenerateRegion => "mesh has only zero-area triangles".to_owned(),
+        DesignError::InvalidMesh => {
+            "mesh has invalid triangle indices or non-finite vertices".to_owned()
+        }
+        DesignError::InvalidAxis => "unit centres coincide or are non-finite".to_owned(),
+        other => other.to_string(),
+    };
+    format!("Could not measure connector: {detail}. Rebuild or inspect the unit meshes.")
+}
+
+fn row_from_check(
     connector: Connector,
-    mesh: &TriMesh,
-    center_a: DVec3,
-    center_b: DVec3,
     min_area_mm2: f64,
+    result: Result<ConnectorCheck, DesignError>,
 ) -> ConnectorRow {
-    match check_connector_area(mesh, center_a, center_b, min_area_mm2) {
+    match result {
         Ok(check) => {
             let note = match check.status {
                 ConnectorStatus::Ok => None,
@@ -129,27 +159,44 @@ pub fn evaluate_connector_on_mesh(
                 connector,
                 area_mm2: Some(check.area_mm2),
                 min_area_mm2,
-                status: Some(check.status),
+                state: ConnectorRowState::Measured(check.status),
                 note,
                 min_loops: check.measurement.min_slice.loops,
             }
         }
-        Err(_) => ConnectorRow {
+        Err(err) => ConnectorRow {
             connector,
-            area_mm2: Some(0.0),
+            area_mm2: None,
             min_area_mm2,
-            status: Some(classify_connector_area(0.0, min_area_mm2)),
-            note: Some(RAISE_CONNECTOR_NOTE.to_owned()),
+            state: ConnectorRowState::Error,
+            note: Some(measurement_error_note(&err)),
             min_loops: Vec::new(),
         },
     }
 }
 
+/// Evaluates one connector on a single merged or connected mesh between two unit centres.
+#[cfg(test)]
+pub fn evaluate_connector_on_mesh(
+    connector: Connector,
+    mesh: &TriMesh,
+    center_a: DVec3,
+    center_b: DVec3,
+    min_area_mm2: f64,
+) -> ConnectorRow {
+    row_from_check(
+        connector,
+        min_area_mm2,
+        dentcraft_design::check_connector_area(mesh, center_a, center_b, min_area_mm2),
+    )
+}
+
 /// Evaluates every connector in `connectors` against `min_area_mm2` using the available unit
-/// meshes.
+/// meshes and whether each endpoint is a pontic.
 pub fn evaluate_connectors(
     connectors: &[Connector],
     min_area_mm2: f64,
+    is_pontic: impl Fn(Fdi) -> bool,
     unit_mesh: impl Fn(Fdi) -> Option<Arc<TriMesh>>,
 ) -> Vec<ConnectorRow> {
     ordered_connectors(connectors)
@@ -158,99 +205,107 @@ pub fn evaluate_connectors(
             let mesh_a = unit_mesh(connector.a);
             let mesh_b = unit_mesh(connector.b);
             match (mesh_a, mesh_b) {
-                (Some(a), Some(b)) => {
-                    let (Some(bounds_a), Some(bounds_b)) = (a.bounds(), b.bounds()) else {
-                        return ConnectorRow {
-                            connector,
-                            area_mm2: Some(0.0),
-                            min_area_mm2,
-                            status: Some(ConnectorStatus::BelowMinimum),
-                            note: Some(RAISE_CONNECTOR_NOTE.to_owned()),
-                            min_loops: Vec::new(),
-                        };
-                    };
-                    let center_a = bounds_a.center();
-                    let center_b = bounds_b.center();
-                    if Arc::ptr_eq(&a, &b) {
-                        return evaluate_connector_on_mesh(
-                            connector,
-                            &a,
-                            center_a,
-                            center_b,
-                            min_area_mm2,
-                        );
-                    }
-                    // When two unmerged unit meshes do not even overlap along their centre line,
-                    // there is a physical gap between them regardless of slice spacing.
-                    if has_axial_gap(&a, &b, center_a, center_b) {
-                        return ConnectorRow {
-                            connector,
-                            area_mm2: Some(0.0),
-                            min_area_mm2,
-                            status: Some(ConnectorStatus::BelowMinimum),
-                            note: Some(RAISE_CONNECTOR_NOTE.to_owned()),
-                            min_loops: Vec::new(),
-                        };
-                    }
-                    let combined = combine_meshes(&[&a, &b]);
-                    evaluate_connector_on_mesh(
-                        connector,
-                        &combined,
-                        center_a,
-                        center_b,
-                        min_area_mm2,
-                    )
-                }
-                (has_a, has_b) => ConnectorRow {
+                (Some(a), Some(b)) => row_from_check(
                     connector,
-                    area_mm2: None,
                     min_area_mm2,
-                    status: None,
-                    note: Some(missing_units_note(
-                        connector,
-                        has_a.is_some(),
-                        has_b.is_some(),
-                    )),
-                    min_loops: Vec::new(),
-                },
+                    check_units_connector_area(&a, &b, min_area_mm2),
+                ),
+                (has_a, has_b) => missing_unit_row(
+                    connector,
+                    min_area_mm2,
+                    has_a.is_some(),
+                    has_b.is_some(),
+                    is_pontic(connector.a),
+                    is_pontic(connector.b),
+                ),
             }
         })
         .collect()
 }
 
-fn has_axial_gap(a: &TriMesh, b: &TriMesh, center_a: DVec3, center_b: DVec3) -> bool {
-    let Some(axis) = (center_b - center_a).try_normalize() else {
-        return false;
+fn missing_unit_row(
+    connector: Connector,
+    min_area_mm2: f64,
+    has_a: bool,
+    has_b: bool,
+    pontic_a: bool,
+    pontic_b: bool,
+) -> ConnectorRow {
+    let missing_pontic_a = !has_a && pontic_a;
+    let missing_pontic_b = !has_b && pontic_b;
+    let (state, note) = match (missing_pontic_a, missing_pontic_b, has_a, has_b) {
+        (true, true, _, _) => (
+            ConnectorRowState::Unavailable,
+            format!(
+                "Pontic geometry for units {} and {} is not available yet.",
+                connector.a, connector.b
+            ),
+        ),
+        (true, false, _, true) => (
+            ConnectorRowState::Unavailable,
+            format!(
+                "Pontic geometry for unit {} is not available yet.",
+                connector.a
+            ),
+        ),
+        (true, false, _, false) => (
+            ConnectorRowState::Unavailable,
+            format!(
+                "Pontic geometry for unit {} is not available yet; build unit {} first.",
+                connector.a, connector.b
+            ),
+        ),
+        (false, true, true, _) => (
+            ConnectorRowState::Unavailable,
+            format!(
+                "Pontic geometry for unit {} is not available yet.",
+                connector.b
+            ),
+        ),
+        (false, true, false, _) => (
+            ConnectorRowState::Unavailable,
+            format!(
+                "Pontic geometry for unit {} is not available yet; build unit {} first.",
+                connector.b, connector.a
+            ),
+        ),
+        (false, false, false, false) => (
+            ConnectorRowState::Pending,
+            format!(
+                "Build units {} and {} first to measure.",
+                connector.a, connector.b
+            ),
+        ),
+        (false, false, false, true) => (
+            ConnectorRowState::Pending,
+            format!("Build unit {} first to measure.", connector.a),
+        ),
+        (false, false, true, false) => (
+            ConnectorRowState::Pending,
+            format!("Build unit {} first to measure.", connector.b),
+        ),
+        (false, false, true, true) => (ConnectorRowState::Pending, String::new()),
     };
-    let max_a = a
-        .positions
-        .iter()
-        .map(|&p| (p - center_a).dot(axis))
-        .fold(f64::NEG_INFINITY, f64::max);
-    let min_b = b
-        .positions
-        .iter()
-        .map(|&p| (p - center_a).dot(axis))
-        .fold(f64::INFINITY, f64::min);
-    max_a < min_b
+    ConnectorRow {
+        connector,
+        area_mm2: None,
+        min_area_mm2,
+        state,
+        note: (!note.is_empty()).then_some(note),
+        min_loops: Vec::new(),
+    }
 }
 
-fn missing_units_note(connector: Connector, has_a: bool, has_b: bool) -> String {
-    match (has_a, has_b) {
-        (false, false) => format!(
-            "Build units {} and {} first to measure.",
-            connector.a, connector.b
-        ),
-        (false, true) => format!("Build unit {} first to measure.", connector.a),
-        (true, false) => format!("Build unit {} first to measure.", connector.b),
-        (true, true) => String::new(),
-    }
+fn is_case_pontic(case: &Case, tooth: Fdi) -> bool {
+    case.unit(tooth)
+        .is_some_and(|u| u.kind == RestorationKind::Pontic)
 }
 
 #[derive(Clone)]
 struct MeasureKey {
     connectors: Vec<Connector>,
     min_area_bits: u64,
+    pontics: Vec<(Fdi, bool)>,
     crowns: Vec<(Fdi, Option<Arc<Crown>>)>,
 }
 
@@ -258,6 +313,7 @@ impl PartialEq for MeasureKey {
     fn eq(&self, other: &Self) -> bool {
         self.connectors == other.connectors
             && self.min_area_bits == other.min_area_bits
+            && self.pontics == other.pontics
             && self.crowns.len() == other.crowns.len()
             && self
                 .crowns
@@ -336,11 +392,16 @@ impl ConnectorsStep {
 
         let connectors = ordered_connectors(&case.connectors);
         let teeth: BTreeSet<Fdi> = connectors.iter().flat_map(|c| [c.a, c.b]).collect();
+        let pontics: Vec<(Fdi, bool)> = teeth
+            .iter()
+            .map(|&t| (t, is_case_pontic(case, t)))
+            .collect();
         let crowns: Vec<(Fdi, Option<Arc<Crown>>)> =
             teeth.into_iter().map(|t| (t, crown(t))).collect();
         let key = MeasureKey {
             connectors: connectors.clone(),
             min_area_bits: case.material.min_connector_area.to_bits(),
+            pontics: pontics.clone(),
             crowns: crowns.clone(),
         };
 
@@ -373,18 +434,15 @@ impl ConnectorsStep {
                             .find(|(f, _)| *f == t)
                             .is_some_and(|(_, cr)| cr.is_some())
                     };
-                    ConnectorRow {
+                    let pontic = |t: Fdi| pontics.iter().any(|&(f, p)| f == t && p);
+                    missing_unit_row(
                         connector,
-                        area_mm2: None,
-                        min_area_mm2: min_area,
-                        status: None,
-                        note: Some(missing_units_note(
-                            connector,
-                            has(connector.a),
-                            has(connector.b),
-                        )),
-                        min_loops: Vec::new(),
-                    }
+                        min_area,
+                        has(connector.a),
+                        has(connector.b),
+                        pontic(connector.a),
+                        pontic(connector.b),
+                    )
                 })
                 .collect();
             return;
@@ -398,13 +456,18 @@ impl ConnectorsStep {
         crate::crash::spawn_worker(
             "connectors",
             move || {
-                evaluate_connectors(&connectors, min_area, |tooth| {
-                    crowns
-                        .iter()
-                        .find(|(f, _)| *f == tooth)
-                        .and_then(|(_, cr)| cr.as_ref())
-                        .map(|cr| Arc::new(cr.mesh.clone()))
-                })
+                evaluate_connectors(
+                    &connectors,
+                    min_area,
+                    |tooth| pontics.iter().any(|&(f, p)| f == tooth && p),
+                    |tooth| {
+                        crowns
+                            .iter()
+                            .find(|(f, _)| *f == tooth)
+                            .and_then(|(_, cr)| cr.as_ref())
+                            .map(|cr| Arc::new(cr.mesh.clone()))
+                    },
+                )
             },
             move |result| {
                 let _ = tx.send(MeasureReply { generation, result });
@@ -420,7 +483,12 @@ impl ConnectorsStep {
         let rows = if self.key.is_some() {
             self.rows.clone()
         } else {
-            evaluate_connectors(&case.connectors, case.material.min_connector_area, |_| None)
+            evaluate_connectors(
+                &case.connectors,
+                case.material.min_connector_area,
+                |t| is_case_pontic(case, t),
+                |_| None,
+            )
         };
         ConnectorsCard {
             material_name: case.material.name.clone(),
@@ -436,7 +504,7 @@ impl ConnectorsStep {
     pub fn overlays(&self, palette: &Palette) -> Vec<Overlay> {
         let mut out = Vec::new();
         for row in &self.rows {
-            let color = rgb(status_color(row.status, palette));
+            let color = rgb(status_color(row.state, palette));
             for loop_pts in &row.min_loops {
                 if loop_pts.len() >= 3 {
                     out.push(Overlay::Polyline {
@@ -532,7 +600,10 @@ mod tests {
             DVec3::new(4.0, 0.0, 0.0),
             min,
         );
-        assert_eq!(green.status, Some(ConnectorStatus::Ok));
+        assert_eq!(
+            green.state,
+            ConnectorRowState::Measured(ConnectorStatus::Ok)
+        );
         assert!(green.note.is_none());
         assert!((green.area_mm2.unwrap() - PI * 4.0).abs() / (PI * 4.0) < 0.02);
 
@@ -545,7 +616,10 @@ mod tests {
             DVec3::new(4.0, 0.0, 0.0),
             min,
         );
-        assert_eq!(amber.status, Some(ConnectorStatus::Marginal));
+        assert_eq!(
+            amber.state,
+            ConnectorRowState::Measured(ConnectorStatus::Marginal)
+        );
         assert_eq!(amber.note.as_deref(), Some(MARGINAL_CONNECTOR_NOTE));
 
         // Red: r = 1.4 -> ~6.16 mm² < 9.0 mm²
@@ -557,7 +631,10 @@ mod tests {
             DVec3::new(4.0, 0.0, 0.0),
             min,
         );
-        assert_eq!(red.status, Some(ConnectorStatus::BelowMinimum));
+        assert_eq!(
+            red.state,
+            ConnectorRowState::Measured(ConnectorStatus::BelowMinimum)
+        );
         assert_eq!(red.note.as_deref(), Some(RAISE_CONNECTOR_NOTE));
         assert!(!red.min_loops.is_empty());
     }
@@ -576,21 +653,199 @@ mod tests {
             DVec3::new(6.0, 3.0, 3.0),
         ));
 
-        let rows = evaluate_connectors(&[c1, c2], min, |tooth| match tooth.code() {
-            14 => Some(m14.clone()),
-            15 => Some(m15.clone()),
-            _ => None,
-        });
+        let rows = evaluate_connectors(
+            &[c1, c2],
+            min,
+            |_| false,
+            |tooth| match tooth.code() {
+                14 => Some(m14.clone()),
+                15 => Some(m15.clone()),
+                _ => None,
+            },
+        );
         assert_eq!(rows.len(), 2);
         // Arch order: 16–15 first (arch_index 2–3), then 15–14 (arch_index 3–4).
         let row_15_16 = rows.iter().find(|r| r.connector == c2).unwrap();
-        assert_eq!(row_15_16.status, None);
+        assert_eq!(row_15_16.state, ConnectorRowState::Pending);
         assert_eq!(row_15_16.area_mm2, None);
         assert!(row_15_16.note.as_deref().unwrap().contains("16"));
 
         let row_14_15 = rows.iter().find(|r| r.connector == c1).unwrap();
-        assert_eq!(row_14_15.status, Some(ConnectorStatus::BelowMinimum));
+        assert_eq!(
+            row_14_15.state,
+            ConnectorRowState::Measured(ConnectorStatus::BelowMinimum)
+        );
         assert_eq!(row_14_15.area_mm2, Some(0.0));
         assert_eq!(row_14_15.note.as_deref(), Some(RAISE_CONNECTOR_NOTE));
+    }
+
+    #[test]
+    fn laterally_offset_separated_units_report_zero_area_in_step() {
+        let min = Material::zirconia().min_connector_area;
+        let c = Connector::new(t(14), t(15));
+        // Exact failing case from review #1: 0.5 mm apart in X and laterally offset in Y so
+        // their projections overlap along the centre line without ever touching.
+        let m14 = Arc::new(box_mesh(
+            DVec3::new(-2.5, -4.0, -4.0),
+            DVec3::new(2.5, 4.0, 4.0),
+        ));
+        let m15 = Arc::new(box_mesh(
+            DVec3::new(3.0, 0.0, -4.0),
+            DVec3::new(8.0, 8.0, 4.0),
+        ));
+
+        let rows = evaluate_connectors(
+            &[c],
+            min,
+            |_| false,
+            |tooth| match tooth.code() {
+                14 => Some(m14.clone()),
+                15 => Some(m15.clone()),
+                _ => None,
+            },
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].area_mm2, Some(0.0));
+        assert_eq!(
+            rows[0].state,
+            ConnectorRowState::Measured(ConnectorStatus::BelowMinimum)
+        );
+        assert_eq!(rows[0].note.as_deref(), Some(RAISE_CONNECTOR_NOTE));
+    }
+
+    #[test]
+    fn pontic_bridge_reports_unavailable_geometry_instead_of_build_prompt() {
+        let mut case = Case::new("bridge-14-15-16");
+        case.set_unit(t(14), RestorationKind::Crown);
+        case.set_unit(t(15), RestorationKind::Pontic);
+        case.set_unit(t(16), RestorationKind::Crown);
+
+        let crown_14 = Arc::new(box_mesh(
+            DVec3::new(-8.0, -3.0, -3.0),
+            DVec3::new(-4.0, 3.0, 3.0),
+        ));
+        let crown_16 = Arc::new(box_mesh(
+            DVec3::new(4.0, -3.0, -3.0),
+            DVec3::new(8.0, 3.0, 3.0),
+        ));
+
+        let rows = evaluate_connectors(
+            &case.connectors,
+            case.material.min_connector_area,
+            |tooth| is_case_pontic(&case, tooth),
+            |tooth| match tooth.code() {
+                14 => Some(crown_14.clone()),
+                16 => Some(crown_16.clone()),
+                _ => None,
+            },
+        );
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.state, ConnectorRowState::Unavailable);
+            assert_eq!(status_label(row.state), "Unavailable");
+            assert_eq!(row.area_mm2, None);
+            let note = row.note.as_deref().unwrap();
+            assert!(
+                note.contains("Pontic geometry") && note.contains("not available yet"),
+                "unexpected pontic note: {note}"
+            );
+            assert!(
+                !note.contains("Build unit 15"),
+                "must not tell the user to build a pontic: {note}"
+            );
+        }
+
+        // Also check through ConnectorsStep::update when no pair is built yet.
+        let mut step = ConnectorsStep::new(None);
+        step.update(&case, |_| None);
+        let card = step.card(&case);
+        assert!(!card.has_below_minimum());
+        assert_eq!(card.rows.len(), 2);
+        for row in &card.rows {
+            assert_eq!(row.state, ConnectorRowState::Unavailable);
+            let note = row.note.as_deref().unwrap();
+            assert!(note.contains("Pontic geometry"));
+            assert!(!note.contains("Build unit 15"));
+        }
+    }
+
+    #[test]
+    fn measurement_errors_report_error_state_instead_of_undersized() {
+        let min = Material::zirconia().min_connector_area;
+        let c = Connector::new(t(14), t(15));
+        let valid = Arc::new(box_mesh(
+            DVec3::new(2.0, -3.0, -3.0),
+            DVec3::new(6.0, 3.0, 3.0),
+        ));
+        let empty = Arc::new(TriMesh::default());
+        let degenerate = Arc::new(TriMesh::new(
+            vec![DVec3::ZERO, DVec3::X, DVec3::X * 2.0],
+            vec![[0, 1, 2]],
+        ));
+        let bad_idx = Arc::new(TriMesh::new(
+            vec![DVec3::ZERO, DVec3::X, DVec3::Y],
+            vec![[0, 1, 99]],
+        ));
+        let bad_pos = Arc::new(TriMesh::new(
+            vec![DVec3::NAN, DVec3::X, DVec3::Y],
+            vec![[0, 1, 2]],
+        ));
+
+        for (label, broken) in [
+            ("empty", empty),
+            ("degenerate", degenerate),
+            ("bad_idx", bad_idx),
+            ("bad_pos", bad_pos),
+        ] {
+            // Single-mesh path.
+            let direct = evaluate_connector_on_mesh(
+                c,
+                &broken,
+                DVec3::new(-4.0, 0.0, 0.0),
+                DVec3::new(4.0, 0.0, 0.0),
+                min,
+            );
+            assert_eq!(direct.state, ConnectorRowState::Error, "{label} direct");
+            assert_eq!(direct.area_mm2, None, "{label} direct area");
+            assert_eq!(status_label(direct.state), "Error");
+            let note = direct.note.as_deref().unwrap();
+            assert!(
+                note.contains("Could not measure connector"),
+                "{label} direct note: {note}"
+            );
+            assert_ne!(note, RAISE_CONNECTOR_NOTE);
+
+            // Two-unit step path.
+            let rows = evaluate_connectors(
+                &[c],
+                min,
+                |_| false,
+                |tooth| match tooth.code() {
+                    14 => Some(broken.clone()),
+                    15 => Some(valid.clone()),
+                    _ => None,
+                },
+            );
+            assert_eq!(rows[0].state, ConnectorRowState::Error, "{label} step");
+            assert_eq!(rows[0].area_mm2, None, "{label} step area");
+            let step_note = rows[0].note.as_deref().unwrap();
+            assert!(
+                step_note.contains("Could not measure connector"),
+                "{label} step note: {step_note}"
+            );
+            assert_ne!(step_note, RAISE_CONNECTOR_NOTE);
+
+            let card = ConnectorsCard {
+                material_name: "Zirconia".to_owned(),
+                min_area_mm2: min,
+                rows,
+                busy: None,
+                error: None,
+            };
+            assert!(
+                !card.has_below_minimum(),
+                "{label}: measurement error must not show undersized-connector banner"
+            );
+        }
     }
 }
