@@ -86,7 +86,9 @@ fn boolean(a: &TriMesh, b: &TriMesh, op: CsgOp) -> Result<TriMesh, CsgError> {
         .map(|v| DVec3::new(v[0], v[1], v[2]))
         .collect();
     let triangles = tris
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|t| [t[0] as u32, t[1] as u32, t[2] as u32])
         .collect();
     Ok(TriMesh::new(positions, triangles))
