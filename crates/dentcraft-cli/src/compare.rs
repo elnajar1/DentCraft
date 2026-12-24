@@ -117,7 +117,7 @@ fn stat(distances: impl Iterator<Item = f64>) -> Option<Stat> {
         max = max.max(d);
         n += 1;
     }
-    (n > 0).then(|| Stat {
+    (n > 0).then_some(Stat {
         mean_mm: sum / n as f64,
         max_mm: max,
     })
