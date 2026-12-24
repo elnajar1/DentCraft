@@ -1,5 +1,7 @@
 //! Headless DentCraft: mesh info, mesh conversion, case plans and tooth library import.
 
+mod compare;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -80,6 +82,24 @@ enum Command {
         /// Optional patient name to include in the report (omitted unless specified).
         #[arg(long, value_name = "NAME")]
         patient: Option<String>,
+    },
+    /// Measure how close a crown is to a reference crown: aligns the two meshes (ICP on the
+    /// inner surface and margin region) and reports deviations in mm. Z is the occlusal axis.
+    Compare {
+        /// The crown to measure (.stl, .ply or .obj).
+        ours: PathBuf,
+        /// The reference crown, in the same units (mm).
+        reference: PathBuf,
+        /// Text file with the reference margin line, one "x y z" point per line (reference
+        /// frame). Without it, the open boundary of the reference is used.
+        #[arg(long, value_name = "POINTS")]
+        margin: Option<PathBuf>,
+        /// Where to write the coloured deviation PLY.
+        #[arg(long, value_name = "PLY", default_value = "deviation.ply")]
+        out: PathBuf,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Run the DentCraft Model Context Protocol (MCP) server over stdio.
     Mcp,
@@ -449,6 +469,13 @@ fn run(command: Command) -> Result<String, String> {
             export_dir,
             patient,
         } => generate_report(&case, out, export_dir, patient),
+        Command::Compare {
+            ours,
+            reference,
+            margin,
+            out,
+            json,
+        } => compare::run_compare(&ours, &reference, margin.as_deref(), &out, json),
         Command::Mcp => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .thread_stack_size(64 * 1024 * 1024)
