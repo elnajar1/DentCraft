@@ -128,7 +128,8 @@ struct QualityArgs {
     /// Override minimum bridge connector cross-section area in mm².
     #[arg(long, value_name = "MM2")]
     min_connector_area: Option<f64>,
-    /// Optional intaglio (inner surface) mesh for outer-to-inner thickness ray-casting.
+    /// Intaglio (inner surface) mesh to measure the wall thickness against. Without it the check
+    /// cannot tell the intaglio from the outer wall: a thin wall fails, but --yes can override it.
     #[arg(long, value_name = "MESH")]
     inner: Option<PathBuf>,
     /// Optional .dentcraft case file providing the material and tooth margin line. Without a
@@ -1224,6 +1225,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The z = 0 face of [`box_mesh`]: the intaglio of a plate.
+    fn box_base(sx: f64, sy: f64) -> TriMesh {
+        let mut base = box_mesh(sx, sy, 1.0);
+        base.triangles
+            .retain(|t| t.iter().all(|&v| base.positions[v as usize].z == 0.0));
+        base
+    }
+
     /// A case whose teeth have margin lines well away from the test boxes.
     fn case_with_far_margins(teeth: &[u8]) -> Case {
         let mut case = Case::new("qc");
@@ -1240,18 +1249,20 @@ mod tests {
     }
 
     /// 0.08 mm is the crown's margin ledge: without a margin line (no --case, or several margins
-    /// and no --tooth) it is a failure that --yes overrides; naming the tooth blocks it.
+    /// and no --tooth) or without --inner it is a failure that --yes overrides; with both it blocks.
     #[test]
-    fn export_without_a_margin_line_fails_overridably() {
+    fn export_without_a_margin_line_or_inner_surface_fails_overridably() {
         let dir =
             std::env::temp_dir().join(format!("dentcraft-cli-no-margin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let input = dir.join("rim.stl");
         save_mesh(&input, &box_mesh(10.0, 10.0, 0.08)).unwrap();
+        let inner = dir.join("inner.stl");
+        save_mesh(&inner, &box_base(10.0, 10.0)).unwrap();
         let case = dir.join("case.dentcraft");
         case_with_far_margins(&[35, 36]).save(&case).unwrap();
 
-        let export = |case: Option<&Path>, tooth: Option<&str>| {
+        let export = |inner: Option<&Path>, case: Option<&Path>, tooth: Option<&str>| {
             let output = dir.join("rim_out.stl");
             let _ = std::fs::remove_file(&output);
             let result = run(Command::Export {
@@ -1260,6 +1271,7 @@ mod tests {
                 weld: None,
                 quality: QualityArgs {
                     material: Some("zirconia".into()),
+                    inner: inner.map(Path::to_path_buf),
                     case: case.map(Path::to_path_buf),
                     tooth: tooth.map(String::from),
                     ..QualityArgs::default()
@@ -1270,13 +1282,22 @@ mod tests {
             (result, output.exists())
         };
         for case in [None, Some(case.as_path())] {
-            let (result, written) = export(case, None);
+            let (result, written) = export(Some(&inner), case, None);
             let text = result.unwrap();
             assert!(text.contains("[FAIL] Min thickness"), "{text}");
             assert!(text.contains("margin line is missing"), "{text}");
+            assert!(!text.contains("inner surface is missing"), "{text}");
             assert!(written);
         }
-        let (result, written) = export(Some(&case), Some("36"));
+        let (result, written) = export(None, Some(&case), Some("36"));
+        let text = result.unwrap();
+        assert!(text.contains("[FAIL] Min thickness"), "{text}");
+        assert!(text.contains("inner surface is missing"), "{text}");
+        assert!(text.contains("--inner"), "{text}");
+        assert!(!text.contains("margin line is missing"), "{text}");
+        assert!(written);
+
+        let (result, written) = export(Some(&inner), Some(&case), Some("36"));
         let err = result.unwrap_err();
         assert!(err.contains("[BLOCK] Min thickness"), "{err}");
         assert!(!written);
@@ -1291,6 +1312,8 @@ mod tests {
         let input = dir.join("floor.stl");
         let output = dir.join("floor_out.stl");
         save_mesh(&input, &box_mesh(10.0, 10.0, 0.39)).unwrap();
+        let inner = dir.join("inner.stl");
+        save_mesh(&inner, &box_base(10.0, 10.0)).unwrap();
         let case = dir.join("case.dentcraft");
         case_with_far_margins(&[36]).save(&case).unwrap();
 
@@ -1300,6 +1323,7 @@ mod tests {
             weld: None,
             quality: QualityArgs {
                 material: Some("zirconia".into()),
+                inner: Some(inner),
                 case: Some(case),
                 ..QualityArgs::default()
             },
