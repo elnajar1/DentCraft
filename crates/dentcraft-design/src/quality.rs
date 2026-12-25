@@ -23,13 +23,17 @@ pub const MARGIN_FIT_FAIL_MM: f64 = 0.12;
 /// Cervical thickness ramp distance from the margin line, matching `CrownParams::thickness_ramp`.
 pub const CERVICAL_RAMP_MM: f64 = 1.0;
 
-/// Pass / warn / fail outcome of one quality check.
+/// Pass / warn / fail / block outcome of one quality check.
+///
+/// `Fail` can be overridden by the user ("Export anyway"); `Block` cannot: export is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckStatus {
     Pass,
     Warn,
     Fail,
+    /// Below a hard limit (e.g. the material's thickness floor): export is not allowed.
+    Block,
 }
 
 impl CheckStatus {
@@ -38,6 +42,7 @@ impl CheckStatus {
             Self::Pass => "Pass",
             Self::Warn => "Warn",
             Self::Fail => "Fail",
+            Self::Block => "Block",
         }
     }
 }
@@ -94,8 +99,14 @@ impl QualityReport {
             .unwrap_or(CheckStatus::Pass)
     }
 
+    /// Whether any check failed or blocked.
     pub fn has_failures(&self) -> bool {
-        self.status() == CheckStatus::Fail
+        self.status() >= CheckStatus::Fail
+    }
+
+    /// Whether any check blocks export outright (no override allowed).
+    pub fn is_blocked(&self) -> bool {
+        self.status() == CheckStatus::Block
     }
 
     pub fn has_warnings(&self) -> bool {
@@ -112,10 +123,13 @@ impl QualityReport {
 
     /// Short one-line summary, e.g. `"All 5 checks passed"` or `"1 failed, 1 warn (5 checks)"`.
     pub fn summary_line(&self) -> String {
+        let blocked = self.count(CheckStatus::Block);
         let fails = self.count(CheckStatus::Fail);
         let warns = self.count(CheckStatus::Warn);
         let total = self.checks.len();
-        if fails == 0 && warns == 0 {
+        if blocked > 0 {
+            format!("{blocked} blocked, {fails} failed, {warns} warn ({total} checks)")
+        } else if fails == 0 && warns == 0 {
             format!("All {total} checks passed")
         } else if fails > 0 && warns > 0 {
             format!("{fails} failed, {warns} warn ({total} checks)")
@@ -132,6 +146,9 @@ impl QualityReport {
 pub struct QualityInput<'a> {
     /// Material minimum wall thickness in millimetres.
     pub min_thickness_mm: f64,
+    /// Hard thickness floor in millimetres (see `Material::min_thickness_floor`): a measured
+    /// minimum below it blocks export with no override. `None` for materials without one.
+    pub min_thickness_floor_mm: Option<f64>,
     /// Material minimum connector cross-section area in mm².
     pub min_connector_area_mm2: f64,
     /// Margin fit target threshold in millimetres (above this warns).
@@ -155,6 +172,7 @@ impl Default for QualityInput<'_> {
     fn default() -> Self {
         Self {
             min_thickness_mm: DEFAULT_MIN_THICKNESS_MM,
+            min_thickness_floor_mm: None,
             min_connector_area_mm2: DEFAULT_MIN_CONNECTOR_AREA_MM2,
             margin_fit_pass_mm: MARGIN_FIT_PASS_MM,
             margin_fit_fail_mm: MARGIN_FIT_FAIL_MM,
@@ -195,6 +213,7 @@ pub fn check_restoration(mesh: &TriMesh, input: &QualityInput<'_>) -> QualityRep
         input.inner_surface,
         thickness_margin,
         input.min_thickness_mm,
+        input.min_thickness_floor_mm,
         input.cervical_ramp_mm,
     ));
     if !input.connector_areas_mm2.is_empty() {
@@ -347,13 +366,15 @@ pub fn check_self_intersections(mesh: &TriMesh, bvh: &Bvh) -> QualityCheck {
 
 /// Samples points on the outer surface of `mesh` and ray-casts inward along the face normal to the
 /// inner surface (or opposite solid wall when `inner_surface` is `None`), checking the minimum
-/// thickness against `min_thickness_mm`.
+/// thickness against `min_thickness_mm`. A measured minimum below `floor_mm` is
+/// [`CheckStatus::Block`].
 pub fn check_min_thickness(
     mesh: &TriMesh,
     mesh_bvh: &Bvh,
     inner_surface: Option<&TriMesh>,
     margin: Option<&[DVec3]>,
     min_thickness_mm: f64,
+    floor_mm: Option<f64>,
     cervical_ramp_mm: f64,
 ) -> QualityCheck {
     let limit = if min_thickness_mm.is_finite() {
@@ -473,6 +494,21 @@ pub fn check_min_thickness(
         };
     };
 
+    if let Some(floor) = floor_mm.filter(|f| f.is_finite() && *f > 0.0)
+        && measured < floor
+    {
+        return QualityCheck {
+            kind: CheckKind::MinThickness,
+            status: CheckStatus::Block,
+            measured,
+            limit: floor,
+            unit: "mm".into(),
+            detail: format!(
+                "{measured:.3} mm is below the {floor:.2} mm floor for this material; export is \
+                 not allowed. Thicken the restoration before exporting."
+            ),
+        };
+    }
     let pass_tol = 0.002_f64.min(limit * 0.01);
     let warn_tol = 0.02_f64.min(limit * 0.1);
     let status = if measured >= limit - pass_tol {
@@ -603,7 +639,9 @@ pub fn check_margin_fit(
         CheckStatus::Warn => {
             format!("{measured:.3} mm (target {pass_limit:.2} mm, fail > {fail_limit:.2} mm)")
         }
-        CheckStatus::Fail => format!("{measured:.3} mm (max {fail_limit:.2} mm)"),
+        CheckStatus::Fail | CheckStatus::Block => {
+            format!("{measured:.3} mm (max {fail_limit:.2} mm)")
+        }
     };
     QualityCheck {
         kind: CheckKind::MarginFit,
@@ -783,6 +821,28 @@ mod tests {
         );
         assert!(!report.has_failures());
         assert!(report.has_warnings());
+    }
+
+    #[test]
+    fn thickness_below_the_material_floor_blocks_export() {
+        let zirconia = dentcraft_case::Material::zirconia();
+        let input = QualityInput {
+            min_thickness_mm: zirconia.min_wall_thickness,
+            min_thickness_floor_mm: zirconia.min_thickness_floor(),
+            ..QualityInput::default()
+        };
+        let blocked = check_restoration(&box_mesh(10.0, 10.0, 0.39), &input);
+        let thick = blocked.check(CheckKind::MinThickness).unwrap();
+        assert_eq!(thick.status, CheckStatus::Block, "{thick:?}");
+        assert_eq!(thick.limit, 0.4);
+        assert!(blocked.is_blocked() && blocked.has_failures());
+        assert_eq!(blocked.status(), CheckStatus::Block);
+
+        // Between the floor and the material minimum: an overridable failure.
+        let failed = check_restoration(&box_mesh(10.0, 10.0, 0.45), &input);
+        let thick = failed.check(CheckKind::MinThickness).unwrap();
+        assert_eq!(thick.status, CheckStatus::Fail, "{thick:?}");
+        assert!(failed.has_failures() && !failed.is_blocked());
     }
 
     #[test]

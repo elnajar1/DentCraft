@@ -82,7 +82,7 @@ enum Command {
         json: bool,
     },
     /// Check a restoration mesh and export it (.stl, .ply or .obj). Failures warn and ask for
-    /// confirmation (or --yes) without blocking export.
+    /// confirmation (or --yes); a thickness below the material's hard floor refuses export.
     Export {
         input: PathBuf,
         output: PathBuf,
@@ -306,6 +306,7 @@ fn parse_material(text: &str) -> Result<Material, String> {
 
 struct ResolvedQuality {
     min_thickness_mm: f64,
+    min_thickness_floor_mm: Option<f64>,
     min_connector_area_mm2: f64,
     inner_surface: Option<TriMesh>,
     case_margin: Option<Vec<glam::DVec3>>,
@@ -371,6 +372,7 @@ impl ResolvedQuality {
         };
         Ok(Self {
             min_thickness_mm,
+            min_thickness_floor_mm: material.min_thickness_floor(),
             min_connector_area_mm2,
             inner_surface,
             case_margin,
@@ -381,6 +383,7 @@ impl ResolvedQuality {
     fn as_input(&self) -> QualityInput<'_> {
         QualityInput {
             min_thickness_mm: self.min_thickness_mm,
+            min_thickness_floor_mm: self.min_thickness_floor_mm,
             min_connector_area_mm2: self.min_connector_area_mm2,
             inner_surface: self.inner_surface.as_ref(),
             case_margin: self.case_margin.as_deref(),
@@ -427,6 +430,7 @@ fn check_output_text(out: &CheckOutput) -> String {
         CheckStatus::Pass => "PASS",
         CheckStatus::Warn => "WARN",
         CheckStatus::Fail => "FAIL",
+        CheckStatus::Block => "BLOCK",
     };
     let mut text = format!("{}: {tag} \u{2014} {}\n", out.mesh, out.summary);
     for check in &out.checks {
@@ -434,6 +438,7 @@ fn check_output_text(out: &CheckOutput) -> String {
             CheckStatus::Pass => "PASS",
             CheckStatus::Warn => "WARN",
             CheckStatus::Fail => "FAIL",
+            CheckStatus::Block => "BLOCK",
         };
         text.push_str(&format!(
             "  [{status}] {:<20}{}\n",
@@ -461,8 +466,16 @@ fn export_with_checks(
     }
     let report = check_restoration(&mesh, &quality.as_input());
     let has_failures = report.has_failures();
+    let blocked = report.is_blocked();
     let check_out = CheckOutput::from_report(input_path.display().to_string(), report);
 
+    if blocked {
+        return Err(format!(
+            "{}export refused: a check is below the material's hard limit and cannot be \
+             overridden (--yes does not apply); file not written",
+            check_output_text(&check_out)
+        ));
+    }
     let (exported, confirmed) = if has_failures {
         if confirm(&check_out)? {
             save_mesh(output_path, &mesh).map_err(|e| e.to_string())?;
@@ -1185,10 +1198,11 @@ mod tests {
         assert!(text.contains("PASS"), "{text}");
         assert!(good_out.exists());
 
-        // Thin plate fails thickness: declining cancels without writing; confirming warns and writes.
+        // Plate between the zirconia floor (0.4) and minimum (0.5) fails thickness: declining
+        // cancels without writing; confirming warns and writes.
         let thin_in = dir.join("thin.stl");
         let thin_out = dir.join("thin_out.stl");
-        save_mesh(&thin_in, &box_mesh(10.0, 10.0, 0.2)).unwrap();
+        save_mesh(&thin_in, &box_mesh(10.0, 10.0, 0.45)).unwrap();
 
         let declined =
             export_with_checks(&thin_in, &thin_out, None, &quality, false, |_| Ok(false)).unwrap();
@@ -1204,6 +1218,33 @@ mod tests {
             "{confirmed}"
         );
         assert!(thin_out.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_with_yes_is_refused_below_the_zirconia_floor() {
+        let dir = std::env::temp_dir().join(format!("dentcraft-cli-floor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("floor.stl");
+        let output = dir.join("floor_out.stl");
+        save_mesh(&input, &box_mesh(10.0, 10.0, 0.39)).unwrap();
+
+        let err = run(Command::Export {
+            input: input.clone(),
+            output: output.clone(),
+            weld: None,
+            quality: QualityArgs {
+                material: Some("zirconia".into()),
+                ..QualityArgs::default()
+            },
+            yes: true,
+            json: false,
+        })
+        .unwrap_err();
+        assert!(err.contains("[BLOCK] Min thickness"), "{err}");
+        assert!(err.contains("export refused"), "{err}");
+        assert!(!output.exists());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

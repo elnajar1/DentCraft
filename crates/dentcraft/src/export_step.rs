@@ -68,6 +68,7 @@ pub fn check_item(item: &PlanItem, material: &Material) -> Option<QualityReport>
     let crown_margin = crown_margin_points(crown);
     let input = QualityInput {
         min_thickness_mm: material.min_wall_thickness,
+        min_thickness_floor_mm: material.min_thickness_floor(),
         min_connector_area_mm2: material.min_connector_area,
         inner_surface: item.inner.as_deref().map(|s| &s.mesh),
         restoration_margin: (!crown_margin.is_empty()).then_some(crown_margin.as_slice()),
@@ -278,6 +279,8 @@ pub struct ExportCard {
     pub simplify: bool,
     pub checking: bool,
     pub has_failures: bool,
+    /// A unit is below its material's hard thickness floor: export is refused.
+    pub blocked: bool,
     pub busy: Option<String>,
     pub summary: Option<String>,
     pub folder: Option<PathBuf>,
@@ -542,6 +545,13 @@ impl ExportStep {
                     .get(&i.tooth)
                     .is_some_and(QualityReport::has_failures)
         });
+        let blocked = items.iter().any(|i| {
+            i.crown.is_some()
+                && self
+                    .reports
+                    .get(&i.tooth)
+                    .is_some_and(QualityReport::is_blocked)
+        });
         ExportCard {
             rows: items
                 .iter()
@@ -567,6 +577,7 @@ impl ExportStep {
             simplify: self.simplify,
             checking: self.checking(),
             has_failures,
+            blocked,
             busy: self.progress.clone(),
             summary: self.summary.as_ref().map(Summary::line),
             folder: self.summary.as_ref().map(|s| s.dir.clone()),

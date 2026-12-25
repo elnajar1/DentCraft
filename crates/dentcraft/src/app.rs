@@ -1241,6 +1241,7 @@ impl DentCraftApp {
             }
             let plan = self.export_plan();
             let reports = self.export.ensure_checked_sync(&plan, &self.case.material);
+            let blocked = reports.values().any(|r| r.is_blocked());
             for (tooth, report) in reports {
                 eprintln!("dentcraft: quality {tooth}: {}", report.summary_line());
                 for check in &report.checks {
@@ -1253,6 +1254,14 @@ impl DentCraftApp {
                         );
                     }
                 }
+            }
+            if blocked {
+                self.fail(
+                    "--export: a restoration is below its material's thickness floor; \
+                     thicken it before exporting"
+                        .to_owned(),
+                );
+                return;
             }
             self.export.start(dir, &self.case.name, &plan);
         }
@@ -1640,6 +1649,7 @@ impl DentCraftApp {
         let Some(failures) = &self.confirm_export else {
             return;
         };
+        let blocked = failures.iter().any(|(_, _, r)| r.is_blocked());
         let p = self.palette();
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::unique("confirm_export_warnings"))
@@ -1652,18 +1662,21 @@ impl DentCraftApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(400.0);
-                ui.label(
-                    RichText::new("Quality checks found issues")
-                        .heading()
-                        .color(p.text),
-                );
-                ui.label(
-                    RichText::new(
+                let (title, text) = if blocked {
+                    (
+                        "Export blocked",
+                        "A restoration is thinner than the hard floor for its material. \
+                         Thicken it before exporting; this cannot be overridden.",
+                    )
+                } else {
+                    (
+                        "Quality checks found issues",
                         "One or more restorations failed pre-export quality checks. \
                          Review the issues below or continue to export anyway.",
                     )
-                    .color(p.text_dim),
-                );
+                };
+                ui.label(RichText::new(title).heading().color(p.text));
+                ui.label(RichText::new(text).color(p.text_dim));
                 ui.add_space(8.0);
                 egui::Frame::new()
                     .fill(p.danger.gamma_multiply(0.08))
@@ -1685,7 +1698,7 @@ impl DentCraftApp {
                                             .color(p.text),
                                     );
                                     for check in &report.checks {
-                                        if check.status == dentcraft_design::CheckStatus::Fail {
+                                        if check.status >= dentcraft_design::CheckStatus::Fail {
                                             ui.label(
                                                 RichText::new(format!(
                                                     "  \u{2022} {}: {}",
@@ -1702,10 +1715,11 @@ impl DentCraftApp {
                     });
                 ui.add_space(12.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_button(ui, "Export anyway\u{2026}", true, true).clicked() {
+                    if !blocked && small_button(ui, "Export anyway\u{2026}", true, true).clicked() {
                         choice = Some(true);
                     }
-                    if small_button(ui, "Cancel", true, false).clicked() {
+                    let cancel = if blocked { "Close" } else { "Cancel" };
+                    if small_button(ui, cancel, true, false).clicked() {
                         choice = Some(false);
                     }
                 });
@@ -1714,12 +1728,12 @@ impl DentCraftApp {
             choice = Some(false);
         }
         match choice {
-            Some(true) => {
+            Some(true) if !blocked => {
                 self.confirm_export = None;
                 let plan = self.export_plan();
                 self.pick_and_start_export(&plan);
             }
-            Some(false) => self.confirm_export = None,
+            Some(_) => self.confirm_export = None,
             None => {}
         }
     }

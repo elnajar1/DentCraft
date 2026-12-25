@@ -1615,7 +1615,16 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
                     );
                 });
             }
-            if card.has_failures {
+            if card.blocked {
+                ui.label(
+                    RichText::new(
+                        "A restoration is below the material's thickness floor \u{2014} \
+                         thicken it before exporting.",
+                    )
+                    .size(SIZE_SMALL)
+                    .color(p.danger),
+                );
+            } else if card.has_failures {
                 ui.label(
                     RichText::new("Quality checks found issues \u{2014} confirm to export anyway.")
                         .size(SIZE_SMALL)
@@ -1678,7 +1687,7 @@ fn quality_status_color(status: CheckStatus, dark: bool, p: &Palette) -> egui::C
                 egui::Color32::from_rgb(166, 104, 12)
             }
         }
-        CheckStatus::Fail => p.danger,
+        CheckStatus::Fail | CheckStatus::Block => p.danger,
     }
 }
 
