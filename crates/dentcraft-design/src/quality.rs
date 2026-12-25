@@ -18,8 +18,9 @@ pub const DEFAULT_MIN_THICKNESS_MM: f64 = 0.5;
 pub const DEFAULT_MIN_CONNECTOR_AREA_MM2: f64 = 9.0;
 /// Target maximum margin fit deviation in millimetres (50 µm).
 pub const MARGIN_FIT_PASS_MM: f64 = 0.05;
-/// Clinical ceiling above which margin fit fails, in millimetres (120 µm).
-pub const MARGIN_FIT_FAIL_MM: f64 = 0.12;
+/// Margin gap above which margin fit fails, in millimetres: equal to the pass target (50 µm),
+/// so any open margin beyond it is a failure, not a warning.
+pub const MARGIN_FIT_FAIL_MM: f64 = MARGIN_FIT_PASS_MM;
 /// Cervical thickness ramp distance from the margin line, matching `CrownParams::thickness_ramp`.
 pub const CERVICAL_RAMP_MM: f64 = 1.0;
 
@@ -639,9 +640,11 @@ pub fn check_margin_fit(
         CheckStatus::Warn => {
             format!("{measured:.3} mm (target {pass_limit:.2} mm, fail > {fail_limit:.2} mm)")
         }
-        CheckStatus::Fail | CheckStatus::Block => {
-            format!("{measured:.3} mm (max {fail_limit:.2} mm)")
-        }
+        CheckStatus::Fail | CheckStatus::Block => format!(
+            "The restoration margin does not reach the margin line (gap {measured:.3} mm). An \
+             open margin leads to cement washout and secondary caries. Correct the margin \
+             before exporting."
+        ),
     };
     QualityCheck {
         kind: CheckKind::MarginFit,
@@ -908,17 +911,25 @@ mod tests {
         assert_eq!(exact.status, CheckStatus::Pass);
         assert!(exact.measured < 1e-12);
 
-        let shifted_warn: Vec<DVec3> = square.iter().map(|&p| p + DVec3::Z * 0.08).collect();
-        let warn = check_margin_fit(
+        // Owner spec: any gap above 0.05 mm fails (no warn band).
+        let shifted_small: Vec<DVec3> = square.iter().map(|&p| p + DVec3::Z * 0.08).collect();
+        let small = check_margin_fit(
             &mesh,
             &bvh,
-            Some(&shifted_warn),
+            Some(&shifted_small),
             &square,
             MARGIN_FIT_PASS_MM,
             MARGIN_FIT_FAIL_MM,
         );
-        assert_eq!(warn.status, CheckStatus::Warn);
-        assert!((warn.measured - 0.08).abs() < 1e-12);
+        assert_eq!(small.status, CheckStatus::Fail);
+        assert!((small.measured - 0.08).abs() < 1e-12);
+        assert!(
+            small
+                .detail
+                .contains("does not reach the margin line (gap 0.080 mm)"),
+            "{}",
+            small.detail
+        );
 
         let shifted_fail: Vec<DVec3> = square.iter().map(|&p| p + DVec3::Z * 0.25).collect();
         let fail = check_margin_fit(
