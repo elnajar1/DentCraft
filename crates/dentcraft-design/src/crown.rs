@@ -3556,6 +3556,225 @@ mod tests {
         assert_eq!(cap.positions, before);
     }
 
+    /// A placed, cervically blended crown cap ready for `thicken_with_budget`,
+    /// built the same way `build_crown_with_budget` prepares it.
+    struct ThickenFixture {
+        inner: InnerSurface,
+        cap: TriMesh,
+        locked: Vec<bool>,
+        bvh: Bvh,
+        margin: Vec<DVec3>,
+        polar: Polar,
+        reference: Vec<DVec3>,
+    }
+
+    impl ThickenFixture {
+        /// `margin_offset` places the locked cervical ring that far outside the
+        /// margin, as `CrownParams::margin_thickness` does in a real build.
+        fn new(
+            inner: &InnerSurface,
+            template: &TriMesh,
+            cervical: &[u32],
+            placement: CrownPlacement,
+            margin_offset: f64,
+        ) -> Self {
+            let bvh = Bvh::build(&inner.mesh);
+            let polar = Polar {
+                origin: centroid(&inner.mesh, &inner.boundary).unwrap(),
+                x: DVec3::X,
+                y: DVec3::Y,
+                z: DVec3::Z,
+            };
+            let margin_angles = polar.ordered(&inner.mesh, &inner.boundary).unwrap();
+            let margin: Vec<_> = margin_angles
+                .iter()
+                .map(|v| inner.mesh.positions[v.1 as usize])
+                .collect();
+            let (offset, offset_angles) = offset_margin(&margin, polar, margin_offset).unwrap();
+            let center = centroid(template, cervical).unwrap();
+            let mut cap = template.clone();
+            for p in &mut cap.positions {
+                let q = (*p - center) * placement.scale;
+                *p = placement.origin + DVec3::X * q.x + DVec3::Y * q.y + DVec3::Z * q.z;
+            }
+            let mut outer_angles = polar.ordered(&cap, cervical).unwrap();
+            refine_cervical(&mut cap, &mut outer_angles, &offset_angles, polar);
+            let mut locked = vec![false; cap.positions.len()];
+            let mut disp = vec![DVec3::ZERO; cap.positions.len()];
+            for &(angle, v) in &outer_angles {
+                let (a, b) = bracket(&offset_angles, angle);
+                let (pa, pb) = (
+                    offset[offset_angles[a].1 as usize],
+                    offset[offset_angles[b].1 as usize],
+                );
+                let t = angular_fraction(polar, pa, pb, angle);
+                disp[v as usize] = pa.lerp(pb, t) - cap.positions[v as usize];
+                locked[v as usize] = true;
+            }
+            let placed = cap.positions.clone();
+            let height = cap
+                .positions
+                .iter()
+                .map(|p| (*p - placement.origin).dot(polar.z))
+                .fold(0.0, f64::max);
+            let _ = blend_cervical(
+                &mut cap,
+                &placed,
+                &outer_angles,
+                &disp,
+                &locked,
+                height,
+                polar,
+                2.0,
+            );
+            let reference: Vec<_> = (0..cap.triangles.len())
+                .map(|i| cap.triangle_cross(i))
+                .collect();
+            Self {
+                inner: inner.clone(),
+                cap,
+                locked,
+                bvh,
+                margin,
+                polar,
+                reference,
+            }
+        }
+
+        /// Runs thickness correction on a copy of the cap; returns the error
+        /// and the largest vertex displacement it left behind (mm).
+        fn run(&self, params: &CrownParams, budget: &BuildBudget) -> (DesignError, f64) {
+            let mut cap = self.cap.clone();
+            let err = thicken_with_budget(
+                &mut cap,
+                &self.locked,
+                &self.inner,
+                &self.bvh,
+                &self.margin,
+                (self.polar, &self.reference),
+                params,
+                budget,
+            )
+            .unwrap_err();
+            let max_disp = cap
+                .positions
+                .iter()
+                .zip(&self.cap.positions)
+                .map(|(a, b)| a.distance(*b))
+                .fold(0.0_f64, f64::max);
+            (err, max_disp)
+        }
+    }
+
+    /// Shrunken die plus default-size crown template shared by the
+    /// thickness-correction guard tests.
+    fn thicken_guard_case() -> (InnerSurface, TriMesh, Vec<u32>, CrownPlacement) {
+        let mut inner = small_inner();
+        for p in &mut inner.mesh.positions {
+            *p *= 0.25;
+        }
+        let (template, cervical) = crown_template(1.0, 1.2, 16, 4).unwrap();
+        let placement = auto_placement(&inner, &template, &cervical, DVec3::Z, None);
+        (inner, template, cervical, placement)
+    }
+
+    #[test]
+    fn thickness_stall_guard_stops_on_deficit_pinned_at_locked_margin() {
+        // The cervical ring is locked 0.08 mm outside the margin, but the
+        // margin requirement is 0.6 mm: samples on the locked edges keep a
+        // 0.52 mm deficit that no free vertex can remove, so the worst deficit
+        // never improves after the first iteration. Free vertices nearby keep
+        // marching, so only the stall guard ends a pass early: each pass stops
+        // after MAX_THICKEN_STALLED_ITERS steps of at most 0.3 mm. Without the
+        // guard the normal pass runs into the 8 mm cap and the radial pass
+        // marches past 5 mm before its steps shrink to nothing.
+        let (inner, template, cervical, placement) = thicken_guard_case();
+        let fixture = ThickenFixture::new(&inner, &template, &cervical, placement, 0.08);
+        let unreachable_margin = CrownParams {
+            margin_thickness: 0.6,
+            min_wall: 0.6,
+            min_occlusal: 1.0,
+            thickness_ramp: 1.0,
+        };
+        let stall_bound = MAX_THICKEN_STALLED_ITERS as f64 * 0.3 + 1e-9;
+
+        let (err, max_disp) = fixture.run(&unreachable_margin, &BuildBudget::default_now());
+        let DesignError::CrownThickness { deficit } = err else {
+            panic!("expected CrownThickness from the stall guard, got {err:?}");
+        };
+        assert!(
+            (deficit - 0.52).abs() < 1e-6,
+            "deficit should stay pinned at the locked ring: {deficit}"
+        );
+        assert!(
+            max_disp <= stall_bound,
+            "stall guard should stop within {stall_bound:.2} mm, moved {max_disp:.4} mm"
+        );
+
+        // The normal-direction pass alone: the guard returns CrownThickness
+        // where the unguarded pass reaches the thickening cap.
+        let mut cap = fixture.cap.clone();
+        let err = thicken_pass(
+            &mut cap,
+            &fixture.locked,
+            &fixture.inner,
+            &fixture.bvh,
+            &fixture.margin,
+            (fixture.polar, &fixture.reference, false),
+            &unreachable_margin,
+            &BuildBudget::default_now(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DesignError::CrownThickness { .. }),
+            "expected CrownThickness from the normal pass, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn thickness_tiny_step_guard_stops_a_pass_that_cannot_advance() {
+        // An unreachable 25 mm wall with a 0.05 mm ramp: the normal-direction
+        // pass marches ~7.7 mm until every full step folds a face and the
+        // accepted steps shrink below 1e-6 mm. The tiny-step guard ends the pass
+        // with CrownThickness after MAX_THICKEN_TINY_STEP_ITERS such
+        // iterations; without it the pass keeps halving until no step is
+        // accepted and returns CrownIntersection instead.
+        let (inner, template, cervical, placement) = thicken_guard_case();
+        let fixture = ThickenFixture::new(&inner, &template, &cervical, placement, 0.08);
+        let unreachable_wall = CrownParams {
+            margin_thickness: 0.08,
+            min_wall: 25.0,
+            min_occlusal: 25.0,
+            thickness_ramp: 0.05,
+        };
+        let mut cap = fixture.cap.clone();
+        let err = thicken_pass(
+            &mut cap,
+            &fixture.locked,
+            &fixture.inner,
+            &fixture.bvh,
+            &fixture.margin,
+            (fixture.polar, &fixture.reference, false),
+            &unreachable_wall,
+            &BuildBudget::default_now(),
+        )
+        .unwrap_err();
+        let DesignError::CrownThickness { deficit } = err else {
+            panic!("expected CrownThickness from the tiny-step guard, got {err:?}");
+        };
+        assert!(deficit > 20.0, "deficit should stay unreachable: {deficit}");
+        let max_disp = cap
+            .positions
+            .iter()
+            .zip(&fixture.cap.positions)
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_disp < MAX_TOTAL_THICKENING_MM,
+            "tiny-step guard should stop below the cap, moved {max_disp:.4} mm"
+        );
+    }
+
     #[test]
     fn runaway_thickness_correction_returns_within_bound() {
         // Synthetic case that triggers non-converging thickness marching: an
@@ -3564,12 +3783,7 @@ mod tests {
         // ~48 mm and cause quadratic barycentric sample blow-up; with the
         // default bounds, public `build_crown` stops deterministically at the
         // 8 mm thickening cap.
-        let mut inner = small_inner();
-        for p in &mut inner.mesh.positions {
-            *p *= 0.25;
-        }
-        let (template, cervical) = crown_template(1.0, 1.2, 16, 4).unwrap();
-        let placement = auto_placement(&inner, &template, &cervical, DVec3::Z, None);
+        let (inner, template, cervical, placement) = thicken_guard_case();
         let runaway = CrownParams {
             margin_thickness: 0.08,
             min_wall: 25.0,
@@ -3584,100 +3798,6 @@ mod tests {
             DesignError::CrownBuildBudget {
                 stage: "thickness correction"
             }
-        );
-
-        // With a tiny ramp right above the locked cervical ring, the worst
-        // deficit stalls next to the margin; verify the stall guard stops
-        // thickening well before the 8 mm cap (and far below 160 * 0.3 = 48 mm).
-        let stalled = CrownParams {
-            margin_thickness: 0.08,
-            min_wall: 25.0,
-            min_occlusal: 25.0,
-            thickness_ramp: 0.05,
-        };
-        let bvh = Bvh::build(&inner.mesh);
-        let polar = Polar {
-            origin: centroid(&inner.mesh, &inner.boundary).unwrap(),
-            x: DVec3::X,
-            y: DVec3::Y,
-            z: DVec3::Z,
-        };
-        let margin_angles = polar.ordered(&inner.mesh, &inner.boundary).unwrap();
-        let margin: Vec<_> = margin_angles
-            .iter()
-            .map(|v| inner.mesh.positions[v.1 as usize])
-            .collect();
-        let (offset, offset_angles) =
-            offset_margin(&margin, polar, stalled.margin_thickness).unwrap();
-        let center = centroid(&template, &cervical).unwrap();
-        let mut cap = template.clone();
-        for p in &mut cap.positions {
-            let q = (*p - center) * placement.scale;
-            *p = placement.origin + DVec3::X * q.x + DVec3::Y * q.y + DVec3::Z * q.z;
-        }
-        let mut outer_angles = polar.ordered(&cap, &cervical).unwrap();
-        refine_cervical(&mut cap, &mut outer_angles, &offset_angles, polar);
-        let mut locked = vec![false; cap.positions.len()];
-        let mut disp = vec![DVec3::ZERO; cap.positions.len()];
-        for &(angle, v) in &outer_angles {
-            let (a, b) = bracket(&offset_angles, angle);
-            let (pa, pb) = (
-                offset[offset_angles[a].1 as usize],
-                offset[offset_angles[b].1 as usize],
-            );
-            let t = angular_fraction(polar, pa, pb, angle);
-            disp[v as usize] = pa.lerp(pb, t) - cap.positions[v as usize];
-            locked[v as usize] = true;
-        }
-        let placed = cap.positions.clone();
-        let height = cap
-            .positions
-            .iter()
-            .map(|p| (*p - placement.origin).dot(polar.z))
-            .fold(0.0, f64::max);
-        let _ = blend_cervical(
-            &mut cap,
-            &placed,
-            &outer_angles,
-            &disp,
-            &locked,
-            height,
-            polar,
-            2.0,
-        );
-        let reference: Vec<_> = (0..cap.triangles.len())
-            .map(|i| cap.triangle_cross(i))
-            .collect();
-        let before = cap.positions.clone();
-        let err = thicken(
-            &mut cap,
-            &locked,
-            &inner,
-            &bvh,
-            &margin,
-            (polar, &reference),
-            &stalled,
-        )
-        .unwrap_err();
-        let max_disp = cap
-            .positions
-            .iter()
-            .zip(&before)
-            .map(|(a, b)| a.distance(*b))
-            .fold(0.0_f64, f64::max);
-        assert!(
-            matches!(
-                err,
-                DesignError::CrownThickness { .. }
-                    | DesignError::CrownBuildBudget {
-                        stage: "thickness correction"
-                    }
-            ),
-            "unexpected error on stalled fixture: {err:?}"
-        );
-        assert!(
-            max_disp <= MAX_TOTAL_THICKENING_MM + 0.35,
-            "thickness correction exceeded displacement bound: {max_disp:.3} mm"
         );
 
         // Tight displacement and iteration bounds return their specific errors deterministically.
