@@ -133,6 +133,128 @@ mod tests {
     }
 
     #[test]
+    fn open_boundary_mesh_distances_and_rays() {
+        // One open triangle: every edge is a boundary.
+        let tri = TriMesh::new(
+            vec![
+                DVec3::ZERO,
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(0.0, 2.0, 0.0),
+            ],
+            vec![[0, 1, 2]],
+        );
+        let q = MeshProximity::build(&tri).unwrap();
+        // Above the interior, from either side.
+        assert!((q.distance(DVec3::new(0.5, 0.5, 1.0)) - 1.0).abs() < TOL);
+        assert!((q.distance(DVec3::new(0.5, 0.5, -1.0)) - 1.0).abs() < TOL);
+        // Beyond the open edge, the nearest point is on the boundary.
+        let beyond = q.closest_point(DVec3::new(2.0, 2.0, 0.0)).unwrap();
+        assert!((beyond.distance - 2f64.sqrt()).abs() < TOL);
+        assert!((beyond.point - DVec3::new(1.0, 1.0, 0.0)).length() < TOL);
+        // Off a vertex.
+        assert!((q.distance(DVec3::new(3.0, 0.0, 0.0)) - 1.0).abs() < TOL);
+        // Rays hit the interior from both sides and miss past the boundary.
+        let hit = q.raycast(DVec3::new(0.5, 0.5, 1.0), -DVec3::Z).unwrap();
+        assert!((hit.t - 1.0).abs() < TOL);
+        let back = q.raycast(DVec3::new(0.5, 0.5, -1.0), DVec3::Z).unwrap();
+        assert!((back.t - 1.0).abs() < TOL);
+        assert!(q.raycast(DVec3::new(1.5, 1.5, 1.0), -DVec3::Z).is_none());
+        // Mesh to mesh across an open sheet.
+        let above = MeshProximity::build(&shifted(&tri, DVec3::new(0.0, 0.0, 0.75))).unwrap();
+        assert!((q.distance_to(&above) - 0.75).abs() < TOL);
+
+        // A cube with its top face removed: a ray from inside escapes through the opening.
+        let cube = cube(2.0);
+        let b = cube.bounds().unwrap();
+        let open_top: Vec<[u32; 3]> = cube
+            .triangles
+            .iter()
+            .copied()
+            .filter(|t| {
+                !t.iter()
+                    .all(|&i| (cube.positions[i as usize].z - b.max.z).abs() < TOL)
+            })
+            .collect();
+        assert_eq!(open_top.len(), cube.triangles.len() - 2);
+        let q = MeshProximity::build(&TriMesh::new(cube.positions.clone(), open_top)).unwrap();
+        let c = b.center();
+        assert!(q.raycast(c, DVec3::Z).is_none());
+        let floor = q.raycast(c, -DVec3::Z).unwrap();
+        assert!((floor.t - (c.z - b.min.z)).abs() < TOL);
+        // The removed lid no longer bounds the distance: the nearest surface is a wall.
+        assert!((q.distance(c + DVec3::Z * 0.5) - (c.z - b.min.z).min(b.max.x - c.x)).abs() < TOL);
+    }
+
+    #[test]
+    fn unwelded_duplicate_vertices_match_welded_mesh() {
+        let welded = cube(2.0);
+        // Give every triangle its own three vertices.
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        for t in &welded.triangles {
+            let base = positions.len() as u32;
+            positions.extend(t.iter().map(|&i| welded.positions[i as usize]));
+            triangles.push([base, base + 1, base + 2]);
+        }
+        let soup = TriMesh::new(positions, triangles);
+        let (qw, qs) = (
+            MeshProximity::build(&welded).unwrap(),
+            MeshProximity::build(&soup).unwrap(),
+        );
+        let b = welded.bounds().unwrap();
+        let c = b.center();
+        for p in [
+            DVec3::new(c.x, c.y, b.max.z + 0.7),
+            DVec3::new(b.max.x + 0.3, b.max.y + 0.4, c.z),
+            b.max + DVec3::new(1.0, 2.0, 2.0),
+            c + DVec3::new(0.2, 0.1, 0.0),
+        ] {
+            let (dw, ds) = (qw.distance(p), qs.distance(p));
+            assert!(
+                ds.is_finite() && (dw - ds).abs() < TOL,
+                "{p:?}: {dw} vs {ds}"
+            );
+        }
+        // A ray through a shared edge of the soup still hits the surface.
+        let hit = qs
+            .raycast(DVec3::new(c.x, c.y, b.max.z + 2.0), -DVec3::Z)
+            .unwrap();
+        assert!((hit.t - 2.0).abs() < TOL);
+        let apart =
+            MeshProximity::build(&shifted(&soup, DVec3::new(b.size().x + 0.25, 0.0, 0.0))).unwrap();
+        assert!((qs.distance_to(&apart) - 0.25).abs() < TOL);
+        assert!(qs.distance_to(&qw) < TOL);
+    }
+
+    #[test]
+    fn zero_area_triangle_does_not_disturb_neighbours() {
+        // A real triangle plus a collinear (zero-area) one and a repeated-vertex one.
+        let mesh = TriMesh::new(
+            vec![
+                DVec3::ZERO,
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(0.0, 2.0, 0.0),
+                DVec3::new(5.0, 0.0, 0.0),
+                DVec3::new(6.0, 0.0, 0.0),
+                DVec3::new(7.0, 0.0, 0.0),
+            ],
+            vec![[0, 1, 2], [3, 4, 5], [0, 0, 1]],
+        );
+        let q = MeshProximity::build(&mesh).expect("degenerate triangles must not reject the mesh");
+        assert!((q.distance(DVec3::new(0.5, 0.5, 1.0)) - 1.0).abs() < TOL);
+        let d = q.distance(DVec3::new(6.0, 1.0, 0.0));
+        assert!((d - 1.0).abs() < TOL, "{d}");
+        let hit = q.raycast(DVec3::new(0.5, 0.5, 1.0), -DVec3::Z).unwrap();
+        assert!(hit.t.is_finite() && hit.barycentric.is_finite());
+        assert!((hit.t - 1.0).abs() < TOL);
+        // A mesh made only of a zero-area triangle stays finite.
+        let flat = TriMesh::new(vec![DVec3::ZERO, DVec3::X, DVec3::X * 2.0], vec![[0, 1, 2]]);
+        if let Some(q) = MeshProximity::build(&flat) {
+            assert!((q.distance(DVec3::new(1.0, 1.0, 0.0)) - 1.0).abs() < TOL);
+        }
+    }
+
+    #[test]
     fn point_distance_to_cube_faces_edges_corners() {
         let q = MeshProximity::build(&cube(2.0)).unwrap();
         let bounds = cube(2.0).bounds().unwrap();
