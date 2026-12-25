@@ -37,6 +37,8 @@ impl std::fmt::Display for CsgError {
 
 impl std::error::Error for CsgError {}
 
+/// Inputs must be welded (shared vertex indices), closed and consistently oriented, else
+/// [`CsgError::InvalidInput`]. An empty mesh is the empty solid (union identity, empty intersection).
 impl TriMesh {
     /// Union of two closed solids.
     pub fn union(&self, other: &TriMesh) -> Result<TriMesh, CsgError> {
@@ -198,5 +200,59 @@ mod tests {
     fn degenerate_input_is_an_error_not_a_panic() {
         let open = TriMesh::new(a().positions, a().triangles[..10].to_vec());
         assert!(matches!(open.union(&b()), Err(CsgError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn empty_mesh_is_the_empty_solid() {
+        let empty = TriMesh::new(vec![], vec![]);
+        assert_solid(&empty.union(&a()).unwrap(), 1000.0);
+        assert_solid(&a().union(&empty).unwrap(), 1000.0);
+        assert_solid(&a().difference(&empty).unwrap(), 1000.0);
+        assert!(empty.difference(&a()).unwrap().is_empty());
+        assert!(a().intersection(&empty).unwrap().is_empty());
+        assert!(empty.intersection(&a()).unwrap().is_empty());
+        assert!(empty.union(&empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unwelded_duplicate_vertices_are_invalid_input() {
+        let welded = a();
+        let positions: Vec<DVec3> = welded
+            .triangles
+            .iter()
+            .flat_map(|t| t.map(|i| welded.positions[i as usize]))
+            .collect();
+        let triangles = (0..welded.triangles.len() as u32)
+            .map(|t| [3 * t, 3 * t + 1, 3 * t + 2])
+            .collect();
+        let unwelded = TriMesh::new(positions, triangles);
+        for op in [CsgOp::Union, CsgOp::Difference, CsgOp::Intersection] {
+            assert!(
+                matches!(boolean(&unwelded, &b(), op), Err(CsgError::InvalidInput(_))),
+                "{op:?}"
+            );
+            assert!(
+                matches!(boolean(&b(), &unwelded, op), Err(CsgError::InvalidInput(_))),
+                "{op:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_area_sliver_still_gives_a_valid_solid() {
+        // T-vertex m splits edge 0-1; collinear sliver [0, 1, m] keeps the box closed and oriented.
+        let mut box_ = a();
+        let m = box_.positions.len() as u32;
+        box_.positions
+            .push((box_.positions[0] + box_.positions[1]) / 2.0);
+        let front = box_.triangles.iter().position(|t| *t == [0, 1, 5]).unwrap();
+        box_.triangles[front] = [0, m, 5];
+        box_.triangles.push([m, 1, 5]);
+        box_.triangles.push([0, 1, m]);
+        assert_eq!(box_.triangle_cross(box_.triangle_count() - 1).length(), 0.0);
+        assert_solid(&box_, 1000.0);
+        assert_solid(&box_.union(&b()).unwrap(), 1000.0 + 600.0 - 210.0);
+        assert_solid(&box_.difference(&b()).unwrap(), 1000.0 - 210.0);
+        assert_solid(&box_.intersection(&b()).unwrap(), 210.0);
     }
 }
