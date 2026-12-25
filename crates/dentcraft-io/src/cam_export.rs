@@ -75,7 +75,11 @@ pub struct ExportParameters {
     pub min_wall_thickness_mm: f64,
     pub min_connector_area_mm2: f64,
     pub anatomy: AnatomyDesign,
+    /// The contact targets of the design.
     pub contacts: ContactDesign,
+    /// Why the mesh was not adapted to `contacts`, when that failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contacts_not_applied: Option<String>,
     pub simplified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_simplify_error_mm: Option<f64>,
@@ -107,6 +111,7 @@ impl ExportParameters {
             min_connector_area_mm2: case.material.min_connector_area,
             anatomy,
             contacts,
+            contacts_not_applied: None,
             simplified,
             max_simplify_error_mm: simplified.then_some(max_simplify_error_mm).flatten(),
         }
@@ -335,11 +340,26 @@ pub fn build_export_zip(
                 format!("Skipped units: {joined}")
             };
             warnings.push(message);
+        } else if case.units.is_empty() {
+            warnings.push(format!("Case '{}' has no restorations", case.case_name));
+        }
+        for unit in &case.units {
+            if let Some(reason) = &unit.parameters.contacts_not_applied {
+                warnings.push(format!(
+                    "Case '{}': {} {} exported without its contacts ({reason})",
+                    case.case_name,
+                    unit.tooth,
+                    unit.kind.label().to_lowercase()
+                ));
+            }
         }
     }
 
     if entries.is_empty() {
-        return Err("no ready restorations to export".into());
+        return Err(format!(
+            "no ready restorations to export. {}",
+            warnings.join(". ")
+        ));
     }
 
     let zip_bytes = writer.finish()?;
@@ -754,6 +774,39 @@ mod tests {
         assert_eq!(folders, vec!["Smith", "SMITH_2", "smith_2_2"]);
         let lower: HashSet<String> = folders.iter().map(|f| f.to_lowercase()).collect();
         assert_eq!(lower.len(), folders.len());
+    }
+
+    #[test]
+    fn contacts_that_were_not_applied_are_marked_in_the_json() {
+        let mut case = Case::new("Contacts");
+        case.set_unit(t(36), RestorationKind::Crown);
+        let mut package = ExportCasePackage {
+            case_name: case.name.clone(),
+            material: case.material.clone(),
+            bridges: Vec::new(),
+            units: vec![ExportUnitMesh {
+                tooth: t(36),
+                kind: RestorationKind::Crown,
+                mesh: unit_tetrahedron(DVec3::ZERO),
+                insertion_axis: DVec3::Z,
+                parameters: ExportParameters::from_case(&case, t(36), false, None),
+                margin: None,
+            }],
+            skipped: Vec::new(),
+        };
+        let json = |package: &ExportCasePackage| {
+            let (bytes, _) =
+                build_export_zip(std::slice::from_ref(package), ExportZipOptions::default())
+                    .unwrap();
+            String::from_utf8(crate::read_zip(&bytes).unwrap()[1].1.clone()).unwrap()
+        };
+        assert!(!json(&package).contains("contacts_not_applied"));
+        package.units[0].parameters.contacts_not_applied = Some("adaptation failed".into());
+        let meta = ExportMetadata::from_json_bytes(json(&package).as_bytes()).unwrap();
+        assert_eq!(
+            meta.parameters.contacts_not_applied.as_deref(),
+            Some("adaptation failed")
+        );
     }
 
     #[test]

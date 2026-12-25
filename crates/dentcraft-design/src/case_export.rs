@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use dentcraft_anatomy::{CrownParams as ShapeParams, CrownTemplate, ToothLibrary, crown};
 use dentcraft_case::{
-    AnatomyDesign, Arch, Case, Fdi, InnerSurfaceOverrides, JawFrame, Material, ScanRole, ToothType,
+    AnatomyDesign, Arch, Case, Fdi, InnerSurfaceOverrides, Material, ScanRole, ToothType, Unit,
 };
 use dentcraft_io::{
     ExportCasePackage, ExportParameters, ExportSkippedUnit, ExportUnitMesh, load_mesh,
@@ -19,8 +19,7 @@ use glam::DVec3;
 use crate::{
     AdaptParams, Crown, CrownParams as BuildParams, CrownPlacement, DesignError, InnerSurface,
     InnerSurfaceParams, MarginTracer, adapt_to_neighbours, antagonist_near, auto_placement,
-    average_normal, best_insertion_axis_with_margin, build_crown, crop_neighbours, inner_surface,
-    jaw_frame, occlusal_direction, original_size_placement,
+    build_crown, crop_neighbours, inner_surface, original_size_placement,
 };
 
 /// Maximum surface deviation allowed when simplifying exported crowns (mm).
@@ -76,8 +75,9 @@ impl LoadedScan {
 /// Loads `case_path` and rebuilds every ready restoration using the same inner-surface, crown
 /// fitting, neighbour-cropping and contact-adaptation steps as the desktop application.
 ///
-/// Units without preparation geometry (pontics) or without a saved margin are recorded in
-/// [`ExportCasePackage::skipped`] so callers can warn the user instead of dropping them silently.
+/// A unit that cannot be built (a pontic, no saved margin or insertion axis, a missing scan, a
+/// failed build step) is recorded with its reason in [`ExportCasePackage::skipped`] and the rest of
+/// the case is still built, so the package can have no units. Only an unreadable case file fails.
 pub fn build_saved_case_package(
     case_path: &Path,
     library: Option<&ToothLibrary>,
@@ -91,241 +91,205 @@ pub fn build_saved_case_package(
         .or_else(|| case_path.parent().map(Path::to_path_buf))
         .unwrap_or_default();
 
-    let mut scans: HashMap<ScanRole, LoadedScan> = HashMap::new();
+    Ok(build_case_package(case, &base_dir, library, options))
+}
+
+/// Every loaded jaw scan, or why it could not be loaded.
+type Scans = HashMap<ScanRole, Result<LoadedScan, String>>;
+
+fn build_case_package(
+    case: Case,
+    base_dir: &Path,
+    library: Option<&ToothLibrary>,
+    options: &SavedCaseBuildOptions,
+) -> ExportCasePackage {
+    let mut scans = Scans::new();
     for scan in &case.scans {
         if !matches!(scan.role, ScanRole::Upper | ScanRole::Lower) || scans.contains_key(&scan.role)
         {
             continue;
         }
-        let resolved = if scan.file.is_absolute() {
-            scan.file.clone()
-        } else {
-            base_dir.join(&scan.file)
-        };
-        if resolved.exists() {
-            scans.insert(scan.role, LoadedScan::load(&resolved)?);
-        }
+        // `join` keeps an absolute scan path as it is.
+        scans.insert(scan.role, LoadedScan::load(&base_dir.join(&scan.file)));
     }
 
     let mut ordered_units = case.units.clone();
     ordered_units.sort_by_key(|u| (u.tooth.arch() as u8, u.tooth.arch_index()));
 
-    let mut ready_units = Vec::new();
+    let mut units = Vec::new();
     let mut skipped = Vec::new();
+    for unit in &ordered_units {
+        match build_unit(&case, unit, &mut scans, library, options) {
+            Ok(built) => units.push(built),
+            Err(reason) => skipped.push(ExportSkippedUnit {
+                case_name: case.name.clone(),
+                tooth: unit.tooth,
+                kind: unit.kind,
+                reason,
+            }),
+        }
+    }
+
+    let bridges = case.bridges();
+    ExportCasePackage {
+        case_name: case.name,
+        material: case.material,
+        bridges,
+        units,
+        skipped,
+    }
+}
+
+/// Rebuilds one unit from its saved design; the error is the reason it is skipped.
+fn build_unit(
+    case: &Case,
+    unit: &Unit,
+    scans: &mut Scans,
+    library: Option<&ToothLibrary>,
+    options: &SavedCaseBuildOptions,
+) -> Result<ExportUnitMesh, String> {
+    if !unit.kind.has_preparation() {
+        return Err("pontic geometry is not yet supported".to_owned());
+    }
+    let td = case
+        .design
+        .teeth
+        .get(&unit.tooth)
+        .ok_or_else(|| "no crown design".to_owned())?;
+    let saved_margin = td
+        .margin
+        .as_deref()
+        .ok_or_else(|| "no saved margin".to_owned())?;
+    // The app treats a unit without an axis as not built; never pick one here.
+    let axis = td
+        .insertion_axis
+        .and_then(|a| a.try_normalize())
+        .ok_or_else(|| "no insertion axis".to_owned())?;
+
+    let role = arch_role(unit.tooth);
+    let region = {
+        let scan = scans
+            .get_mut(&role)
+            .ok_or_else(|| format!("the case has no {} scan", role.label().to_lowercase()))?
+            .as_mut()
+            .map_err(|e| e.clone())?;
+        scan.ensure_tracer()?;
+        let tracer = scan.tracer.as_ref().expect("tracer just initialized");
+        let margin = tracer
+            .follow(saved_margin)
+            .map_err(|e| format!("margin follow failed: {e}"))?;
+        let seed = region_seed(saved_margin, axis, &scan.bvh, &scan.mesh)
+            .or_else(|| region_seed(saved_margin, -axis, &scan.bvh, &scan.mesh))
+            .ok_or_else(|| "could not find preparation inside margin".to_owned())?;
+        let region = tracer.region(&margin, seed);
+        if region.is_empty() {
+            return Err("empty preparation region inside margin".to_owned());
+        }
+        region
+    };
+    let jaw_scan = scans[&role].as_ref().expect("checked above");
+
+    let mut inner_params = resolve_inner_params(&case.material, &td.inner_surface);
+    if let Some(step) = options.grid_step_mm {
+        inner_params.grid_step = step;
+    }
+    let inner = inner_surface(&jaw_scan.mesh, &region, saved_margin, axis, &inner_params)
+        .map_err(|e| format!("inner surface failed: {e}"))?;
+
+    let crown_params = BuildParams::new(
+        case.material.min_occlusal_thickness,
+        case.material.min_wall_thickness,
+    );
     let jaw_forward = case
         .design
         .jaw_frame
         .map(|jf| DVec3::from_array(jf.forward));
+    let (mut built, mesial_dir) = build_tooth_crown(
+        unit.tooth,
+        &inner,
+        &td.anatomy,
+        &crown_params,
+        jaw_forward,
+        library,
+    )?;
 
-    for unit in &ordered_units {
-        if !unit.kind.has_preparation() {
-            skipped.push(ExportSkippedUnit {
-                case_name: case.name.clone(),
-                tooth: unit.tooth,
-                kind: unit.kind,
-                reason: "pontic geometry is not yet supported".to_owned(),
-            });
-            continue;
+    let [mesial_mesh, distal_mesh] = crop_neighbours(
+        &jaw_scan.mesh,
+        &region,
+        saved_margin,
+        inner.axis,
+        mesial_dir,
+        &built.mesh,
+    );
+    let mut contacts_not_applied = None;
+    let antagonist_mesh = match scans.get(&antagonist_role(unit.tooth)) {
+        Some(Ok(scan)) => built
+            .mesh
+            .bounds()
+            .and_then(|bounds| antagonist_near(&scan.mesh, &bounds)),
+        Some(Err(_)) => {
+            // This goes into the JSON for the milling centre, so without the scan's local path.
+            contacts_not_applied =
+                Some("no occlusal adaptation: the opposing scan could not be loaded".to_owned());
+            None
         }
-        let Some(td) = case.design.teeth.get(&unit.tooth) else {
-            skipped.push(ExportSkippedUnit {
-                case_name: case.name.clone(),
-                tooth: unit.tooth,
-                kind: unit.kind,
-                reason: "no crown design".to_owned(),
-            });
-            continue;
+        None => None,
+    };
+
+    if mesial_mesh.is_some() || distal_mesh.is_some() || antagonist_mesh.is_some() {
+        let adapt_params = AdaptParams {
+            proximal_contact: td.contacts.proximal_contact,
+            occlusal_clearance: td.contacts.occlusal_clearance,
+            ..AdaptParams::default()
         };
-        let Some(saved_margin) = td.margin.as_deref() else {
-            skipped.push(ExportSkippedUnit {
-                case_name: case.name.clone(),
-                tooth: unit.tooth,
-                kind: unit.kind,
-                reason: "no saved margin".to_owned(),
-            });
-            continue;
-        };
-
-        let role = arch_role(unit.tooth);
-        if !scans.contains_key(&role) {
-            let expected = case
-                .scan(role)
-                .map(|s| s.file.display().to_string())
-                .unwrap_or_else(|| format!("missing {} scan", role.label()));
-            return Err(format!(
-                "case '{}' tooth {}: scan not found ({expected})",
-                case.name, unit.tooth
-            ));
-        }
-
-        let initial_axis = td
-            .insertion_axis
-            .and_then(|a| a.try_normalize())
-            .unwrap_or_else(|| estimate_occlusal_axis(&case, &scans, role, unit.tooth));
-
-        let (region, axis) = {
-            let scan = scans.get_mut(&role).expect("checked above");
-            scan.ensure_tracer()?;
-            let tracer = scan.tracer.as_ref().expect("tracer just initialized");
-            let margin = tracer.follow(saved_margin).map_err(|e| {
-                format!(
-                    "case '{}' tooth {}: margin follow failed: {e}",
-                    case.name, unit.tooth
-                )
-            })?;
-            let seed = region_seed(saved_margin, initial_axis, &scan.bvh, &scan.mesh)
-                .or_else(|| region_seed(saved_margin, -initial_axis, &scan.bvh, &scan.mesh))
-                .ok_or_else(|| {
-                    format!(
-                        "case '{}' tooth {}: could not find preparation inside margin",
-                        case.name, unit.tooth
-                    )
-                })?;
-            let region = tracer.region(&margin, seed);
-            if region.is_empty() {
-                return Err(format!(
-                    "case '{}' tooth {}: empty preparation region inside margin",
-                    case.name, unit.tooth
-                ));
-            }
-            let axis = if let Some(stored) = td.insertion_axis.and_then(|a| a.try_normalize()) {
-                stored
-            } else {
-                let hint = average_normal(&scan.mesh, &region).unwrap_or(initial_axis);
-                best_insertion_axis_with_margin(&scan.mesh, &region, saved_margin, Some(hint), 30.0)
-                    .map_err(|e| {
-                        format!(
-                            "case '{}' tooth {}: insertion axis failed: {e}",
-                            case.name, unit.tooth
-                        )
-                    })?
-                    .axis
-            };
-            (region, axis)
-        };
-
-        let mut inner_params = resolve_inner_params(&case.material, &td.inner_surface);
-        if let Some(step) = options.grid_step_mm {
-            inner_params.grid_step = step;
-        }
-        let inner = {
-            let scan = scans.get(&role).expect("checked above");
-            inner_surface(&scan.mesh, &region, saved_margin, axis, &inner_params).map_err(|e| {
-                format!(
-                    "case '{}' tooth {}: inner surface failed: {e}",
-                    case.name, unit.tooth
-                )
-            })?
-        };
-
-        let crown_params = BuildParams::new(
-            case.material.min_occlusal_thickness,
-            case.material.min_wall_thickness,
-        );
-        let (mut built, mesial_dir) = build_tooth_crown(
-            unit.tooth,
+        // On an error the crown is left as it was built.
+        if let Err(e) = adapt_to_neighbours(
+            &mut built,
             &inner,
-            &td.anatomy,
             &crown_params,
-            jaw_forward,
-            library,
-        )
-        .map_err(|e| format!("case '{}' tooth {}: {e}", case.name, unit.tooth))?;
+            &adapt_params,
+            mesial_mesh.as_ref(),
+            distal_mesh.as_ref(),
+            antagonist_mesh.as_ref(),
+        ) {
+            contacts_not_applied = Some(format!("contact adaptation failed: {e}"));
+        }
+    }
 
-        let jaw_scan = scans.get(&role).expect("checked above");
-        let [mesial_mesh, distal_mesh] = crop_neighbours(
-            &jaw_scan.mesh,
-            &region,
-            saved_margin,
-            inner.axis,
-            mesial_dir,
-            &built.mesh,
-        );
-        let ant_role = antagonist_role(unit.tooth);
-        let antagonist_mesh = built.mesh.bounds().and_then(|bounds| {
-            scans
-                .get(&ant_role)
-                .and_then(|ant_scan| antagonist_near(&ant_scan.mesh, &bounds))
-        });
-
-        if mesial_mesh.is_some() || distal_mesh.is_some() || antagonist_mesh.is_some() {
-            let adapt_params = AdaptParams {
-                proximal_contact: td.contacts.proximal_contact,
-                occlusal_clearance: td.contacts.occlusal_clearance,
-                ..AdaptParams::default()
-            };
-            let mut candidate = built.clone();
-            if adapt_to_neighbours(
-                &mut candidate,
-                &inner,
-                &crown_params,
-                &adapt_params,
-                mesial_mesh.as_ref(),
-                distal_mesh.as_ref(),
-                antagonist_mesh.as_ref(),
-            )
-            .is_ok()
-            {
-                built = candidate;
+    let mesh = if options.simplify {
+        let mut locked = vec![false; built.mesh.positions.len()];
+        for &v in &built.margin_vertices {
+            if let Some(slot) = locked.get_mut(v as usize) {
+                *slot = true;
             }
         }
-
-        let final_mesh = if options.simplify {
-            let mut locked = vec![false; built.mesh.positions.len()];
-            for &v in &built.margin_vertices {
-                if let Some(slot) = locked.get_mut(v as usize) {
-                    *slot = true;
-                }
-            }
-            let decimate_opts = DecimateOptions {
-                max_error: MAX_SIMPLIFY_ERROR_MM,
-                target_triangles: None,
-                locked: Some(locked),
-                keep_boundary: true,
-            };
-            decimate(&built.mesh, &decimate_opts)
-                .map_err(|e| {
-                    format!(
-                        "case '{}' tooth {}: simplify failed: {e:?}",
-                        case.name, unit.tooth
-                    )
-                })?
-                .0
-        } else {
-            built.mesh
+        let decimate_opts = DecimateOptions {
+            max_error: MAX_SIMPLIFY_ERROR_MM,
+            target_triangles: None,
+            locked: Some(locked),
+            keep_boundary: true,
         };
+        decimate(&built.mesh, &decimate_opts)
+            .map_err(|e| format!("simplify failed: {e:?}"))?
+            .0
+    } else {
+        built.mesh
+    };
 
-        let parameters = ExportParameters::from_case(
-            &case,
-            unit.tooth,
-            options.simplify,
-            Some(MAX_SIMPLIFY_ERROR_MM),
-        );
-        ready_units.push(ExportUnitMesh {
-            tooth: unit.tooth,
-            kind: unit.kind,
-            mesh: final_mesh,
-            insertion_axis: inner.axis,
-            parameters,
-            margin: Some(saved_margin.to_vec()),
-        });
-    }
-
-    if ready_units.is_empty() {
-        return Err(format!(
-            "case '{}' ({}) has no ready restorations with saved margins",
-            case.name,
-            case_path.display()
-        ));
-    }
-
-    let bridges = case.bridges();
-    Ok(ExportCasePackage {
-        case_name: case.name,
-        material: case.material,
-        bridges,
-        units: ready_units,
-        skipped,
+    let mut parameters = ExportParameters::from_case(
+        case,
+        unit.tooth,
+        options.simplify,
+        Some(MAX_SIMPLIFY_ERROR_MM),
+    );
+    parameters.contacts_not_applied = contacts_not_applied;
+    Ok(ExportUnitMesh {
+        tooth: unit.tooth,
+        kind: unit.kind,
+        mesh,
+        insertion_axis: inner.axis,
+        parameters,
+        margin: Some(saved_margin.to_vec()),
     })
 }
 
@@ -341,45 +305,6 @@ fn antagonist_role(tooth: Fdi) -> ScanRole {
         Arch::Upper => ScanRole::Lower,
         Arch::Lower => ScanRole::Upper,
     }
-}
-
-fn occlusal_for(frame: &JawFrame, teeth: &[Fdi], tooth: Fdi) -> DVec3 {
-    let occlusal = DVec3::from_array(frame.occlusal);
-    let frame_upper = frame
-        .upper
-        .unwrap_or_else(|| teeth.first().is_some_and(|t| t.arch() == Arch::Upper));
-    if (tooth.arch() == Arch::Upper) == frame_upper {
-        occlusal
-    } else {
-        -occlusal
-    }
-}
-
-fn estimate_occlusal_axis(
-    case: &Case,
-    scans: &HashMap<ScanRole, LoadedScan>,
-    role: ScanRole,
-    tooth: Fdi,
-) -> DVec3 {
-    if let Some(jf) = case.design.jaw_frame {
-        let teeth: Vec<Fdi> = case.units.iter().map(|u| u.tooth).collect();
-        if let Some(occ) = occlusal_for(&jf, &teeth, tooth).try_normalize() {
-            return occ;
-        }
-    }
-    if let Some(scan) = scans.get(&role) {
-        if let Ok(frame) = jaw_frame(&scan.mesh)
-            && let Some(occ) = frame.occlusal.try_normalize()
-        {
-            return occ;
-        }
-        if let Ok(occ) = occlusal_direction(&scan.mesh)
-            && let Some(occ) = occ.try_normalize()
-        {
-            return occ;
-        }
-    }
-    DVec3::Z
 }
 
 fn region_seed(margin: &[DVec3], axis: DVec3, bvh: &Bvh, mesh: &TriMesh) -> Option<DVec3> {
@@ -556,4 +481,171 @@ fn build_tooth_crown(
     }
     let parametric = crown(tooth, &shape);
     fit_template(&ctx, &parametric, false).map_err(|e| format!("crown build failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic::{PreparedStump, StumpParams, prepared_stump, rounded_box};
+    use dentcraft_case::{RestorationKind, Scan};
+    use dentcraft_io::{ExportZipOptions, build_export_zip, save_mesh};
+
+    const OPTIONS: SavedCaseBuildOptions = SavedCaseBuildOptions {
+        simplify: false,
+        grid_step_mm: Some(0.1),
+    };
+
+    fn t(code: u8) -> Fdi {
+        Fdi::new(code).unwrap()
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-case-export-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn stump() -> PreparedStump {
+        prepared_stump(&StumpParams {
+            segments: 96,
+            wall_steps: 8,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    /// A case with crowns on `teeth`, all with the margin and axis of `die`, which is saved as
+    /// the lower jaw scan.
+    fn case_on(die: &PreparedStump, teeth: &[Fdi], dir: &Path) -> Case {
+        save_mesh(&dir.join("lower.stl"), &die.mesh).unwrap();
+        let mut case = Case::new("Saved Case");
+        case.scans.push(Scan {
+            role: ScanRole::Lower,
+            file: "lower.stl".into(),
+        });
+        for &tooth in teeth {
+            case.set_unit(tooth, RestorationKind::Crown);
+            let td = case.design.teeth.entry(tooth).or_default();
+            td.margin = Some(die.margin.clone());
+            td.insertion_axis = Some(die.axis);
+        }
+        case
+    }
+
+    fn built_teeth(package: &ExportCasePackage) -> Vec<Fdi> {
+        package.units.iter().map(|u| u.tooth).collect()
+    }
+
+    #[test]
+    fn a_unit_without_an_insertion_axis_is_skipped() {
+        let dir = temp_dir("no-axis");
+        let mut case = case_on(&stump(), &[t(36)], &dir);
+        case.design.teeth.get_mut(&t(36)).unwrap().insertion_axis = None;
+        let path = dir.join("case.dentcraft");
+        case.save(&path).unwrap();
+
+        let package = build_saved_case_package(&path, None, &OPTIONS).unwrap();
+        assert!(package.units.is_empty());
+        assert_eq!(package.skipped.len(), 1);
+        assert_eq!(package.skipped[0].tooth, t(36));
+        assert_eq!(package.skipped[0].reason, "no insertion axis");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_contact_adaptation_warns_and_marks_the_contacts_not_applied() {
+        let dir = temp_dir("contacts");
+        let die = stump();
+        // A tooth-like block over the preparation, so there is an antagonist to adapt to.
+        let mut opposing = rounded_box(DVec3::splat(3.0), 0.5, 8).unwrap();
+        let top = die.mesh.bounds().unwrap().max.z;
+        for p in &mut opposing.positions {
+            p.z += top + 5.0;
+        }
+        save_mesh(&dir.join("upper.stl"), &opposing).unwrap();
+        let mut case = case_on(&die, &[t(36)], &dir);
+        case.scans.push(Scan {
+            role: ScanRole::Upper,
+            file: "upper.stl".into(),
+        });
+
+        // `adapt_to_neighbours` rejects a contact target that is not finite.
+        let td = case.design.teeth.get_mut(&t(36)).unwrap();
+        td.contacts.proximal_contact = f64::NAN;
+        let package = build_case_package(case.clone(), &dir, None, &OPTIONS);
+        let reason = package.units[0].parameters.contacts_not_applied.as_deref();
+        assert!(
+            reason.is_some_and(|r| r.starts_with("contact adaptation failed")),
+            "{reason:?}"
+        );
+        let (_, report) = build_export_zip(&[package], ExportZipOptions::default()).unwrap();
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("36 crown") && w.contains("contact adaptation failed")),
+            "{:?}",
+            report.warnings
+        );
+
+        // An opposing scan that cannot be read is not silent either.
+        case.design.teeth.get_mut(&t(36)).unwrap().contacts = Default::default();
+        std::fs::remove_file(dir.join("upper.stl")).unwrap();
+        let package = build_case_package(case, &dir, None, &OPTIONS);
+        let reason = package.units[0].parameters.contacts_not_applied.as_deref();
+        assert!(
+            reason.is_some_and(|r| r.starts_with("no occlusal adaptation")),
+            "{reason:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_unit_that_cannot_be_built_does_not_stop_the_others() {
+        let dir = temp_dir("bad-units");
+        let die = stump();
+        // 16 has no upper scan; 36 has a margin too short to follow; 46 is fine.
+        let mut case = case_on(&die, &[t(16), t(36), t(46)], &dir);
+        case.design.teeth.get_mut(&t(36)).unwrap().margin = Some(vec![die.margin[0]]);
+        let path = dir.join("case.dentcraft");
+        case.save(&path).unwrap();
+        let package = build_saved_case_package(&path, None, &OPTIONS).unwrap();
+        assert_eq!(built_teeth(&package), [t(46)]);
+        assert_eq!(package.units[0].parameters.contacts_not_applied, None);
+        let reasons: Vec<_> = package
+            .skipped
+            .iter()
+            .map(|s| (s.tooth, s.reason.as_str()))
+            .collect();
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        assert_eq!(reasons[0], (t(16), "the case has no upper jaw scan"));
+        assert_eq!(reasons[1].0, t(36));
+        assert!(
+            reasons[1].1.starts_with("margin follow failed"),
+            "{reasons:?}"
+        );
+
+        // A case whose scan file is gone builds nothing, and the other case is still zipped.
+        let lost_dir = temp_dir("bad-units-lost");
+        let mut lost = case_on(&die, &[t(36)], &lost_dir);
+        lost.name = "Lost Scan".into();
+        std::fs::remove_file(lost_dir.join("lower.stl")).unwrap();
+        let lost_path = lost_dir.join("case.dentcraft");
+        lost.save(&lost_path).unwrap();
+        let lost = build_saved_case_package(&lost_path, None, &OPTIONS).unwrap();
+        assert!(lost.units.is_empty());
+        let (_, report) = build_export_zip(&[lost, package], ExportZipOptions::default()).unwrap();
+        assert_eq!(report.entries.len(), 1);
+        assert!(
+            report.warnings[0].contains("Lost Scan") && report.warnings[0].contains("36 crown"),
+            "{:?}",
+            report.warnings
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&lost_dir).unwrap();
+    }
 }
