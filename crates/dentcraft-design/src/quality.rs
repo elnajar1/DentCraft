@@ -219,7 +219,10 @@ pub fn check_restoration(mesh: &TriMesh, input: &QualityInput<'_>) -> QualityRep
     checks.push(check_watertight(mesh));
     checks.push(check_single_component(mesh));
     checks.push(check_self_intersections(mesh, &bvh));
-    let thickness_margin = input.case_margin.or(input.restoration_margin);
+    let thickness_margin = input
+        .case_margin
+        .filter(|m| !m.is_empty())
+        .or(input.restoration_margin);
     checks.push(check_min_thickness(
         mesh,
         &bvh,
@@ -382,6 +385,16 @@ pub fn check_self_intersections(mesh: &TriMesh, bvh: &Bvh) -> QualityCheck {
 /// and the closest-point distance, both to the inner surface (or to the opposite solid wall when
 /// `inner_surface` is `None`), checking the minimum thickness against `min_thickness_mm`. A
 /// measured minimum below `floor_mm` is [`CheckStatus::Block`].
+///
+/// Cervical band: within `cervical_ramp_mm` of the margin the crown intentionally tapers to its
+/// ledge (`ledge + (full - ledge) * smoothstep(d / ramp)`, see `CrownParams`), so a sample there
+/// must reach `limit * smoothstep(d / ramp)` and the floor scales the same way, where `d` is the
+/// smaller of the outer point's and the hit point's distance to the margin. The rim itself
+/// (`d = 0`) therefore never fails, but a genuinely thin wall inside the band still does.
+///
+/// Without a usable `margin` the tapered rim cannot be told from a thin wall, so every sample counts
+/// at the full limit and the worst status is an overridable [`CheckStatus::Fail`] that names the
+/// missing margin line, never a block.
 pub fn check_min_thickness(
     mesh: &TriMesh,
     mesh_bvh: &Bvh,
@@ -409,29 +422,42 @@ pub fn check_min_thickness(
 
     let inner = inner_surface.filter(|m| !m.is_empty() && mesh_indices_valid(m));
     let inner_bvh = inner.map(Bvh::build);
-    let margin_line = margin.filter(|m| m.len() >= 2 && m.iter().all(|p| p.is_finite()));
     let ramp = if cervical_ramp_mm.is_finite() {
         cervical_ramp_mm.max(0.0)
     } else {
         0.0
+    };
+    let margin_line = margin.filter(|m| m.len() >= 2 && m.iter().all(|p| p.is_finite()));
+    let margin_distance = |p: DVec3| match margin_line {
+        Some(line) if ramp > 0.0 => polyline_distance(p, line),
+        _ => f64::INFINITY,
+    };
+    // Fraction of the full requirement at a point: smoothstep over the cervical band, 1 outside.
+    let band_factor = |d: f64| {
+        if d >= ramp {
+            1.0
+        } else {
+            let t = (d / ramp).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        }
     };
 
     let diag = mesh.bounds().map_or(1.0, |b| b.diagonal()).max(1e-6);
     let eps = (diag * 1e-6).clamp(1e-7, 1e-4);
     let max_travel = diag * 2.0;
 
-    let (body_min, all_min) = (0..mesh.triangles.len())
+    let worst = (0..mesh.triangles.len())
         .into_par_iter()
         .map(|f| {
             let tri = mesh.triangles[f];
             if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
-                return (f64::INFINITY, f64::INFINITY);
+                return WallSample::none();
             }
             let [a, b, c] = tri.map(|v| mesh.positions[v as usize]);
             let cross = (b - a).cross(c - a);
             let len = cross.length();
             if !len.is_finite() || len < 1e-12 {
-                return (f64::INFINITY, f64::INFINITY);
+                return WallSample::none();
             }
             let normal = cross / len;
             let centroid = (a + b + c) / 3.0;
@@ -445,7 +471,7 @@ pub fn check_min_thickness(
                     .triangle_cross(cp.triangle as usize)
                     .normalize_or_zero();
                 if inner_n.dot(normal) > 0.5 {
-                    return (f64::INFINITY, f64::INFINITY);
+                    return WallSample::none();
                 }
             }
 
@@ -463,9 +489,9 @@ pub fn check_min_thickness(
                 (b + c) * 0.5,
                 (c + a) * 0.5,
             ];
-            let mut local_body = f64::INFINITY;
-            let mut local_all = f64::INFINITY;
+            let mut local = WallSample::none();
             for p in samples {
+                let d_p = margin_distance(p);
                 // The ray along the face normal overstates the wall on an incline, so the true 3D
                 // distance to the closest point across the material is measured too.
                 let (ray, closest) = if let (Some(inner_mesh), Some(ibvh)) = (inner, &inner_bvh) {
@@ -488,35 +514,31 @@ pub fn check_min_thickness(
                     if !thickness.is_finite() || thickness <= 0.0 {
                         continue;
                     }
-                    local_all = local_all.min(thickness);
-                    let outside_ramp = match margin_line {
-                        Some(line) if ramp > 0.0 => {
-                            polyline_distance(p, line) >= ramp
-                                && polyline_distance(hit_point, line) >= ramp
-                        }
-                        _ => true,
+                    let d = d_p.min(margin_distance(hit_point));
+                    let factor = band_factor(d);
+                    // At the rim itself the requirement is zero: nothing to compare against.
+                    if factor <= 0.0 {
+                        continue;
+                    }
+                    let sample = WallSample {
+                        ratio: thickness / factor,
+                        thickness,
+                        factor,
+                        margin_distance: d,
                     };
-                    if outside_ramp {
-                        local_body = local_body.min(thickness);
+                    if sample.ratio < local.ratio {
+                        local = sample;
                     }
                 }
             }
-            (local_body, local_all)
+            local
         })
         .reduce(
-            || (f64::INFINITY, f64::INFINITY),
-            |(b1, a1), (b2, a2)| (b1.min(b2), a1.min(a2)),
+            WallSample::none,
+            |a, b| if b.ratio < a.ratio { b } else { a },
         );
 
-    let measured = if body_min.is_finite() {
-        Some(body_min)
-    } else if all_min.is_finite() {
-        Some(all_min)
-    } else {
-        None
-    };
-
-    let Some(measured) = measured else {
+    if !worst.ratio.is_finite() {
         return QualityCheck {
             kind: CheckKind::MinThickness,
             status: CheckStatus::Warn,
@@ -525,39 +547,93 @@ pub fn check_min_thickness(
             unit: "mm".into(),
             detail: format!("could not measure (no inward hits, min {limit:.2} mm)"),
         };
+    }
+    let measured = worst.thickness;
+    let in_band = worst.factor < 1.0;
+    let location = if in_band {
+        format!(
+            " at {:.2} mm from the margin, inside the {ramp:.1} mm cervical band",
+            worst.margin_distance
+        )
+    } else {
+        String::new()
     };
 
-    if let Some(floor) = floor_mm.filter(|f| f.is_finite() && *f > 0.0)
-        && measured < floor
+    let pass_tol = 0.002_f64.min(limit * 0.01);
+    let warn_tol = 0.02_f64.min(limit * 0.1);
+    if margin_line.is_some()
+        && let Some(floor) = floor_mm.filter(|f| f.is_finite() && *f > 0.0)
+        && worst.ratio < floor - pass_tol
     {
+        let local_floor = floor * worst.factor;
+        let comma = if in_band { "," } else { "" };
+        let floor_text = if in_band {
+            format!("the {local_floor:.3} mm floor there ({floor:.2} mm outside the band)")
+        } else {
+            format!("the {floor:.2} mm floor")
+        };
         return QualityCheck {
             kind: CheckKind::MinThickness,
             status: CheckStatus::Block,
             measured,
-            limit: floor,
+            limit: local_floor,
             unit: "mm".into(),
             detail: format!(
-                "{measured:.3} mm is below the {floor:.2} mm floor for this material; export is \
+                "{measured:.3} mm{location}{comma} is below {floor_text} for this material; export is \
                  not allowed. Thicken the restoration before exporting."
             ),
         };
     }
-    let pass_tol = 0.002_f64.min(limit * 0.01);
-    let warn_tol = 0.02_f64.min(limit * 0.1);
-    let status = if measured >= limit - pass_tol {
+    let status = if worst.ratio >= limit - pass_tol {
         CheckStatus::Pass
-    } else if measured >= limit - warn_tol {
+    } else if worst.ratio >= limit - warn_tol {
         CheckStatus::Warn
     } else {
         CheckStatus::Fail
+    };
+    let local_limit = limit * worst.factor;
+    let detail = if in_band {
+        format!(
+            "{measured:.3} mm{location} (min {local_limit:.3} mm there, {limit:.2} mm outside \
+             the band)"
+        )
+    } else if status == CheckStatus::Fail && margin_line.is_none() {
+        format!(
+            "{measured:.3} mm (min {limit:.2} mm), but the margin line is missing, so this may be \
+             the thin rim at the margin. Check again with the tooth's margin line."
+        )
+    } else {
+        format!("{measured:.3} mm (min {limit:.2} mm)")
     };
     QualityCheck {
         kind: CheckKind::MinThickness,
         status,
         measured,
-        limit,
+        limit: local_limit,
         unit: "mm".into(),
-        detail: format!("{measured:.3} mm (min {limit:.2} mm)"),
+        detail,
+    }
+}
+
+/// The thinnest wall relative to its local requirement, found by [`check_min_thickness`].
+#[derive(Clone, Copy)]
+struct WallSample {
+    /// Thickness over the cervical band factor: compared directly with the full limit and floor.
+    ratio: f64,
+    thickness: f64,
+    /// Fraction of the full requirement at this sample (1 outside the cervical band).
+    factor: f64,
+    margin_distance: f64,
+}
+
+impl WallSample {
+    fn none() -> Self {
+        Self {
+            ratio: f64::INFINITY,
+            thickness: f64::INFINITY,
+            factor: 1.0,
+            margin_distance: f64::INFINITY,
+        }
     }
 }
 
@@ -888,7 +964,9 @@ mod tests {
     #[test]
     fn thickness_below_the_material_floor_blocks_export() {
         let zirconia = dentcraft_case::Material::zirconia();
+        let margin = far_margin();
         let input = QualityInput {
+            restoration_margin: Some(&margin),
             min_thickness_mm: zirconia.min_wall_thickness,
             min_thickness_floor_mm: zirconia.min_thickness_floor(),
             ..QualityInput::default()
@@ -905,6 +983,39 @@ mod tests {
         let thick = failed.check(CheckKind::MinThickness).unwrap();
         assert_eq!(thick.status, CheckStatus::Fail, "{thick:?}");
         assert!(failed.has_failures() && !failed.is_blocked());
+    }
+
+    /// A known margin line more than the cervical ramp away from every test shape near the origin.
+    fn far_margin() -> Vec<DVec3> {
+        [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+            .map(|(x, y)| DVec3::new(x, y, -20.0))
+            .to_vec()
+    }
+
+    /// For lithium disilicate the floor equals the minimum wall (1.0 mm), so a wall inside the pass
+    /// tolerance, which the crown builder accepts, must pass rather than block.
+    #[test]
+    fn a_wall_within_tolerance_of_the_floor_passes() {
+        let emax = dentcraft_case::Material::lithium_disilicate();
+        assert_eq!(emax.min_wall_thickness, 1.0);
+        assert_eq!(emax.min_thickness_floor(), Some(1.0));
+        let margin = far_margin();
+        for (thickness, status) in [
+            (1.0 - 0.001, CheckStatus::Pass),
+            (1.0 - 0.003, CheckStatus::Block),
+        ] {
+            let plate = box_mesh(10.0, 10.0, thickness);
+            let check = check_min_thickness(
+                &plate,
+                &Bvh::build(&plate),
+                None,
+                Some(&margin),
+                emax.min_wall_thickness,
+                emax.min_thickness_floor(),
+                CERVICAL_RAMP_MM,
+            );
+            assert_eq!(check.status, status, "{check:?}");
+        }
     }
 
     /// Rigid motion with no grid-aligned axis, so the thickness tests do not ride on axis cases.
@@ -1141,8 +1252,176 @@ mod tests {
         assert!(against_mesh.measured < 1e-12);
     }
 
+    /// Rectangle `[x0, x1] × [y0, y1]` at height `z`, facing +z.
+    fn rect(x0: f64, x1: f64, y0: f64, y1: f64, z: f64) -> TriMesh {
+        let positions = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            .map(|(x, y)| DVec3::new(x, y, z))
+            .to_vec();
+        TriMesh::new(positions, vec![[0, 1, 2], [0, 2, 3]])
+    }
+
+    /// Zirconia limits (0.5 mm wall, 0.4 mm floor) with the default 1.0 mm cervical band.
+    fn zirconia_check(
+        outer: &TriMesh,
+        inner: Option<&TriMesh>,
+        margin: Option<&[DVec3]>,
+    ) -> QualityCheck {
+        let zirconia = dentcraft_case::Material::zirconia();
+        check_min_thickness(
+            outer,
+            &Bvh::build(outer),
+            inner,
+            margin,
+            zirconia.min_wall_thickness,
+            zirconia.min_thickness_floor(),
+            CERVICAL_RAMP_MM,
+        )
+    }
+
+    /// Inside the cervical band the requirement is `limit * smoothstep(d / ramp)`: a 0.15 mm wall
+    /// 0.8 mm from the margin (0.448 mm required, 0.358 mm floor) blocks, while the same wall
+    /// 0.3 mm from the margin (0.108 mm required) passes.
     #[test]
-    fn built_crown_passes_quality_checks() {
+    fn a_thin_wall_inside_the_cervical_band_still_blocks() {
+        let zirconia = dentcraft_case::Material::zirconia();
+        assert_eq!(zirconia.min_wall_thickness, 0.5);
+        assert_eq!(zirconia.min_thickness_floor(), Some(0.4));
+        let inner = skew(plane_at(0.0));
+        let margin = skew(TriMesh::new(
+            vec![DVec3::new(0.0, -5.0, 0.0), DVec3::new(0.0, 15.0, 0.0)],
+            vec![],
+        ))
+        .positions;
+
+        let far = zirconia_check(
+            &skew(rect(0.75, 0.8, 0.0, 10.0, 0.15)),
+            Some(&inner),
+            Some(&margin),
+        );
+        assert_eq!(far.status, CheckStatus::Block, "{far:?}");
+        assert!((far.measured - 0.15).abs() < 1e-6, "{far:?}");
+        // The floor at 0.8 mm: 0.4 · smoothstep(0.8) = 0.4 · 0.896.
+        assert!((far.limit - 0.4 * 0.896).abs() < 1e-6, "{far:?}");
+        assert!(far.detail.contains("cervical band"), "{}", far.detail);
+        assert!(
+            far.detail.contains("0.80 mm from the margin"),
+            "{}",
+            far.detail
+        );
+
+        let near = zirconia_check(
+            &skew(rect(0.3, 0.35, 0.0, 10.0, 0.15)),
+            Some(&inner),
+            Some(&margin),
+        );
+        assert_eq!(near.status, CheckStatus::Pass, "{near:?}");
+        assert!(near.detail.contains("cervical band"), "{}", near.detail);
+    }
+
+    /// The rim closes on the margin at zero thickness by design: with the margin known it neither
+    /// blocks nor fails.
+    #[test]
+    fn the_crown_rim_alone_does_not_block() {
+        let (crown, inner, margin) = built_test_crown();
+        let check = zirconia_check(&crown.mesh, Some(&inner.mesh), Some(&margin));
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+    }
+
+    /// Without a margin line the rim looks like a thin wall: an overridable failure that names the
+    /// missing margin, not a block. An empty case margin counts as missing.
+    #[test]
+    fn a_crown_without_a_margin_line_fails_and_names_the_margin() {
+        let (crown, inner, _) = built_test_crown();
+        for margin in [None, Some(&[][..])] {
+            let check = zirconia_check(&crown.mesh, Some(&inner.mesh), margin);
+            assert_eq!(check.status, CheckStatus::Fail, "{check:?}");
+            assert!(check.detail.contains("margin line is missing"), "{check:?}");
+        }
+    }
+
+    /// Deterministic noise in `[-1, 1]` for vertex `i`, component `k`.
+    fn noise(i: usize, k: u64) -> f64 {
+        let mut h = (i as u64 * 3 + k + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((h ^ (h >> 31)) as f64 / u64::MAX as f64) * 2.0 - 1.0
+    }
+
+    /// Tilted dome shell of the given wall over a 4 mm half sphere, closed by an annulus at its base,
+    /// with every vertex moved by up to `amplitude` on each axis. Returns the shell and the inner
+    /// base circle (the margin).
+    fn noisy_dome(wall: f64, amplitude: f64) -> (TriMesh, Vec<DVec3>) {
+        const RINGS: usize = 8;
+        const SEGMENTS: usize = 48;
+        let radius = 4.0;
+        let (rings, segments) = (RINGS as u32, SEGMENTS as u32);
+        let mut positions = Vec::new();
+        for r in [radius + wall, radius] {
+            for i in 0..RINGS {
+                let polar = std::f64::consts::FRAC_PI_2 * (1.0 - i as f64 / RINGS as f64);
+                for j in 0..SEGMENTS {
+                    let turn = std::f64::consts::TAU * j as f64 / SEGMENTS as f64;
+                    positions.push(
+                        DVec3::new(
+                            polar.sin() * turn.cos(),
+                            polar.sin() * turn.sin(),
+                            polar.cos(),
+                        ) * r,
+                    );
+                }
+            }
+            positions.push(DVec3::Z * r);
+        }
+        let layer = rings * segments + 1;
+        let mut triangles = Vec::new();
+        for j in 0..segments {
+            let k = (j + 1) % segments;
+            for i in 0..rings - 1 {
+                let (a, b) = (i * segments + j, i * segments + k);
+                let (c, d) = (a + segments, b + segments);
+                triangles.extend([[a, b, d], [a, d, c]]);
+                triangles.extend([[a, d, b], [a, c, d]].map(|t| t.map(|v| v + layer)));
+            }
+            let (a, b, top) = (
+                (rings - 1) * segments + j,
+                (rings - 1) * segments + k,
+                layer - 1,
+            );
+            triangles.push([a, b, top]);
+            triangles.push([a + layer, top + layer, b + layer]);
+            triangles.extend([[j, j + layer, k + layer], [j, k + layer, k]]);
+        }
+        for (i, p) in positions.iter_mut().enumerate() {
+            *p += DVec3::new(noise(i, 0), noise(i, 1), noise(i, 2)) * amplitude;
+        }
+        let shell = skew(TriMesh::new(positions, triangles));
+        let margin = shell.positions[layer as usize..][..SEGMENTS].to_vec();
+        (shell, margin)
+    }
+
+    /// Scan-like noise of ±10 µm per axis on both walls of a curved shell: the measured minimum
+    /// stays within the noise of the true wall, so a sound wall passes and one below the floor blocks.
+    #[test]
+    fn thickness_of_a_noisy_shell_stays_within_the_noise() {
+        const AMPLITUDE: f64 = 0.01;
+        // Each wall moves by at most √3 × the amplitude; the flat facets add under 5 µm.
+        let slack = 2.0 * 3.0_f64.sqrt() * AMPLITUDE + 0.005;
+        for (wall, status) in [(0.56, CheckStatus::Pass), (0.35, CheckStatus::Block)] {
+            let (shell, margin) = noisy_dome(wall, AMPLITUDE);
+            assert_eq!(check_watertight(&shell).status, CheckStatus::Pass);
+            let check = zirconia_check(&shell, None, Some(&margin));
+            assert_eq!(check.status, status, "{check:?}");
+            // The reported wall is the worst one outside the cervical band here.
+            assert!(
+                check.measured < wall && check.measured > wall - slack,
+                "{check:?}"
+            );
+        }
+    }
+
+    /// A crown built from the synthetic die with the default parameters, its intaglio and the
+    /// die margin.
+    fn built_test_crown() -> (Crown, crate::InnerSurface, Vec<DVec3>) {
         let die = prepared_stump(&StumpParams {
             segments: 96,
             ..Default::default()
@@ -1169,6 +1448,12 @@ mod tests {
             &CrownParams::default(),
         )
         .unwrap();
+        (crown, inner, die.margin)
+    }
+
+    #[test]
+    fn built_crown_passes_quality_checks() {
+        let (crown, inner, die_margin) = built_test_crown();
         let crown_margin = crown_margin_points(&crown);
         let report = check_restoration(
             &crown.mesh,
@@ -1176,7 +1461,7 @@ mod tests {
                 min_thickness_mm: 0.5,
                 inner_surface: Some(&inner.mesh),
                 restoration_margin: Some(&crown_margin),
-                case_margin: Some(&die.margin),
+                case_margin: Some(&die_margin),
                 ..QualityInput::default()
             },
         );

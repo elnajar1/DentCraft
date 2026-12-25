@@ -131,10 +131,12 @@ struct QualityArgs {
     /// Optional intaglio (inner surface) mesh for outer-to-inner thickness ray-casting.
     #[arg(long, value_name = "MESH")]
     inner: Option<PathBuf>,
-    /// Optional .dentcraft case file providing the material and tooth margin line.
+    /// Optional .dentcraft case file providing the material and tooth margin line. Without a
+    /// margin line the thickness check cannot tell the thin rim from a thin wall and fails.
     #[arg(long, value_name = "CASE")]
     case: Option<PathBuf>,
-    /// Tooth FDI code in --case whose margin line is checked for margin fit.
+    /// Tooth FDI code in --case whose margin line is used by the thickness and margin fit checks;
+    /// needed when the case has more than one margin.
     #[arg(long, value_name = "FDI")]
     tooth: Option<String>,
     /// Measured bridge connector cross-section area in mm² (may be repeated).
@@ -1222,6 +1224,66 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A case whose teeth have margin lines well away from the test boxes.
+    fn case_with_far_margins(teeth: &[u8]) -> Case {
+        let mut case = Case::new("qc");
+        for &tooth in teeth {
+            let tooth = Fdi::new(tooth).unwrap();
+            case.set_unit(tooth, RestorationKind::Crown);
+            case.design.teeth.entry(tooth).or_default().margin = Some(
+                [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+                    .map(|(x, y)| DVec3::new(x, y, -20.0))
+                    .to_vec(),
+            );
+        }
+        case
+    }
+
+    /// 0.08 mm is the crown's margin ledge: without a margin line (no --case, or several margins
+    /// and no --tooth) it is a failure that --yes overrides; naming the tooth blocks it.
+    #[test]
+    fn export_without_a_margin_line_fails_overridably() {
+        let dir =
+            std::env::temp_dir().join(format!("dentcraft-cli-no-margin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("rim.stl");
+        save_mesh(&input, &box_mesh(10.0, 10.0, 0.08)).unwrap();
+        let case = dir.join("case.dentcraft");
+        case_with_far_margins(&[35, 36]).save(&case).unwrap();
+
+        let export = |case: Option<&Path>, tooth: Option<&str>| {
+            let output = dir.join("rim_out.stl");
+            let _ = std::fs::remove_file(&output);
+            let result = run(Command::Export {
+                input: input.clone(),
+                output: output.clone(),
+                weld: None,
+                quality: QualityArgs {
+                    material: Some("zirconia".into()),
+                    case: case.map(Path::to_path_buf),
+                    tooth: tooth.map(String::from),
+                    ..QualityArgs::default()
+                },
+                yes: true,
+                json: false,
+            });
+            (result, output.exists())
+        };
+        for case in [None, Some(case.as_path())] {
+            let (result, written) = export(case, None);
+            let text = result.unwrap();
+            assert!(text.contains("[FAIL] Min thickness"), "{text}");
+            assert!(text.contains("margin line is missing"), "{text}");
+            assert!(written);
+        }
+        let (result, written) = export(Some(&case), Some("36"));
+        let err = result.unwrap_err();
+        assert!(err.contains("[BLOCK] Min thickness"), "{err}");
+        assert!(!written);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn export_with_yes_is_refused_below_the_zirconia_floor() {
         let dir = std::env::temp_dir().join(format!("dentcraft-cli-floor-{}", std::process::id()));
@@ -1229,6 +1291,8 @@ mod tests {
         let input = dir.join("floor.stl");
         let output = dir.join("floor_out.stl");
         save_mesh(&input, &box_mesh(10.0, 10.0, 0.39)).unwrap();
+        let case = dir.join("case.dentcraft");
+        case_with_far_margins(&[36]).save(&case).unwrap();
 
         let err = run(Command::Export {
             input: input.clone(),
@@ -1236,6 +1300,7 @@ mod tests {
             weld: None,
             quality: QualityArgs {
                 material: Some("zirconia".into()),
+                case: Some(case),
                 ..QualityArgs::default()
             },
             yes: true,
