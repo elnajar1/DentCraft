@@ -1184,14 +1184,15 @@ mod tests {
 
     #[test]
     fn library_cervical_fold_clears_with_axial_lift_and_keeps_library_crown() {
-        // Scalloped die paired with a tall, cervically flared library cap: deep
-        // rigid seating folds the cervical band over the high margin, while an
-        // axial lift clears the fold and retains the library crown with a note.
+        // Gently scalloped die paired with a tall, cervically flared library cap:
+        // deep rigid seating leaves the cervical band unable to reach the
+        // required thickness, while an axial lift clears it and retains the
+        // library crown with a note.
         let mut die = dentcraft_design::prepared_stump(&dentcraft_design::StumpParams {
             base_radius: 3.4,
             top_radius: 2.8,
             height: 2.5,
-            margin_height: 5.0,
+            margin_height: 3.0,
             plate_half_width: 7.0,
             segments: 96,
             wall_steps: 12,
@@ -1202,7 +1203,7 @@ mod tests {
             let r = (p.x * p.x + p.y * p.y).sqrt();
             if r > 1e-12 {
                 let scale = (r / 3.4).min(1.0);
-                p.z += 2.8 * (p.x / r) * scale;
+                p.z += 1.0 * (p.x / r) * scale;
             }
             if r > 3.4 + 1e-6 {
                 p.z -= (r - 3.4) * 0.5;

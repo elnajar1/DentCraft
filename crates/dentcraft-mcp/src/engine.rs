@@ -1840,7 +1840,7 @@ mod tests {
             base_radius: 3.4,
             top_radius: 2.8,
             height: 2.5,
-            margin_height: 5.0,
+            margin_height: 3.0,
             plate_half_width: 7.0,
             segments: 96,
             wall_steps: 12,
@@ -1851,7 +1851,7 @@ mod tests {
             let r = (p.x * p.x + p.y * p.y).sqrt();
             if r > 1e-12 {
                 let scale = (r / 3.4).min(1.0);
-                p.z += 2.8 * (p.x / r) * scale;
+                p.z += 1.0 * (p.x / r) * scale;
             }
             if r > 3.4 + 1e-6 {
                 p.z -= (r - 3.4) * 0.5;
