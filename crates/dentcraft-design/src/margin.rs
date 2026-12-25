@@ -521,7 +521,7 @@ impl MarginTracer {
             }
         }
         let mut resolved = Vec::with_capacity(waypoints.len());
-        let mut pinned_vertices = std::collections::HashSet::new();
+        let mut pinned = std::collections::HashMap::new();
         let mut neighborhood = std::collections::HashSet::new();
         for w in waypoints {
             let v = self.snap(w.point)?;
@@ -565,7 +565,13 @@ impl MarginTracer {
                 };
                 resolved.push(chosen.ok_or(DesignError::InvalidMargin)?);
             } else {
-                pinned_vertices.insert(v);
+                // A pinned waypoint keeps its exact surface projection, not its nearest vertex.
+                let anchor = self
+                    .bvh
+                    .closest_point(&self.mesh, w.point)
+                    .ok_or(DesignError::InvalidMargin)?
+                    .point;
+                pinned.insert(v, anchor);
                 resolved.push(v);
             }
         }
@@ -573,7 +579,7 @@ impl MarginTracer {
         let leg_magnetic: Vec<bool> = (0..waypoints.len())
             .map(|leg| waypoints[(leg + 1) % waypoints.len()].snap_segment)
             .collect();
-        self.connect_mixed(&resolved, &cost, &leg_magnetic, &pinned_vertices)
+        self.connect_mixed(&resolved, &cost, &leg_magnetic, &pinned)
     }
 
     fn snap(&self, point: DVec3) -> Result<u32, DesignError> {
@@ -780,7 +786,7 @@ impl MarginTracer {
         waypoints: &[u32],
         cost: &[f64],
         leg_magnetic: &[bool],
-        pinned: &std::collections::HashSet<u32>,
+        pinned: &std::collections::HashMap<u32, DVec3>,
     ) -> Result<Margin, DesignError> {
         let (vertices, edge_legs, frame) = self.route_with_legs(waypoints, cost, leg_magnetic)?;
         let raw: Vec<_> = vertices
@@ -792,7 +798,7 @@ impl MarginTracer {
             .enumerate()
             .map(|(idx, &v)| {
                 let leg = edge_legs[idx].saturating_sub(1);
-                if !pinned.contains(&v) && leg_magnetic.get(leg).copied().unwrap_or(true) {
+                if !pinned.contains_key(&v) && leg_magnetic.get(leg).copied().unwrap_or(true) {
                     self.center_on_ridge_plateau(v)
                 } else {
                     self.mesh.positions[v as usize]
@@ -800,13 +806,16 @@ impl MarginTracer {
             })
             .collect();
         let mut smooth = smooth_polyline_on_surface(&self.mesh, &self.bvh, &points, 1);
-        // Keep explicitly pinned (non-snapped) waypoints anchored at their exact position.
+        // Keep explicitly pinned (non-snapped) waypoints anchored at their exact surface
+        // position, and resample between them so the anchors survive as curve points.
+        let mut anchors = Vec::new();
         for (i, &v) in vertices.iter().enumerate() {
-            if pinned.contains(&v) {
-                smooth[i] = self.mesh.positions[v as usize];
+            if let Some(&anchor) = pinned.get(&v) {
+                smooth[i] = anchor;
+                anchors.push(i);
             }
         }
-        let mut points = resample(&smooth, 0.1);
+        let mut points = resample_anchored(&smooth, &anchors, 0.1);
         for p in &mut points {
             if let Some(hit) = self.bvh.closest_point(&self.mesh, *p) {
                 *p = hit.point;
@@ -876,7 +885,10 @@ impl MarginTracer {
         guides: &[u32],
     ) -> Result<Margin, DesignError> {
         let mut ring = ring.to_vec();
-        let pinned: std::collections::HashSet<u32> = guides.iter().copied().collect();
+        let pinned: std::collections::HashMap<u32, DVec3> = guides
+            .iter()
+            .map(|&v| (v, self.mesh.positions[v as usize]))
+            .collect();
         let mut failed_start = None;
         let mut dropped = 0;
         loop {
@@ -2221,6 +2233,24 @@ fn resample_open(points: &[DVec3], spacing: f64) -> Vec<DVec3> {
         out.push(points[edge].lerp(points[edge + 1], t));
     }
     out.push(*points.last().unwrap());
+    out
+}
+
+/// Resample a closed loop like [`resample`], but keep every point at an index in `anchors`
+/// (ascending) exactly, resampling each open stretch between consecutive anchors.
+fn resample_anchored(points: &[DVec3], anchors: &[usize], spacing: f64) -> Vec<DVec3> {
+    if anchors.is_empty() {
+        return resample(points, spacing);
+    }
+    let n = points.len();
+    let mut out = Vec::new();
+    for (k, &from) in anchors.iter().enumerate() {
+        let to = anchors[(k + 1) % anchors.len()];
+        let span = (to + n - from - 1) % n + 1;
+        let stretch: Vec<DVec3> = (0..=span).map(|j| points[(from + j) % n]).collect();
+        let piece = resample_open(&stretch, spacing);
+        out.extend_from_slice(&piece[..piece.len() - 1]);
+    }
     out
 }
 
@@ -4362,9 +4392,15 @@ mod tests {
 
             // Mixed trace on the tilted noisy scan: magnetic waypoints stay on the finish line
             // while a Ctrl-pinned waypoint remains anchored off-edge.
+            // A pinned waypoint is a point the user clicked ON the scan, so it must be a surface
+            // point: on the sloped Chamfer, `edge - outward * 0.25` lies ~0.096 mm off the
+            // surface and no traced point (all on the scan) could ever come within 0.08 mm of it.
+            // Project the off-edge position onto the mesh (radius 0 = closest surface point).
             let w = [0, n / 4, n / 2, 3 * n / 4].map(|idx| {
                 let edge = clean.margin[idx];
-                edge - outward(edge) * 0.25
+                tracer
+                    .snap_to_ridge(edge - outward(edge) * 0.25, 0.0)
+                    .unwrap()
             });
             let mixed = tracer
                 .trace_mixed(&[
