@@ -26,6 +26,10 @@ pub const MARGIN_FIT_FAIL_MM: f64 = MARGIN_FIT_PASS_MM;
 /// Cervical thickness ramp distance from the margin line, matching `CrownParams::thickness_ramp`.
 pub const CERVICAL_RAMP_MM: f64 = 1.0;
 
+/// Without an inner surface, a ray that leaves the solid within this distance (1 µm) has met a face
+/// next to its own, at a sliver or a sharp edge, not an opposite wall.
+const MIN_RAY_MM: f64 = 1e-3;
+
 /// Pass / warn / fail / block outcome of one quality check.
 ///
 /// `Fail` can be overridden by the user ("Export anyway"); `Block` cannot: export is refused.
@@ -384,14 +388,17 @@ pub fn check_self_intersections(mesh: &TriMesh, bvh: &Bvh) -> QualityCheck {
 
 /// Samples points on the outer surface of `mesh` (interior points, vertices and edge midpoints of
 /// each face) and measures the wall there as the smaller of a ray cast inward along the face normal
-/// and the closest-point distance, both to the inner surface (or to the opposite solid wall when
-/// `inner_surface` is `None`), checking the minimum thickness against `min_thickness_mm`. A
-/// measured minimum below `floor_mm` is [`CheckStatus::Block`].
+/// and the closest-point distance to the inner surface, checking the minimum thickness against
+/// `min_thickness_mm`. A measured minimum below `floor_mm` is [`CheckStatus::Block`].
 ///
 /// With an `inner_surface`, the faces of `mesh` that are its triangles (same corners, same winding)
 /// are the intaglio and are not measured. Contact with the intaglio counts as a zero wall except
-/// along the intaglio's own open edge, where the crown closes by design. Without one, only
-/// distances that run through the solid's material count.
+/// along the intaglio's own open edge, where the crown closes by design.
+///
+/// Without a usable `inner_surface` the intaglio cannot be told from the outer wall, so every face is
+/// measured, by the ray to the opposite wall alone (on an incline that overstates the wall), and the
+/// worst status is an overridable [`CheckStatus::Fail`] that names the missing inner surface, never
+/// a block.
 ///
 /// Cervical band: within `cervical_ramp_mm` of the margin the crown intentionally tapers to its
 /// ledge (`ledge + (full - ledge) * smoothstep(d / ramp)`, see `CrownParams`), so a sample there
@@ -495,8 +502,8 @@ pub fn check_min_thickness(
             let mut local = WallSample::none();
             for p in samples {
                 let d_p = margin_distance(p);
-                // The ray along the face normal overstates the wall on an incline, so the true 3D
-                // distance to the closest point across the material is measured too.
+                // The ray along the face normal overstates the wall on an incline, so with an inner
+                // surface the true 3D distance to its closest point is measured too.
                 let (ray, closest) = if let (Some(inner_mesh), Some(ibvh)) = (inner, &inner_bvh) {
                     (
                         ibvh.raycast(inner_mesh, p - normal * eps, -normal)
@@ -505,13 +512,9 @@ pub fn check_min_thickness(
                             .map(|cp| (cp.distance, cp.point)),
                     )
                 } else {
-                    let ray = raycast_opposite_wall(mesh, mesh_bvh, f, p, normal, eps, max_travel);
-                    // Only a closer wall than the ray found can lower the minimum. Nothing past
-                    // twice the limit matters, and searching further dominates on a dense crown.
-                    let bound = ray.map_or(max_travel, |(t, _)| t).min(limit * 2.0);
                     (
-                        ray,
-                        closest_opposite_wall(mesh, mesh_bvh, p, normal, eps, bound),
+                        raycast_opposite_wall(mesh, mesh_bvh, f, p, normal, eps, max_travel),
+                        None,
                     )
                 };
                 for (thickness, hit_point) in [ray, closest].into_iter().flatten() {
@@ -574,6 +577,7 @@ pub fn check_min_thickness(
     let pass_tol = 0.002_f64.min(limit * 0.01);
     let warn_tol = 0.02_f64.min(limit * 0.1);
     if margin_line.is_some()
+        && inner.is_some()
         && let Some(floor) = floor_mm.filter(|f| f.is_finite() && *f > 0.0)
         && worst.ratio < floor - pass_tol
     {
@@ -604,7 +608,7 @@ pub fn check_min_thickness(
         CheckStatus::Fail
     };
     let local_limit = limit * worst.factor;
-    let detail = if in_band {
+    let mut detail = if in_band {
         format!(
             "{measured:.3} mm{location} (min {local_limit:.3} mm there, {limit:.2} mm outside \
              the band)"
@@ -617,6 +621,15 @@ pub fn check_min_thickness(
     } else {
         format!("{measured:.3} mm (min {limit:.2} mm)")
     };
+    if status == CheckStatus::Fail && inner.is_none() {
+        if !detail.ends_with('.') {
+            detail.push('.');
+        }
+        detail.push_str(
+            " The inner surface is missing, so this may not be a real thin wall. Check again with \
+             the crown's inner surface (--inner on the command line).",
+        );
+    }
     QualityCheck {
         kind: CheckKind::MinThickness,
         status,
@@ -687,8 +700,9 @@ pub fn check_connector_area(areas_mm2: &[f64], min_area_mm2: f64) -> QualityChec
 /// Checks the maximum distance between the restoration's margin line and the case margin.
 ///
 /// When `restoration_margin` is provided, computes the symmetric maximum point-to-polyline
-/// distance between the two closed loops. Otherwise measures the maximum distance from each
-/// `case_margin` point to the closest point on `mesh`.
+/// distance between the two closed loops, and a failure says whether the restoration stops short of
+/// the case margin or goes past it at the worst point. Otherwise measures the maximum distance from
+/// each `case_margin` point to the closest point on `mesh`, with no direction.
 pub fn check_margin_fit(
     mesh: &TriMesh,
     mesh_bvh: &Bvh,
@@ -718,17 +732,23 @@ pub fn check_margin_fit(
         };
     }
 
-    let measured = match restoration_margin.filter(|m| !m.is_empty()) {
+    let (measured, side) = match restoration_margin.filter(|m| !m.is_empty()) {
         Some(rest) if rest.iter().all(|p| p.is_finite()) => {
-            let a_to_b = rest
+            // Pairs of a point on the case margin and the matching one on the restoration margin.
+            let (case_point, rest_point) = rest
                 .iter()
-                .map(|&p| polyline_distance(p, case_margin))
-                .fold(0.0_f64, f64::max);
-            let b_to_a = case_margin
-                .iter()
-                .map(|&p| polyline_distance(p, rest))
-                .fold(0.0_f64, f64::max);
-            a_to_b.max(b_to_a)
+                .map(|&p| (closest_on_polyline(p, case_margin), p))
+                .chain(
+                    case_margin
+                        .iter()
+                        .map(|&p| (p, closest_on_polyline(p, rest))),
+                )
+                .max_by(|a, b| a.0.distance(a.1).total_cmp(&b.0.distance(b.1)))
+                .expect("both margins have points");
+            (
+                case_point.distance(rest_point),
+                margin_side(mesh, case_margin, case_point, rest_point),
+            )
         }
         _ => {
             if mesh.is_empty() || !mesh_indices_valid(mesh) {
@@ -741,10 +761,12 @@ pub fn check_margin_fit(
                     detail: format!("empty or invalid mesh (max {pass_limit:.2} mm)"),
                 };
             }
-            case_margin
+            // The nearest surface point need not be on the crown's edge, so it gives no direction.
+            let measured = case_margin
                 .iter()
                 .filter_map(|&p| mesh_bvh.closest_point(mesh, p).map(|cp| cp.distance))
-                .fold(0.0_f64, f64::max)
+                .fold(0.0_f64, f64::max);
+            (measured, None)
         }
     };
 
@@ -760,11 +782,23 @@ pub fn check_margin_fit(
         CheckStatus::Warn => {
             format!("{measured:.3} mm (target {pass_limit:.2} mm, fail > {fail_limit:.2} mm)")
         }
-        CheckStatus::Fail | CheckStatus::Block => format!(
-            "The restoration margin does not reach the margin line (gap {measured:.3} mm). An \
-             open margin leads to cement washout and secondary caries. Correct the margin \
-             before exporting."
-        ),
+        CheckStatus::Fail | CheckStatus::Block => match side {
+            Some(MarginSide::Short) => format!(
+                "The restoration margin does not reach the margin line (gap {measured:.3} mm). An \
+                 open margin leads to cement washout and secondary caries. Correct the margin \
+                 before exporting."
+            ),
+            Some(MarginSide::Past) => format!(
+                "The restoration margin goes past the margin line by {measured:.3} mm. An \
+                 overextended margin traps plaque and irritates the gum. Trim the margin back to \
+                 the line before exporting."
+            ),
+            None => format!(
+                "The restoration margin is {measured:.3} mm away from the margin line. A margin \
+                 that is open or overextended leads to caries and gum irritation. Correct the \
+                 margin before exporting."
+            ),
+        },
     };
     QualityCheck {
         kind: CheckKind::MarginFit,
@@ -773,6 +807,62 @@ pub fn check_margin_fit(
         limit: pass_limit,
         unit: "mm".into(),
         detail,
+    }
+}
+
+/// Where the restoration margin lies relative to the case margin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarginSide {
+    /// Towards the crown or inside the loop: the margin line is left uncovered.
+    Short,
+    /// Down the root or outside the loop: an overhang.
+    Past,
+}
+
+/// Side of the case margin on which `rest_point` lies next to `case_point` (a point of the
+/// `case_margin` loop). The restoration `mesh` stands on the crown side of the loop, which orients
+/// the loop's mean plane. `None` when the loop has no plane, the mesh is not clearly on one side of
+/// it, or the offset is as much inwards as down (or outwards as up).
+fn margin_side(
+    mesh: &TriMesh,
+    case_margin: &[DVec3],
+    case_point: DVec3,
+    rest_point: DVec3,
+) -> Option<MarginSide> {
+    let offset = rest_point - case_point;
+    let distance = offset.length();
+    let segments = || {
+        case_margin
+            .iter()
+            .zip(case_margin.iter().cycle().skip(1))
+            .map(|(&a, &b)| (a, b))
+    };
+    let center = case_margin.iter().sum::<DVec3>() / case_margin.len() as f64;
+    // Newell's normal: the loop runs counter-clockwise about it.
+    let normal = segments()
+        .map(|(a, b)| (a - center).cross(b - center))
+        .sum::<DVec3>()
+        .try_normalize()?;
+    let body = mesh.positions.iter().sum::<DVec3>() / mesh.positions.len() as f64;
+    let height = (body - center).dot(normal);
+    // Also false for an empty or non-finite mesh.
+    let clearly_on_one_side = height.abs() > distance;
+    if !clearly_on_one_side {
+        return None;
+    }
+    let up = normal * height.signum();
+    let outward = segments()
+        .filter(|&(a, b)| segment_distance(case_point, a, b) <= 1e-6)
+        .map(|(a, b)| (b - a).cross(normal).normalize_or_zero())
+        .sum::<DVec3>()
+        .normalize_or_zero();
+    let past = offset.dot(outward) - offset.dot(up);
+    if past > 0.5 * distance {
+        Some(MarginSide::Past)
+    } else if past < -0.5 * distance {
+        Some(MarginSide::Short)
+    } else {
+        None
     }
 }
 
@@ -809,29 +899,9 @@ fn open_edges(mesh: &TriMesh) -> Vec<[DVec3; 2]> {
         .collect()
 }
 
-/// Whether `p` lies inside the closed, outward-wound solid `mesh`: the first face met leaves the
-/// solid. The majority of three fixed skew directions decides, so one ray grazing an edge does not.
-fn in_material(mesh: &TriMesh, bvh: &Bvh, p: DVec3) -> bool {
-    const DIRECTIONS: [DVec3; 3] = [
-        DVec3::new(0.267, 0.535, 0.802),
-        DVec3::new(-0.842, 0.152, 0.518),
-        DVec3::new(0.411, -0.873, -0.264),
-    ];
-    let leaves = |dir: DVec3| {
-        bvh.raycast(mesh, p, dir)
-            .is_some_and(|hit| mesh.triangle_cross(hit.triangle as usize).dot(dir) > 0.0)
-    };
-    let first = leaves(DIRECTIONS[0]);
-    let second = leaves(DIRECTIONS[1]);
-    if first == second {
-        first
-    } else {
-        leaves(DIRECTIONS[2])
-    }
-}
-
-/// First exit through the opposite wall along the inward normal, or `None` when the way there
-/// does not run through material (its midpoint is outside the solid).
+/// First exit through the opposite wall along the inward normal. `None` when the ray starts outside
+/// the solid, which the winding of the first face met shows (at a sharp edge the normal of one face
+/// can point out through the other), or leaves it within [`MIN_RAY_MM`].
 fn raycast_opposite_wall(
     mesh: &TriMesh,
     bvh: &Bvh,
@@ -847,15 +917,16 @@ fn raycast_opposite_wall(
         let hit = bvh.raycast(mesh, point + dir * travel, dir)?;
         travel += hit.t;
         if hit.triangle as usize != source_triangle {
-            let hit_cross = mesh.triangle_cross(hit.triangle as usize);
-            let hit_len = hit_cross.length();
-            if hit_len > 1e-12 {
-                let hit_n = hit_cross / hit_len;
-                // Exiting an outward-wound solid means the hit face normal aligns with the ray.
-                if hit_n.dot(dir) > 0.05 {
-                    return in_material(mesh, bvh, (point + hit.point) * 0.5)
-                        .then_some((travel, hit.point));
-                }
+            let facing = mesh
+                .triangle_cross(hit.triangle as usize)
+                .normalize_or_zero()
+                .dot(dir);
+            // Leaving an outward-wound solid, the face normal runs along the ray.
+            if facing > 0.05 {
+                return (travel > MIN_RAY_MM).then_some((travel, hit.point));
+            }
+            if facing < -0.05 {
+                return None;
             }
         }
         travel += eps;
@@ -864,36 +935,6 @@ fn raycast_opposite_wall(
         }
     }
     None
-}
-
-/// Distance from `point` (on a face with outward `normal`) to the closest point of the mesh's own
-/// surface across the material, nearer than `max_distance`. A candidate `q` is kept only when the
-/// direction between the two points runs within 60° of the inward normal at both ends and the two
-/// faces are within 60° of facing each other. The cones reject walls facing `point` across a
-/// fissure; the facing test rejects the far side of a convex edge, where a 90° box corner would
-/// otherwise pass both cones at 45°. At an edge or corner the cone of one face still reaches across
-/// the air beside its neighbour, so the midpoint must also lie in the material. Points closer than
-/// `eps` are the faces meeting at `point`.
-fn closest_opposite_wall(
-    mesh: &TriMesh,
-    bvh: &Bvh,
-    point: DVec3,
-    normal: DVec3,
-    eps: f64,
-    max_distance: f64,
-) -> Option<(f64, DVec3)> {
-    const COS_60: f64 = 0.5;
-    bvh.closest_point_filtered(mesh, point, max_distance, |triangle, q| {
-        let d = q - point;
-        let len = d.length();
-        let q_normal = mesh.triangle_cross(triangle as usize).normalize_or_zero();
-        len > eps
-            && d.dot(normal) < -COS_60 * len
-            && d.dot(q_normal) > COS_60 * len
-            && normal.dot(q_normal) < -COS_60
-            && in_material(mesh, bvh, (point + q) * 0.5)
-    })
-    .map(|cp| (cp.distance, cp.point))
 }
 
 fn mesh_indices_valid(mesh: &TriMesh) -> bool {
@@ -906,24 +947,32 @@ fn mesh_indices_valid(mesh: &TriMesh) -> bool {
 }
 
 fn polyline_distance(p: DVec3, line: &[DVec3]) -> f64 {
-    if line.len() == 1 {
-        return p.distance(line[0]);
-    }
+    p.distance(closest_on_polyline(p, line))
+}
+
+/// The point of the closed, non-empty polyline `line` nearest to `p`.
+fn closest_on_polyline(p: DVec3, line: &[DVec3]) -> DVec3 {
     line.iter()
         .zip(line.iter().cycle().skip(1))
-        .take(line.len())
-        .map(|(&a, &b)| segment_distance(p, a, b))
-        .fold(f64::INFINITY, f64::min)
+        .map(|(&a, &b)| {
+            let q = closest_on_segment(p, a, b);
+            (q.distance_squared(p), q)
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(DVec3::INFINITY, |(_, q)| q)
 }
 
 fn segment_distance(p: DVec3, a: DVec3, b: DVec3) -> f64 {
+    p.distance(closest_on_segment(p, a, b))
+}
+
+fn closest_on_segment(p: DVec3, a: DVec3, b: DVec3) -> DVec3 {
     let edge = b - a;
     let len2 = edge.length_squared();
     if len2 < 1e-24 {
-        p.distance(a)
+        a
     } else {
-        let t = ((p - a).dot(edge) / len2).clamp(0.0, 1.0);
-        p.distance(a + edge * t)
+        a + edge * ((p - a).dot(edge) / len2).clamp(0.0, 1.0)
     }
 }
 
@@ -1045,7 +1094,12 @@ mod tests {
             min_thickness_floor_mm: zirconia.min_thickness_floor(),
             ..QualityInput::default()
         };
-        let blocked = check_restoration(&box_mesh(10.0, 10.0, 0.39), &input);
+        let inner = plane_at(0.0);
+        let input = QualityInput {
+            inner_surface: Some(&inner),
+            ..input
+        };
+        let blocked = check_restoration(&plane_at(0.39), &input);
         let thick = blocked.check(CheckKind::MinThickness).unwrap();
         assert_eq!(thick.status, CheckStatus::Block, "{thick:?}");
         assert_eq!(thick.limit, 0.4);
@@ -1053,7 +1107,7 @@ mod tests {
         assert_eq!(blocked.status(), CheckStatus::Block);
 
         // Between the floor and the material minimum: an overridable failure.
-        let failed = check_restoration(&box_mesh(10.0, 10.0, 0.45), &input);
+        let failed = check_restoration(&plane_at(0.45), &input);
         let thick = failed.check(CheckKind::MinThickness).unwrap();
         assert_eq!(thick.status, CheckStatus::Fail, "{thick:?}");
         assert!(failed.has_failures() && !failed.is_blocked());
@@ -1078,11 +1132,11 @@ mod tests {
             (1.0 - 0.001, CheckStatus::Pass),
             (1.0 - 0.003, CheckStatus::Block),
         ] {
-            let plate = box_mesh(10.0, 10.0, thickness);
+            let plate = plane_at(thickness);
             let check = check_min_thickness(
                 &plate,
                 &Bvh::build(&plate),
-                None,
+                Some(&plane_at(0.0)),
                 Some(&margin),
                 emax.min_wall_thickness,
                 emax.min_thickness_floor(),
@@ -1142,13 +1196,17 @@ mod tests {
         let block = skew(TriMesh::new(positions, triangles));
         assert_eq!(check_watertight(&block).status, CheckStatus::Pass);
         let check = wall_check(&block, None);
-        assert!((check.measured - 0.3).abs() < 1e-6, "{check:?}");
+        // The ray alone, along the normal of the slightly tilted top, reads up to 0.3 · √1.005.
+        assert!(
+            check.measured > 0.3 - 1e-6 && check.measured < 0.3008,
+            "{check:?}"
+        );
         assert_eq!(check.status, CheckStatus::Fail);
     }
 
     /// A groove whose two 45° inclines meet 0.4 mm above a flat base and rise to flat tops, extruded
     /// 4 mm. No edge is acute, so the valley is the thinnest wall. It is off-centre so the nearest
-    /// base samples (x = 0 and 0.6) see 0.7 mm above them, and the ray alone measures the valley.
+    /// base samples (x = 0 and 0.6) see 0.7 mm above them.
     fn incline_over_flat_reduction() -> TriMesh {
         let profile = [
             (-3.0, 0.0),
@@ -1182,17 +1240,19 @@ mod tests {
     }
 
     /// Input B from the review: the ray along the incline normal travels 0.4·√2 ≈ 0.566 mm to the
-    /// base, but the wall is 0.4 mm thick at the valley.
+    /// base, but the wall is 0.4 mm thick at the valley. Only the closest point of a given inner
+    /// surface finds that: without one the ray is all there is.
     #[test]
     fn thickness_on_an_incline_is_the_true_distance_not_the_ray_length() {
-        let solid = skew(incline_over_flat_reduction());
-        assert_eq!(check_watertight(&solid).status, CheckStatus::Pass);
-        let check = wall_check(&solid, None);
-        assert!((check.measured - 0.4).abs() < 1e-6, "{check:?}");
-        assert_eq!(check.status, CheckStatus::Fail);
+        let groove = incline_over_flat_reduction();
+        assert_eq!(check_watertight(&groove).status, CheckStatus::Pass);
+        let check = wall_check(&skew(groove.clone()), None);
+        assert!(
+            (check.measured - 0.4 * 2.0_f64.sqrt()).abs() < 1e-6,
+            "{check:?}"
+        );
 
         // The two inclines alone over an explicit intaglio at the base.
-        let groove = incline_over_flat_reduction();
         let inclines = TriMesh::new(
             groove.positions.clone(),
             groove
@@ -1329,6 +1389,90 @@ mod tests {
         );
         assert_eq!(against_mesh.status, CheckStatus::Pass);
         assert!(against_mesh.measured < 1e-12);
+    }
+
+    /// Oval, wavy margin loop (8 × 6 mm, ±0.4 mm in height) in a tilted frame, moved outwards by
+    /// `outward` and up the crown by `up`.
+    fn tilted_margin(outward: f64, up: f64) -> Vec<DVec3> {
+        let points = (0..120)
+            .map(|i| {
+                let (sin, cos) = (std::f64::consts::TAU * i as f64 / 120.0).sin_cos();
+                let normal = DVec3::new(3.0 * cos, 4.0 * sin, 0.0).normalize();
+                let wave = 0.4 * (2.0 * sin * cos);
+                DVec3::new(4.0 * cos, 3.0 * sin, wave + up) + normal * outward
+            })
+            .collect();
+        skew(TriMesh::new(points, vec![])).positions
+    }
+
+    /// The failure says which side of the margin line the crown edge is on, on a tilted, wavy oval
+    /// whichever way the loop runs, and neither side when that cannot be told.
+    #[test]
+    fn margin_fit_failure_names_the_side_of_the_margin_line() {
+        const SHORT: &str = "does not reach the margin line (gap";
+        const PAST: &str = "goes past the margin line by";
+        const NEUTRAL: &str = "away from the margin line";
+        let body = |z: f64| {
+            let mut body = box_mesh(6.0, 4.0, 6.0);
+            for p in &mut body.positions {
+                *p += DVec3::new(-3.0, -2.0, z);
+            }
+            skew(body)
+        };
+        let crown = body(0.0);
+        let check = |mesh: &TriMesh, rest: Option<&[DVec3]>, line: &[DVec3]| {
+            let (pass, fail) = (MARGIN_FIT_PASS_MM, MARGIN_FIT_FAIL_MM);
+            check_margin_fit(mesh, &Bvh::build(mesh), rest, line, pass, fail)
+        };
+        let line = tilted_margin(0.0, 0.0);
+        let reversed: Vec<DVec3> = line.iter().rev().copied().collect();
+        for (outward, up, text) in [
+            (0.0, 0.2, SHORT),
+            (-0.2, 0.0, SHORT),
+            (-0.1, 0.2, SHORT),
+            (0.0, -0.2, PAST),
+            (0.2, 0.0, PAST),
+            (0.2, -0.1, PAST),
+            // As far outwards as up: neither short nor past.
+            (0.2, 0.2, NEUTRAL),
+        ] {
+            let rest = tilted_margin(outward, up);
+            for line in [&line, &reversed] {
+                let fit = check(&crown, Some(&rest), line);
+                assert_eq!(fit.status, CheckStatus::Fail, "{fit:?}");
+                assert!(fit.detail.contains(text), "({outward}, {up}) {fit:?}");
+                // The wave tilts the line by up to 15°, so the true distance is a little less than
+                // the move.
+                let moved = outward.hypot(up);
+                assert!(
+                    fit.measured > 0.95 * moved && fit.measured < moved + 1e-9,
+                    "{fit:?}"
+                );
+                assert!(
+                    fit.detail.contains(&format!("{:.3} mm", fit.measured)),
+                    "{fit:?}"
+                );
+            }
+        }
+        let passing = check(&crown, Some(&tilted_margin(0.02, 0.02)), &line);
+        assert_eq!(passing.status, CheckStatus::Pass, "{passing:?}");
+
+        // Only one point of the edge runs past the line: the worst point decides.
+        let mut rest = line.clone();
+        rest[30] = tilted_margin(0.0, -0.3)[30];
+        let one = check(&crown, Some(&rest), &line);
+        assert!(one.detail.contains(PAST), "{one:?}");
+
+        // No direction: no crown edge given, a crown centred on the margin plane, or a margin with
+        // no plane.
+        let low = tilted_margin(0.0, -0.2);
+        let above = check(&body(3.0), None, &line);
+        let centred = check(&body(-3.0), Some(&low), &line);
+        let flat = check(&crown, Some(&low[..1]), &line[..1]);
+        for fit in [above, centred, flat] {
+            assert_eq!(fit.status, CheckStatus::Fail, "{fit:?}");
+            assert!(fit.detail.contains(NEUTRAL), "{fit:?}");
+        }
     }
 
     /// Rectangle `[x0, x1] × [y0, y1]` at height `z`, facing +z.
@@ -1490,11 +1634,11 @@ mod tests {
     }
 
     /// Without a separate inner surface, the air between two intaglio faces that nearly touch is not
-    /// a wall, while a wall of the same solid that really is 0.3 mm is still found.
+    /// a wall, while a wall of the same solid that really is 0.3 mm still fails.
     #[test]
     fn a_near_touching_intaglio_is_not_a_wall_without_an_inner_surface() {
         let margin = skew(TriMesh::new(far_margin(), vec![])).positions;
-        for (back, status) in [(2.0, CheckStatus::Pass), (0.3, CheckStatus::Block)] {
+        for (back, status) in [(2.0, CheckStatus::Pass), (0.3, CheckStatus::Fail)] {
             let solid = block_with_near_touching_intaglio(back);
             assert_eq!(check_watertight(&solid).status, CheckStatus::Pass);
             assert_eq!(
@@ -1505,6 +1649,109 @@ mod tests {
             assert_eq!(check.status, status, "{check:?}");
             assert!((check.measured - back).abs() < 1e-6, "{check:?}");
         }
+    }
+
+    /// Without an inner surface the check never blocks, however thin the wall and even with the margin
+    /// known: it fails and names what is missing. The same wall with its inner surface blocks.
+    #[test]
+    fn a_thin_wall_without_an_inner_surface_fails_but_never_blocks() {
+        let margin = skew(TriMesh::new(far_margin(), vec![])).positions;
+        for wall in [0.3, 0.02] {
+            let plate = skew(box_mesh(10.0, 10.0, wall));
+            // An empty inner surface is no inner surface.
+            for inner in [None, Some(&TriMesh::default())] {
+                for margin in [Some(&margin[..]), None] {
+                    let check = zirconia_check(&plate, inner, margin);
+                    assert_eq!(check.status, CheckStatus::Fail, "{check:?}");
+                    assert!((check.measured - wall).abs() < 1e-6, "{check:?}");
+                    assert!(
+                        check.detail.contains(". The inner surface is missing")
+                            && check.detail.contains("--inner"),
+                        "{}",
+                        check.detail
+                    );
+                    assert_eq!(
+                        check.detail.contains("margin line is missing"),
+                        margin.is_none(),
+                        "{}",
+                        check.detail
+                    );
+                }
+            }
+            let check = zirconia_check(
+                &skew(plane_at(wall)),
+                Some(&skew(plane_at(0.0))),
+                Some(&margin),
+            );
+            assert_eq!(check.status, CheckStatus::Block, "{check:?}");
+        }
+    }
+
+    /// A fold 0.6 µm wide on a sound 2 mm block: a ray from one flank leaves through the other at
+    /// once, which is not a wall.
+    #[test]
+    fn a_ray_that_leaves_at_once_is_not_a_wall() {
+        let half_width = 3e-4;
+        let profile = [
+            (0.0, 0.0),
+            (4.0, 0.0),
+            (4.0, 2.0),
+            (2.0 + half_width, 2.0),
+            (2.0, 2.0 + 4.0 * half_width),
+            (2.0 - half_width, 2.0),
+            (0.0, 2.0),
+        ];
+        let cap = [[0, 1, 3], [1, 2, 3], [3, 4, 5], [0, 3, 5], [0, 5, 6]];
+        let solid = extrude(&profile, &cap, 4.0);
+        assert_eq!(check_watertight(&solid).status, CheckStatus::Pass);
+        let check = wall_check(&solid, None);
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert!(check.measured > 1.9, "{check:?}");
+    }
+
+    /// At an 80° crest the inward normal of one flank points out through the other. Such a ray starts
+    /// in the air, so the tip of the opposite crest it clips 0.3 mm on is not a wall there.
+    #[test]
+    fn a_ray_that_starts_in_the_air_is_not_a_wall() {
+        // Cavity open on +x, its floor and roof each carrying a crest. No wall is under 2 mm.
+        let profile = [
+            (-6.0, -6.0),
+            (4.0, -6.0),
+            (4.0, -3.0),
+            (2.517, -3.0),
+            (0.0, 0.0),
+            (-2.517, -3.0),
+            (-4.0, -3.0),
+            (-4.0, 3.0),
+            (-2.94, 3.0),
+            (-0.23, -0.23),
+            (2.48, 3.0),
+            (4.0, 3.0),
+            (4.0, 6.0),
+            (-6.0, 6.0),
+        ];
+        let cap = [
+            [0, 1, 2],
+            [0, 2, 3],
+            [0, 3, 5],
+            [3, 4, 5],
+            [0, 5, 6],
+            [0, 6, 7],
+            [0, 7, 13],
+            [13, 7, 8],
+            [13, 8, 10],
+            [8, 9, 10],
+            [13, 10, 11],
+            [13, 11, 12],
+        ];
+        let solid = skew(extrude(&profile, &cap, 8.0));
+        assert_eq!(check_watertight(&solid).status, CheckStatus::Pass);
+        assert_eq!(
+            check_self_intersections(&solid, &Bvh::build(&solid)).status,
+            CheckStatus::Pass
+        );
+        let check = wall_check(&solid, None);
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
     }
 
     /// The rim closes on the margin at zero thickness by design: with the margin known it neither
@@ -1537,9 +1784,9 @@ mod tests {
     }
 
     /// Tilted dome shell of the given wall over a 4 mm half sphere, closed by an annulus at its base,
-    /// with every vertex moved by up to `amplitude` on each axis. Returns the shell and the inner
-    /// base circle (the margin).
-    fn noisy_dome(wall: f64, amplitude: f64) -> (TriMesh, Vec<DVec3>) {
+    /// with every vertex moved by up to `amplitude` on each axis. Returns the shell, its inner
+    /// layer alone and the inner base circle (the margin).
+    fn noisy_dome(wall: f64, amplitude: f64) -> (TriMesh, TriMesh, Vec<DVec3>) {
         const RINGS: usize = 8;
         const SEGMENTS: usize = 48;
         let radius = 4.0;
@@ -1585,26 +1832,37 @@ mod tests {
         }
         let shell = skew(TriMesh::new(positions, triangles));
         let margin = shell.positions[layer as usize..][..SEGMENTS].to_vec();
-        (shell, margin)
+        let intaglio = shell.triangles.iter().copied();
+        let inner = TriMesh::new(
+            shell.positions.clone(),
+            intaglio.filter(|t| t.iter().all(|&v| v >= layer)).collect(),
+        );
+        (shell, inner, margin)
     }
 
     /// Scan-like noise of ±10 µm per axis on both walls of a curved shell: the measured minimum
-    /// stays within the noise of the true wall, so a sound wall passes and one below the floor blocks.
+    /// stays within the noise of the true wall, so a sound wall passes and one below the floor blocks,
+    /// or fails when the inner surface is not given.
     #[test]
     fn thickness_of_a_noisy_shell_stays_within_the_noise() {
         const AMPLITUDE: f64 = 0.01;
         // Each wall moves by at most √3 × the amplitude; the flat facets add under 5 µm.
         let slack = 2.0 * 3.0_f64.sqrt() * AMPLITUDE + 0.005;
         for (wall, status) in [(0.56, CheckStatus::Pass), (0.35, CheckStatus::Block)] {
-            let (shell, margin) = noisy_dome(wall, AMPLITUDE);
+            let (shell, inner, margin) = noisy_dome(wall, AMPLITUDE);
             assert_eq!(check_watertight(&shell).status, CheckStatus::Pass);
-            let check = zirconia_check(&shell, None, Some(&margin));
-            assert_eq!(check.status, status, "{check:?}");
-            // The reported wall is the worst one outside the cervical band here.
-            assert!(
-                check.measured < wall && check.measured > wall - slack,
-                "{check:?}"
-            );
+            for (inner, status) in [
+                (Some(&inner), status),
+                (None, status.min(CheckStatus::Fail)),
+            ] {
+                let check = zirconia_check(&shell, inner, Some(&margin));
+                assert_eq!(check.status, status, "{check:?}");
+                // The reported wall is the worst one outside the cervical band here.
+                assert!(
+                    check.measured < wall && check.measured > wall - slack,
+                    "{check:?}"
+                );
+            }
         }
     }
 
