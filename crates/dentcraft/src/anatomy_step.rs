@@ -327,6 +327,8 @@ struct Outcome {
     crown: Arc<Crown>,
     /// The tooth's mesial direction as placed, perpendicular to the crown's occlusal axis.
     mesial: DVec3,
+    /// Whether the crown was built from the loaded tooth library rather than the parametric tooth.
+    used_library: bool,
     /// A placement adjustment or a fallback from the user's library.
     note: Option<String>,
 }
@@ -334,10 +336,11 @@ struct Outcome {
 fn run(key: Key, stamp: Stamp, source: &LibrarySource) -> Result<Outcome, String> {
     let params = shape_params(&key.anatomy);
     let template = template_for(source, key.tooth, &params)?;
-    let (built, mesial, note) = match fit(&key, &template, source.serves(key.tooth)) {
+    let serves = source.serves(key.tooth);
+    let (built, mesial, note, used_library) = match fit(&key, &template, serves) {
         // A library tooth whose shape the fit cannot follow on this preparation: design the
         // crown from DentCraft's own tooth rather than none, and say so.
-        Err(e) if source.serves(key.tooth) => {
+        Err(e) if serves => {
             let (built, mesial, _) =
                 fit(&key, &crown(key.tooth, &params), false).map_err(describe)?;
             let note = format!(
@@ -346,14 +349,18 @@ fn run(key: Key, stamp: Stamp, source: &LibrarySource) -> Result<Outcome, String
                 key.tooth,
                 describe(e).trim_end_matches('.').to_lowercase()
             );
-            (built, mesial, Some(note))
+            (built, mesial, Some(note), false)
         }
-        fitted => fitted.map_err(describe)?,
+        fitted => {
+            let (built, mesial, note) = fitted.map_err(describe)?;
+            (built, mesial, note, serves)
+        }
     };
     Ok(Outcome {
         mesh: Arc::new(MeshData::from_mesh(&built.mesh)),
         crown: Arc::new(built),
         mesial,
+        used_library,
         note,
         stamp,
         key,
@@ -483,6 +490,16 @@ pub struct LibrarySource {
     error: Option<String>,
 }
 
+/// Display label when DentCraft's built-in parametric tooth anatomy is used.
+pub const PARAMETRIC_LIBRARY_LABEL: &str = "DentCraft parametric";
+
+struct BuiltCrown {
+    stamp: Stamp,
+    crown: Arc<Crown>,
+    mesial: DVec3,
+    used_library: bool,
+}
+
 impl LibrarySource {
     /// Loads the library in `dir`; no folder means the parametric crowns.
     pub fn load(dir: Option<&Path>) -> Self {
@@ -518,7 +535,7 @@ impl LibrarySource {
     pub fn label(&self) -> String {
         self.name
             .clone()
-            .unwrap_or_else(|| "DentCraft parametric".into())
+            .unwrap_or_else(|| PARAMETRIC_LIBRARY_LABEL.into())
     }
 }
 
@@ -559,7 +576,7 @@ pub struct AnatomyStep {
     library: LibrarySource,
     repaint: Option<egui::Context>,
     /// The latest crown built for each tooth and what it was built from, for the export.
-    built: BTreeMap<Fdi, (Stamp, Arc<Crown>, DVec3)>,
+    built: BTreeMap<Fdi, BuiltCrown>,
     /// Teeth whose first crown was built, so the view has framed it once.
     framed: BTreeSet<Fdi>,
     /// Teeth whose latest crown fell back from the library to the parametric tooth, and why.
@@ -598,6 +615,22 @@ impl AnatomyStep {
         self.library.label()
     }
 
+    /// Display label for the tooth library supplying `tooth`: the loaded library's folder name
+    /// only when it serves `tooth` (and the current crown did not fall back to parametric), or
+    /// `"DentCraft parametric"` otherwise.
+    pub fn library_label_for(&self, case: &Case, tooth: Fdi) -> String {
+        if !self.library.serves(tooth) {
+            return PARAMETRIC_LIBRARY_LABEL.into();
+        }
+        if let Some(built) = self.built.get(&tooth)
+            && built.stamp == Stamp::of(case, tooth)
+            && !built.used_library
+        {
+            return PARAMETRIC_LIBRARY_LABEL.into();
+        }
+        self.library.label()
+    }
+
     /// Whether a tooth's first crown was built since the last call, so the view can take it in.
     pub fn take_new_crown(&mut self) -> bool {
         std::mem::take(&mut self.new_crown)
@@ -612,8 +645,27 @@ impl AnatomyStep {
 
     /// [`Self::crown`] with the tooth's mesial direction as placed.
     pub fn placed(&self, case: &Case, tooth: Fdi) -> Option<(Arc<Crown>, DVec3)> {
-        let (stamp, crown, mesial) = self.built.get(&tooth)?;
-        (*stamp == Stamp::of(case, tooth)).then(|| (crown.clone(), *mesial))
+        let built = self.built.get(&tooth)?;
+        (built.stamp == Stamp::of(case, tooth)).then(|| (built.crown.clone(), built.mesial))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_built_for_test(
+        &mut self,
+        case: &Case,
+        tooth: Fdi,
+        crown: Arc<Crown>,
+        used_library: bool,
+    ) {
+        self.built.insert(
+            tooth,
+            BuiltCrown {
+                stamp: Stamp::of(case, tooth),
+                crown,
+                mesial: DVec3::Y,
+                used_library,
+            },
+        );
     }
 
     /// Forgets the open case's crown, jobs and error.
@@ -732,8 +784,15 @@ impl AnatomyStep {
                         None => self.notes.remove(&o.key.tooth),
                     };
                     // Kept even when no longer wanted: the stamp tells the export if it is current.
-                    self.built
-                        .insert(o.key.tooth, (o.stamp, o.crown.clone(), o.mesial));
+                    self.built.insert(
+                        o.key.tooth,
+                        BuiltCrown {
+                            stamp: o.stamp,
+                            crown: o.crown.clone(),
+                            mesial: o.mesial,
+                            used_library: o.used_library,
+                        },
+                    );
                     if Some(&o.key) == self.wanted.as_ref() {
                         self.new_crown |= self.framed.insert(o.key.tooth);
                         self.error = None;
@@ -826,8 +885,7 @@ mod tests {
             },
         });
         let mut step = AnatomyStep::new(None, LibrarySource::default());
-        step.built
-            .insert(tooth, (Stamp::of(&case, tooth), crown.clone(), DVec3::Y));
+        step.set_built_for_test(&case, tooth, crown.clone(), false);
         assert!(step.crown(&case, tooth).is_some());
         assert!(step.crown(&case, t(46)).is_none());
         case.design
@@ -837,8 +895,7 @@ mod tests {
             .anatomy
             .mesiodistal = 1.05;
         assert!(step.crown(&case, tooth).is_none(), "anatomy changed");
-        step.built
-            .insert(tooth, (Stamp::of(&case, tooth), crown, DVec3::Y));
+        step.set_built_for_test(&case, tooth, crown, false);
         assert!(step.crown(&case, tooth).is_some());
         case.design
             .teeth

@@ -99,6 +99,10 @@ pub struct Palette {
     pub on_primary: Color32,
     /// Text on an `accent` fill, such as the Current badge of the workspace menu.
     pub on_accent: Color32,
+    /// Positive / passing status colour (green).
+    pub ok: Color32,
+    /// Marginal / caution status colour (amber).
+    pub warning: Color32,
     pub danger: Color32,
     /// Viewport background gradient (sRGB).
     pub viewport_top: Color32,
@@ -132,6 +136,8 @@ impl Palette {
         primary_hover: rgb(46, 99, 149),
         on_primary: Color32::WHITE,
         on_accent: Color32::WHITE,
+        ok: rgb(96, 206, 138),
+        warning: rgb(238, 184, 76),
         danger: rgb(236, 120, 108),
         viewport_top: rgb(46, 52, 64),
         viewport_bottom: rgb(46, 52, 64),
@@ -157,6 +163,8 @@ impl Palette {
         primary_hover: rgb(43, 118, 180),
         on_primary: Color32::WHITE,
         on_accent: Color32::WHITE,
+        ok: rgb(18, 118, 60),
+        warning: rgb(148, 86, 6),
         danger: rgb(184, 58, 44),
         viewport_top: rgb(240, 243, 247),
         viewport_bottom: rgb(203, 210, 221),
@@ -364,6 +372,10 @@ mod tests {
             assert!(contrast(p.selected_ink, p.accent_soft) >= 4.5);
             assert!(contrast(p.on_primary, p.primary) >= 4.5);
             assert!(contrast(p.on_primary, p.primary_hover) >= 4.5);
+            for bg in [p.panel, p.panel_header] {
+                assert!(contrast(p.ok, bg) >= 4.5, "ok on {bg:?}");
+                assert!(contrast(p.warning, bg) >= 4.5, "warning on {bg:?}");
+            }
         }
     }
 

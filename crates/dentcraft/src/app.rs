@@ -22,6 +22,7 @@ use crate::brand::{self, BrandAsset};
 use crate::browser::{self, SECTIONS_KEY, Section, Sections};
 use crate::chart::{self, ChartEdit};
 use crate::color_maps::{self, ColorMaps, HoverReadout, ToothInput};
+use crate::connectors_step::ConnectorsStep;
 use crate::contacts_step::{self, CONTACTS, ContactsStep};
 use crate::crash;
 use crate::design_objects::{self, DesignObjects, DesignPart, PartGeometry, PartKind};
@@ -36,6 +37,7 @@ use crate::objects::{self, ObjectState, SceneObject};
 use crate::objects_panel;
 use crate::orient_step::{self, ORIENT, OrientStep};
 use crate::recovery::{self, Autosave};
+use crate::report::{self, AppReportInput};
 use crate::selection::{self, Object as SelectedObject, Selection};
 use crate::step_parameters;
 use crate::theme::{self, Palette, RADIUS_LG, SIZE_SMALL, ThemeKind};
@@ -261,6 +263,8 @@ pub struct DentCraftApp {
     color_maps: ColorMaps,
     /// Last colour-map readout under the pointer when hovering a coloured crown.
     map_hover: Option<HoverReadout>,
+    /// The Connectors step's cross-section area check worker and cached results.
+    connectors: ConnectorsStep,
     /// `--step inner` or `--step anatomy`: the start went through the Insertion axis step and
     /// moves on to this step once the tooth has an axis.
     pending_inner: Option<StepId>,
@@ -386,6 +390,7 @@ impl DentCraftApp {
             contacts: ContactsStep::new(Some(cc.egui_ctx.clone())),
             color_maps: ColorMaps::new(Some(cc.egui_ctx.clone())),
             map_hover: None,
+            connectors: ConnectorsStep::new(Some(cc.egui_ctx.clone())),
             pending_inner: None,
             export: ExportStep::new(Some(cc.egui_ctx.clone())),
             pending_finish: None,
@@ -911,8 +916,12 @@ impl DentCraftApp {
                 .filter(|t| s.teeth.contains(t))
                 .or_else(|| s.teeth.first().copied())
         });
-        self.frame_crown = step
-            .is_some_and(|s| matches!(s.id, StepId::Anatomy | StepId::Occlusion | StepId::Finish));
+        self.frame_crown = step.is_some_and(|s| {
+            matches!(
+                s.id,
+                StepId::Anatomy | StepId::Occlusion | StepId::Connectors | StepId::Finish
+            )
+        });
         if step.is_some_and(|s| s.id == StepId::Margin) && self.tooth.is_some() {
             if self.tools.active_name() != Some(MARGIN) {
                 self.tools.activate(self.margin.tool());
@@ -1193,7 +1202,8 @@ impl DentCraftApp {
             || self.axis.busy()
             || self.inner.busy()
             || self.anatomy.busy()
-            || self.contacts.busy();
+            || self.contacts.busy()
+            || self.connectors.busy();
         if waiting {
             return;
         }
@@ -1290,6 +1300,7 @@ impl DentCraftApp {
         self.contacts.reset();
         self.color_maps.reset();
         self.map_hover = None;
+        self.connectors.reset();
         self.export.reset();
         self.tooth = None;
         self.auto_design = None;
@@ -1481,6 +1492,50 @@ impl DentCraftApp {
                 self.fail(err.to_string());
                 false
             }
+        }
+    }
+
+    /// Picks a folder (defaulting beside the last export or open case) and writes `report.json`
+    /// and `report.html`.
+    fn save_design_report(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("Save design report");
+        if let Some(dir) = self
+            .export
+            .summary()
+            .map(|s| s.dir.as_path())
+            .or_else(|| self.doc.path().and_then(|p| p.parent()))
+            .filter(|d| !d.as_os_str().is_empty())
+        {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(dir) = dialog.pick_folder() else {
+            return;
+        };
+        self.write_design_report(&dir);
+    }
+
+    /// Writes `report.json` and `report.html` for the open case into `dir`.
+    fn write_design_report(&mut self, dir: &std::path::Path) {
+        let report = report::build_app_report(
+            &AppReportInput {
+                case: &self.case,
+                doc_path: self.doc.path(),
+                objects: &self.objects,
+                anatomy: &self.anatomy,
+                contacts: &self.contacts,
+                export: &self.export,
+            },
+            dir,
+        );
+        match report.write_to_dir(dir) {
+            Ok((json_path, html_path)) => {
+                eprintln!(
+                    "dentcraft: design report written to {} and {}",
+                    json_path.display(),
+                    html_path.display()
+                );
+            }
+            Err(err) => self.fail(format!("Could not write design report: {err}")),
         }
     }
 
@@ -1747,7 +1802,9 @@ impl DentCraftApp {
                 .corner_radius(CornerRadius::same(4)),
             );
             ui.label(RichText::new("DentCraft").size(13.0).strong().color(p.text));
-            ui.add_space(8.0);
+            ui.add_space(6.0);
+            self.file_menu(ui);
+            ui.add_space(4.0);
             // Quick-access buttons next to the app name, as in SolidCraft.
             let undo = self
                 .history
@@ -1950,6 +2007,7 @@ impl DentCraftApp {
             Command::Save => {
                 self.save_case();
             }
+            Command::SaveDesignReport => self.save_design_report(),
             Command::Import => self.pick_files(),
             Command::CaseSetup => self.case_setup = true,
             Command::ToggleExpert => {
@@ -2135,6 +2193,52 @@ impl DentCraftApp {
             Vec::new()
         };
         self.color_maps.update(allowed, inputs, &self.objects);
+    }
+
+    /// Compact File menu in the app bar: case file actions and Save design report.
+    fn file_menu(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette();
+        let response = ui
+            .add(
+                egui::Button::new(
+                    RichText::new(tr!("file-menu"))
+                        .size(SIZE_SMALL)
+                        .color(p.text),
+                )
+                .frame(false),
+            )
+            .on_hover_text(tr!("file-menu-tip"));
+        let mut chosen = None;
+        egui::Popup::menu(&response)
+            .align(egui::RectAlign::BOTTOM_START)
+            .gap(4.0)
+            .show(|ui| {
+                ui.set_min_width(184.0);
+                if ui.button(tr!("file-new")).clicked() {
+                    chosen = Some(Command::New);
+                    ui.close();
+                }
+                if ui.button(tr!("file-open")).clicked() {
+                    chosen = Some(Command::Open);
+                    ui.close();
+                }
+                if ui.button(tr!("file-save")).clicked() {
+                    chosen = Some(Command::Save);
+                    ui.close();
+                }
+                if ui.button(tr!("file-import")).clicked() {
+                    chosen = Some(Command::Import);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(tr!("file-save-report")).clicked() {
+                    chosen = Some(Command::SaveDesignReport);
+                    ui.close();
+                }
+            });
+        if let Some(command) = chosen {
+            self.run(command);
+        }
     }
 
     /// Compact Help menu in the app bar: About DentCraft and Check for updates.
@@ -2607,6 +2711,11 @@ impl DentCraftApp {
                     anatomy.filter(|&i| steps[i].teeth.contains(&tooth))
                 })
             });
+        let connectors = self
+            .session
+            .current()
+            .filter(|s| s.id == StepId::Connectors)
+            .map(|_| self.connectors.card(&self.case));
         let needs_trace = self.margin.needs_trace();
         let margin_card = self.tooth.map(|t| self.margin.card(t));
         let can_auto_design = self.auto_design.is_none()
@@ -2666,6 +2775,7 @@ impl DentCraftApp {
                         .or(self.anatomy.busy().then_some("Building crown\u{2026}")),
                 )
             }),
+            connectors,
             export,
             auto_design: self.auto_design.as_ref().map(|r| r.label()),
             can_auto_design,
@@ -2866,6 +2976,13 @@ impl DentCraftApp {
                 }
             }
         }
+        if self
+            .session
+            .current()
+            .is_some_and(|s| s.id == StepId::Connectors)
+        {
+            lines.extend(self.connectors.overlays(&self.palette()));
+        }
         for item in &self.selection.items {
             if let Some(bounds) =
                 selection::bounds(*item, &self.objects, &self.parts, &self.design_objects)
@@ -3001,11 +3118,25 @@ impl DentCraftApp {
         } else {
             None
         };
+        if self
+            .session
+            .current()
+            .is_some_and(|s| s.id == StepId::Connectors)
+        {
+            self.connectors.update(&self.case, |tooth| {
+                let base = self.anatomy.crown(&self.case, tooth)?;
+                Some(
+                    self.contacts
+                        .adapted(&self.case, &self.objects, tooth, &base)
+                        .unwrap_or(base),
+                )
+            });
+        }
         self.pending_finish_step();
         self.tick_auto_design();
         self.pending_export_run();
         if self.export.update()
-            && let Some(s) = self.export.summary()
+            && let Some(s) = self.export.summary().cloned()
         {
             eprintln!("dentcraft: export to {}: {}", s.dir.display(), s.line());
             if s.files == 0 && !self.case.units.is_empty() && self.screenshot.is_some() {
@@ -3254,6 +3385,7 @@ impl DentCraftApp {
             || self.anatomy.busy()
             || self.contacts.busy()
             || self.color_maps.busy()
+            || self.connectors.busy()
             || self.pending_finish.is_some()
             || self.pending_export.is_some()
             || self.export.busy()
