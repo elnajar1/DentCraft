@@ -123,6 +123,19 @@ pub struct Scan {
     pub file: PathBuf,
 }
 
+/// An export the user accepted despite a failing quality check, kept in the case as a record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QualityOverride {
+    pub tooth: Fdi,
+    /// The check's snake_case key, e.g. `min_thickness`.
+    pub check: String,
+    pub measured: f64,
+    /// The message the user was shown when accepting.
+    pub message: String,
+    /// When the override was accepted, in seconds since the Unix epoch.
+    pub time_unix_s: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Case {
     pub name: String,
@@ -139,6 +152,9 @@ pub struct Case {
     /// The user's design decisions (file version 2 and later).
     #[serde(default, skip_serializing_if = "Design::is_empty")]
     pub design: Design,
+    /// Failing quality checks the user accepted when exporting anyway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality_overrides: Vec<QualityOverride>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -165,6 +181,7 @@ impl Case {
             scans: Vec::new(),
             material: Material::default(),
             design: Design::default(),
+            quality_overrides: Vec::new(),
         }
     }
 
@@ -520,6 +537,30 @@ mod tests {
         assert!(case.design.is_empty());
         // An empty design is left out of the file.
         assert!(!Case::new("x").to_json().contains("design"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn quality_overrides_round_trip_and_old_files_load() {
+        let mut case = Case::new("ovr");
+        case.quality_overrides.push(QualityOverride {
+            tooth: Fdi::new(14).unwrap(),
+            check: "min_thickness".into(),
+            measured: 0.42,
+            message: "Thin wall".into(),
+            time_unix_s: 1_700_000_000,
+        });
+        let path = temp_file("ovr");
+        case.save(&path).unwrap();
+        assert_eq!(Case::load(&path).unwrap(), case);
+        // No overrides: the field is left out of the file.
+        assert!(!Case::new("x").to_json().contains("quality_overrides"));
+        std::fs::write(
+            &path,
+            r#"{"format":"dentcraft-case","version":2,"case":{"name":"old"}}"#,
+        )
+        .unwrap();
+        assert!(Case::load(&path).unwrap().quality_overrides.is_empty());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

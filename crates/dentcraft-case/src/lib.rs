@@ -6,7 +6,10 @@ mod material;
 mod report;
 mod tooth;
 
-pub use case::{Case, CaseFileError, CaseIssue, Connector, RestorationKind, Scan, ScanRole, Unit};
+pub use case::{
+    Case, CaseFileError, CaseIssue, Connector, QualityOverride, RestorationKind, Scan, ScanRole,
+    Unit,
+};
 pub use design::{
     AnatomyDesign, ContactDesign, Design, InnerSurfaceOverrides, JawFrame, ToothDesign,
 };

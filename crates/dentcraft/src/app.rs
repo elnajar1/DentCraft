@@ -1729,7 +1729,15 @@ impl DentCraftApp {
         }
         match choice {
             Some(true) if !blocked => {
-                self.confirm_export = None;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                if let Some(failures) = self.confirm_export.take() {
+                    // The case differs from the saved copy now, so it counts as changed.
+                    self.case
+                        .quality_overrides
+                        .extend(override_entries(&failures, now));
+                }
                 let plan = self.export_plan();
                 self.pick_and_start_export(&plan);
             }
@@ -3768,9 +3776,66 @@ impl eframe::App for DentCraftApp {
     }
 }
 
+/// One record per failing check of each tooth, for the export the user accepted anyway.
+fn override_entries(
+    failures: &[(
+        Fdi,
+        dentcraft_case::RestorationKind,
+        dentcraft_design::QualityReport,
+    )],
+    now: u64,
+) -> Vec<dentcraft_case::QualityOverride> {
+    let mut out = Vec::new();
+    for (tooth, _, report) in failures {
+        for check in &report.checks {
+            if check.status >= dentcraft_design::CheckStatus::Fail {
+                out.push(dentcraft_case::QualityOverride {
+                    tooth: *tooth,
+                    check: check.kind.key().to_owned(),
+                    measured: check.measured,
+                    message: check.detail.clone(),
+                    time_unix_s: now,
+                });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepting_an_override_records_each_failing_check() {
+        use dentcraft_design::{CheckKind, CheckStatus, QualityCheck, QualityReport};
+        let check = |kind, status, measured| QualityCheck {
+            kind,
+            status,
+            measured,
+            limit: 0.5,
+            unit: "mm".into(),
+            detail: format!("{measured}"),
+        };
+        let tooth = Fdi::new(14).unwrap();
+        let report = QualityReport {
+            checks: vec![
+                check(CheckKind::Watertight, CheckStatus::Pass, 0.0),
+                check(CheckKind::MinThickness, CheckStatus::Fail, 0.3),
+                check(CheckKind::MarginFit, CheckStatus::Warn, 0.04),
+            ],
+        };
+        let got = override_entries(
+            &[(tooth, dentcraft_case::RestorationKind::Crown, report)],
+            7,
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].tooth, tooth);
+        assert_eq!(got[0].check, "min_thickness");
+        assert_eq!(got[0].measured, 0.3);
+        assert_eq!(got[0].message, "0.3");
+        assert_eq!(got[0].time_unix_s, 7);
+    }
 
     #[test]
     fn step_errors_are_reported_once_each() {

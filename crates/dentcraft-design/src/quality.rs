@@ -61,6 +61,18 @@ pub enum CheckKind {
 }
 
 impl CheckKind {
+    /// The snake_case key this check has in saved files (the same as its serde name).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Watertight => "watertight",
+            Self::SingleComponent => "single_component",
+            Self::SelfIntersections => "self_intersections",
+            Self::MinThickness => "min_thickness",
+            Self::ConnectorArea => "connector_area",
+            Self::MarginFit => "margin_fit",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Watertight => "Watertight",
