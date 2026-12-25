@@ -6,6 +6,13 @@
 
 ## App bar
 
+file-menu = File
+file-menu-tip = Case file and design report actions
+file-new = New case
+file-open = Open case…
+file-save = Save
+file-import = Import scans…
+file-save-report = Save design report…
 language-tip = Interface language
 help-menu = Help
 help-menu-tip = About DentCraft and updates
@@ -99,7 +106,9 @@ issue-missing-jaw-scan =
 
 ## Material
 
-material-zirconia = Zirconia (monolithic)
+material-zirconia = Zirconia 3Y (monolithic)
+material-zirconia-4y = Zirconia 4Y (monolithic)
+material-zirconia-5y = Zirconia 5Y (monolithic)
 material-lithium-disilicate = Lithium disilicate
 material-printed-resin = Printed resin (permanent)
 material-pmma = PMMA (provisional)
@@ -137,3 +146,13 @@ margin-close = Close margin
 margin-close-tip = Close the loop and store the traced margin (Enter)
 margin-undo-point = Undo point
 margin-undo-point-tip = Remove the last point (Ctrl+Z)
+
+## Errors and next actions
+# Each says what happened and what to do next.
+
+error-no-margin-there = No margin line was found at that spot. Click closer to the finish line, or trace it by hand.
+error-scan-unloaded = The scan is no longer in the scene. Import it again, then retry.
+error-no-jaw-orient = There is no jaw scan to orient. Import an upper or lower jaw scan, then retry.
+error-no-preparation = The preparation could not be found inside the margin. Check that the margin encloses the prepared tooth, or redraw it.
+error-no-jaw-tooth = No jaw scan covers this tooth. Import the matching jaw scan, or set its role in Case setup.
+error-scan-unusable = This scan could not be used ({ $reason }). Re-import it or try another scan.

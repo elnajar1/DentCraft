@@ -5,6 +5,13 @@
 
 ## App bar
 
+file-menu = Archivo
+file-menu-tip = Acciones de archivo del caso e informe de diseño
+file-new = Nuevo caso
+file-open = Abrir caso…
+file-save = Guardar
+file-import = Importar escaneos…
+file-save-report = Guardar informe de diseño…
 language-tip = Idioma de la interfaz
 help-menu = Ayuda
 help-menu-tip = Acerca de DentCraft y actualizaciones
@@ -97,7 +104,9 @@ issue-missing-jaw-scan =
 
 ## Material
 
-material-zirconia = Zirconio monolítico
+material-zirconia = Zirconio 3Y monolítico
+material-zirconia-4y = Zirconio 4Y monolítico
+material-zirconia-5y = Zirconio 5Y monolítico
 material-lithium-disilicate = Disilicato de litio
 material-printed-resin = Resina impresa (permanente)
 material-pmma = PMMA (provisional)

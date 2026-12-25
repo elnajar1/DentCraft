@@ -1,7 +1,8 @@
-//! Insertion axes, undercut maps and crown intaglio surfaces. Geometry uses `f64`,
-//! distances are millimetres, and angles in the public API are degrees.
+//! Insertion axes, undercut maps, crown intaglio surfaces and bridge connector checks. Geometry
+//! uses `f64`, distances are millimetres, and angles in the public API are degrees.
 
 pub mod axis;
+pub mod connector;
 pub mod crown;
 pub mod error;
 pub mod inner;
@@ -22,6 +23,13 @@ pub use axis::{
     best_insertion_axis_with_margin, best_insertion_axis_with_margin_and_params,
     best_insertion_axis_with_params, undercut_map, undercut_map_with_params,
 };
+pub use connector::{
+    CONNECTOR_MARGINAL_FACTOR, ConnectorCheck, ConnectorMeasureParams, ConnectorMeasurement,
+    ConnectorSlice, ConnectorStatus, check_connector_area, check_connector_area_with_params,
+    check_units_connector_area, check_units_connector_area_with_params, classify_connector_area,
+    measure_connector_area, measure_connector_area_with_params, measure_units_connector_area,
+    measure_units_connector_area_with_params, meshes_touch,
+};
 pub use contacts::{
     AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, adapt_to_neighbours, signed_distance_map,
 };
@@ -35,7 +43,7 @@ pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
 pub use quality::{
     CERVICAL_RAMP_MM, CheckKind, CheckStatus, DEFAULT_MIN_CONNECTOR_AREA_MM2,
     DEFAULT_MIN_THICKNESS_MM, MARGIN_FIT_FAIL_MM, MARGIN_FIT_PASS_MM, QualityCheck, QualityInput,
-    QualityReport, check_connector_area, check_margin_fit, check_min_thickness, check_restoration,
+    QualityReport, check_margin_fit, check_min_thickness, check_restoration,
     check_self_intersections, check_single_component, check_watertight, crown_margin_points,
 };
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
