@@ -347,9 +347,9 @@ fn outline_centroid(
 /// Axial shifts (mm) of the radial certificate pole that `build_crown` tries inside a crown
 /// of cervical-to-occlusal `height` before it unfolds vertices.
 fn pole_shifts(height: f64) -> impl Iterator<Item = f64> {
-    [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+    [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]
         .into_iter()
-        .filter(move |&dz| dz < height * 0.5)
+        .filter(move |&dz| dz < height * 0.6)
 }
 
 fn frame(axis: DVec3, hint: DVec3) -> Result<(DVec3, DVec3, DVec3), DesignError> {
@@ -1353,7 +1353,7 @@ pub fn build_crown(
             let mut best_locks = band_locks.clone();
             let mut best_polar = polar;
             let mut best_bad = count_bad_radial(&outer, polar);
-            for &span_factor in &[2.0, 3.0, 4.0, 6.0, 8.0] {
+            for &span_factor in &[2.0, 3.0, 4.0, 6.0] {
                 let candidate_locks = if span_factor == 2.0 {
                     band_locks.clone()
                 } else {
@@ -3308,6 +3308,16 @@ mod tests {
         );
         let cw_square: Vec<DVec3> = valid_square.iter().copied().rev().collect();
         assert!(offset_margin(&cw_square, polar, 0.08).is_err());
+    }
+
+    #[test]
+    fn pole_search_reaches_four_mm_into_a_tall_crown() {
+        // An 8 mm crown may only certify about a pole 3.5 or 4 mm up its cavity; the search
+        // must still try those before it unfolds vertices.
+        let tall: Vec<f64> = pole_shifts(8.0).collect();
+        assert_eq!(tall, [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]);
+        // The pole stays below 0.6 of a low crown's height.
+        assert!(pole_shifts(5.0).all(|dz| dz < 3.0));
     }
 
     #[test]
