@@ -344,6 +344,14 @@ fn outline_centroid(
     Some(x * cx + y * cy + z * cz)
 }
 
+/// Axial shifts (mm) of the radial certificate pole that `build_crown` tries inside a crown
+/// of cervical-to-occlusal `height` before it unfolds vertices.
+fn pole_shifts(height: f64) -> impl Iterator<Item = f64> {
+    [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+        .into_iter()
+        .filter(move |&dz| dz < height * 0.5)
+}
+
 fn frame(axis: DVec3, hint: DVec3) -> Result<(DVec3, DVec3, DVec3), DesignError> {
     let z = unit_axis(axis)?;
     let hint = unit_axis(hint)?;
@@ -1360,10 +1368,7 @@ pub fn build_crown(
                         span_factor,
                     )
                 };
-                for &dz in &[0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0] {
-                    if dz >= height * 0.5 {
-                        continue;
-                    }
+                for dz in pole_shifts(height) {
                     let cand_polar = Polar {
                         origin: base_origin + pz * dz,
                         ..polar
