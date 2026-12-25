@@ -28,12 +28,18 @@ pub struct ThicknessMeasurement {
     pub thickness: f64,
     /// Local required minimum thickness in millimetres from [`CrownParams::required_thickness`].
     pub required: f64,
+    /// Measured on the cervical stitch (closing ledge) joining the inner margin to the outer cap.
+    /// The ledge meets the inner surface at zero distance by construction, so, as in
+    /// [`crate::CrownReport::min_thickness`], it carries no below-minimum verdict.
+    pub ledge: bool,
 }
 
 impl ThicknessMeasurement {
-    /// Whether `thickness` falls below `required` beyond the builder's 1 µm tolerance.
+    /// Whether `thickness` falls below `required` beyond the builder's 1 µm tolerance. Always
+    /// `false` on the closing ledge (see [`Self::ledge`]).
     pub fn is_below_required(self) -> bool {
-        self.thickness.is_finite()
+        !self.ledge
+            && self.thickness.is_finite()
             && self.required.is_finite()
             && self.thickness < self.required - THICKNESS_TOLERANCE_MM
     }
@@ -258,11 +264,13 @@ impl CrownThicknessQuery {
                             ThicknessMeasurement {
                                 thickness: outer_hit.distance,
                                 required,
+                                ledge: false,
                             }
                         } else {
                             ThicknessMeasurement {
                                 thickness: f64::NAN,
                                 required: params.min_wall,
+                                ledge: false,
                             }
                         }
                     })
@@ -272,6 +280,7 @@ impl CrownThicknessQuery {
                     ThicknessMeasurement {
                         thickness: f64::NAN,
                         required: params.min_wall,
+                        ledge: false,
                     };
                     cap.offset
                 ]
@@ -290,11 +299,13 @@ impl CrownThicknessQuery {
                         ThicknessMeasurement {
                             thickness: sample.thickness,
                             required,
+                            ledge: false,
                         }
                     } else {
                         ThicknessMeasurement {
                             thickness: f64::NAN,
                             required: params.min_wall,
+                            ledge: false,
                         }
                     }
                 })
@@ -318,11 +329,13 @@ impl CrownThicknessQuery {
                         ThicknessMeasurement {
                             thickness: sample.thickness,
                             required,
+                            ledge: false,
                         }
                     } else {
                         ThicknessMeasurement {
                             thickness: f64::NAN,
                             required: params.min_wall,
+                            ledge: false,
                         }
                     }
                 })
@@ -372,11 +385,13 @@ impl CrownThicknessQuery {
                 return Some(ThicknessMeasurement {
                     thickness: outer_hit.distance,
                     required,
+                    ledge: false,
                 });
             }
             let sample =
                 signed_wall_thickness_at(hit.point, &inner.mesh, &self.inner_bvh, self.axis)?;
-            let normal = if tri.iter().all(|&v| (v as usize) >= cap.offset) {
+            let outer_face = tri.iter().all(|&v| (v as usize) >= cap.offset);
+            let normal = if outer_face {
                 let n = tri.map(|v| cap.outer_normals[v as usize - cap.offset]);
                 (n[0] * hit.barycentric.x + n[1] * hit.barycentric.y + n[2] * hit.barycentric.z)
                     .try_normalize()
@@ -388,6 +403,8 @@ impl CrownThicknessQuery {
             Some(ThicknessMeasurement {
                 thickness: sample.thickness,
                 required,
+                // Mixed inner/outer indices: a cervical stitch triangle of the closing ledge.
+                ledge: !outer_face,
             })
         } else {
             let sample = signed_wall_thickness_at(hit.point, &inner.mesh, &self.inner_bvh, None)?;
@@ -400,6 +417,7 @@ impl CrownThicknessQuery {
             Some(ThicknessMeasurement {
                 thickness: sample.thickness,
                 required,
+                ledge: false,
             })
         }
     }
@@ -1064,5 +1082,79 @@ mod tests {
             m.is_below_required(),
             "0.60 mm occlusal should be flagged below 0.70 mm min"
         );
+    }
+
+    #[test]
+    fn closing_ledge_surface_points_carry_no_below_required_verdict() {
+        let die = prepared_tooth(&ToothParams {
+            segments: 96,
+            wall_steps: 20,
+            ..Default::default()
+        })
+        .unwrap();
+        let inner = inner_surface(
+            &die.mesh,
+            &die.region,
+            &die.margin,
+            die.axis,
+            &InnerSurfaceParams {
+                grid_step: 0.08,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (template, cervical) = crown_template(4.0, 5.5, 48, 16).unwrap();
+        // 3Y zirconia: 0.7 mm occlusal, 0.5 mm wall, 0.08 mm margin ledge.
+        let params = CrownParams::new(0.7, 0.5);
+        let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        let crown = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
+        let query = CrownThicknessQuery::new(&crown, &inner).unwrap();
+        let offset = inner.mesh.positions.len() as u32;
+        let at_centroid = |i: usize| {
+            let t = crown.mesh.triangles[i];
+            let point = t
+                .iter()
+                .map(|&v| crown.mesh.positions[v as usize])
+                .sum::<DVec3>()
+                / 3.0;
+            let hit = RayHit {
+                triangle: i as u32,
+                t: 0.0,
+                point,
+                barycentric: DVec3::splat(1.0 / 3.0),
+            };
+            query
+                .measure_surface_point(&crown, &inner, &params, &hit)
+                .unwrap()
+        };
+        let mut thin_ledge = 0;
+        let mut ledge_count = 0;
+        for (i, t) in crown.mesh.triangles.iter().enumerate() {
+            let outer = t.iter().filter(|&&v| v >= offset).count();
+            if outer == 0 || outer == 3 {
+                continue;
+            }
+            ledge_count += 1;
+            let m = at_centroid(i);
+            if m.thickness < m.required - THICKNESS_TOLERANCE_MM {
+                thin_ledge += 1;
+            }
+            assert!(
+                !m.is_below_required(),
+                "ledge triangle {i} flagged below required: {m:?}"
+            );
+        }
+        assert!(ledge_count > 0, "built crown has no stitch triangles");
+        // The ledge really is thinner than the cervical requirement, so the rule is exercised.
+        assert!(
+            thin_ledge > 0,
+            "no ledge centroid thinner than its requirement"
+        );
+        // Outer cap faces of the valid crown keep their verdict and are not below it.
+        for (i, t) in crown.mesh.triangles.iter().enumerate() {
+            if t.iter().all(|&v| v >= offset) {
+                assert!(!at_centroid(i).is_below_required(), "outer face {i}");
+            }
+        }
     }
 }

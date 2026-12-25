@@ -291,15 +291,36 @@ pub struct HoverReadout {
     pub required_mm: f64,
     /// Upper bound of the thickness colour scale, in millimetres.
     pub scale_max_mm: f64,
+    /// The hovered point lies on the crown's closing ledge, which meets the inner surface at zero
+    /// distance by construction: its value is shown without a below-minimum verdict.
+    pub ledge: bool,
 }
 
 impl HoverReadout {
     /// Whether this readout falls below the local required thickness beyond the 1 µm tolerance.
     pub fn below_min(&self) -> bool {
         self.kind == ColorMapKind::Thickness
+            && !self.ledge
             && self
                 .value_mm
                 .is_some_and(|v| v < sanitized_min_wall(self.required_mm) - THICKNESS_TOLERANCE_MM)
+    }
+
+    /// Colour of the pill's swatch.
+    fn swatch_color(&self) -> [f32; 4] {
+        match (self.kind, self.value_mm) {
+            (ColorMapKind::Thickness, Some(v)) => {
+                // The closing ledge has no verdict, so it never takes the below-minimum red band.
+                let v = if self.ledge {
+                    v.max(sanitized_min_wall(self.required_mm))
+                } else {
+                    v
+                };
+                thickness_color_against(v, self.required_mm, self.scale_max_mm)
+            }
+            (_, Some(v)) => color_for(self.kind, v, self.required_mm),
+            (_, None) => UNMAPPED_COLOR,
+        }
     }
 
     /// Short text for the floating pill next to the pointer.
@@ -749,7 +770,7 @@ impl ColorMaps {
             }
             let default_scale =
                 thickness_scale_max_mm(outcome.key.min_wall_mm, outcome.key.min_occlusal_mm);
-            let (value_mm, required_mm, scale_max_mm) = match &outcome.reference {
+            let (value_mm, required_mm, scale_max_mm, ledge) = match &outcome.reference {
                 HoverReference::Thickness(t) => match t.query.measure_surface_point(
                     &outcome.key.crown,
                     &t.inner,
@@ -760,8 +781,9 @@ impl ColorMaps {
                         m.thickness.is_finite().then_some(m.thickness),
                         m.required,
                         t.scale_max_mm,
+                        m.ledge,
                     ),
-                    None => (None, t.params.min_wall, t.scale_max_mm),
+                    None => (None, t.params.min_wall, t.scale_max_mm, false),
                 },
                 HoverReference::SignedSurfaces(surfaces) => {
                     let mut nearest = f64::NAN;
@@ -775,9 +797,10 @@ impl ColorMaps {
                         nearest.is_finite().then_some(nearest),
                         outcome.key.min_wall_mm,
                         default_scale,
+                        false,
                     )
                 }
-                HoverReference::None => (None, outcome.key.min_wall_mm, default_scale),
+                HoverReference::None => (None, outcome.key.min_wall_mm, default_scale, false),
             };
             best = Some((
                 t_dist,
@@ -788,6 +811,7 @@ impl ColorMaps {
                     value_mm,
                     required_mm,
                     scale_max_mm,
+                    ledge,
                 },
             ));
         }
@@ -1018,15 +1042,7 @@ pub fn paint_hover_readout(ui: &Ui, viewport: Rect, readout: &HoverReadout, mult
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
-    let dot_color = match (readout.kind, readout.value_mm) {
-        (ColorMapKind::Thickness, Some(v)) => rgba_to_color32(thickness_color_against(
-            v,
-            readout.required_mm,
-            readout.scale_max_mm,
-        )),
-        (_, Some(v)) => rgba_to_color32(color_for(readout.kind, v, readout.required_mm)),
-        (_, None) => rgba_to_color32(UNMAPPED_COLOR),
-    };
+    let dot_color = rgba_to_color32(readout.swatch_color());
     let dot_center = pos2(pill.left() + pad_x + swatch * 0.5, pill.center().y);
     painter.circle_filled(dot_center, swatch * 0.5, dot_color);
     painter.circle_stroke(dot_center, swatch * 0.5, Stroke::new(1.0, p.border));
@@ -1813,6 +1829,107 @@ mod tests {
             )
             .unwrap();
         assert!(!wall_hover.below_min());
+    }
+
+    #[test]
+    fn hovering_the_closing_ledge_of_a_valid_crown_is_not_below_min() {
+        use dentcraft_design::synthetic::{ToothParams, crown_template, prepared_tooth};
+        use dentcraft_design::{InnerSurfaceParams, auto_placement, build_crown, inner_surface};
+
+        let tooth = fdi(36);
+        let die = prepared_tooth(&ToothParams {
+            segments: 96,
+            wall_steps: 20,
+            ..Default::default()
+        })
+        .unwrap();
+        let inner = Arc::new(
+            inner_surface(
+                &die.mesh,
+                &die.region,
+                &die.margin,
+                die.axis,
+                &InnerSurfaceParams {
+                    grid_step: 0.08,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let (template, cervical) = crown_template(4.0, 5.5, 48, 16).unwrap();
+        // 3Y zirconia: 0.5 mm wall, 0.7 mm occlusal, 0.08 mm cervical ramp.
+        let params = CrownParams::new(0.7, 0.5);
+        let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        let crown =
+            Arc::new(build_crown(&inner, &template, &cervical, placement, &params).unwrap());
+        let offset = inner.mesh.positions.len() as u32;
+        let ledge: Vec<[u32; 3]> = crown
+            .mesh
+            .triangles
+            .iter()
+            .copied()
+            .filter(|t| {
+                let outer = t.iter().filter(|&&v| v >= offset).count();
+                outer > 0 && outer < 3
+            })
+            .collect();
+        assert!(!ledge.is_empty());
+        let out = compute_tooth_map(ToothJob {
+            key: ToothKey {
+                kind: ColorMapKind::Thickness,
+                tooth,
+                crown: crown.clone(),
+                inner: Some(inner.clone()),
+                min_wall_mm: params.min_wall,
+                min_occlusal_mm: params.min_occlusal,
+                jaw: None,
+                antagonist: None,
+                mesial: DVec3::X,
+                margin: die.margin,
+                axis: die.axis,
+            },
+            jaw: None,
+            antagonist: None,
+            prep_region: vec![],
+        })
+        .unwrap();
+        let mut maps = ColorMaps::new(None);
+        install_outcome(&mut maps, out);
+
+        // Hover every ledge triangle at its centroid, from just outside along its face normal.
+        let mut thin = 0;
+        for t in &ledge {
+            let [a, b, c] = t.map(|v| crown.mesh.positions[v as usize]);
+            let centroid = (a + b + c) / 3.0;
+            let Some(n) = (b - a).cross(c - a).try_normalize() else {
+                continue;
+            };
+            let readout = maps
+                .hover_readout(pos2(40.0, 40.0), (centroid + n * 0.01, -n), None, |_| true)
+                .unwrap();
+            let v = readout.value_mm.unwrap();
+            if v < 0.08 - THICKNESS_TOLERANCE_MM {
+                thin += 1;
+            }
+            assert!(
+                !readout.below_min(),
+                "ledge hover flagged: {}",
+                readout.pill_text(false)
+            );
+            assert!(!readout.pill_text(false).contains("min"));
+            // The swatch stays off the red band too, down to the margin itself (0 mm).
+            for value in [v, 0.0, -1e-9] {
+                let at = HoverReadout {
+                    value_mm: Some(value),
+                    ..readout
+                };
+                let meets =
+                    thickness_color_against(at.required_mm, at.required_mm, at.scale_max_mm);
+                assert_eq!(at.swatch_color(), meets, "ledge swatch at {value} mm");
+            }
+        }
+        // The ledge reads thinner than the 0.08 mm margin requirement, so the rule is exercised.
+        assert!(thin > 0, "no ledge hover read below 0.08 mm");
     }
 
     #[test]
