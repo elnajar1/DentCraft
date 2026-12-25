@@ -101,6 +101,18 @@ pub struct RadialRepair {
     pub largest_move: f64,
 }
 
+impl RadialRepair {
+    /// The note to show the user when the repair moved the tooth's surface noticeably.
+    pub fn note(&self) -> Option<String> {
+        (self.largest_move >= 0.01).then(|| {
+            format!(
+                "Library crown smoothed locally (up to {:.2} mm) to remove overhang.",
+                self.largest_move
+            )
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {

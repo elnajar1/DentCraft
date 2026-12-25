@@ -350,21 +350,12 @@ fn mesial_of(p: CrownPlacement, tooth: Fdi) -> DVec3 {
     ((p.mesial - z * p.mesial.dot(z)) * template_sign(tooth)).normalize_or_zero()
 }
 
-fn repair_note(repair: RadialRepair) -> Option<String> {
-    (repair.largest_move >= 0.01).then(|| {
-        format!(
-            "Library crown smoothed locally (up to {:.2} mm) to remove overhang.",
-            repair.largest_move
-        )
-    })
-}
-
 fn run(key: Key, stamp: Stamp, source: &LibrarySource) -> Result<Outcome, String> {
     let params = shape_params(&key.anatomy);
     let (built, mesial, note, used_library) = if source.serves(key.tooth) {
         let attempt = template_for(source, key.tooth, &params).and_then(|(template, repair)| {
             let (built, mesial, fit_note) = fit(&key, &template, true).map_err(describe)?;
-            let note = match (fit_note, repair_note(repair)) {
+            let note = match (fit_note, repair.note()) {
                 (Some(a), Some(b)) => Some(format!("{a} {b}")),
                 (a, b) => a.or(b),
             };
