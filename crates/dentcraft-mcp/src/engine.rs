@@ -6,13 +6,13 @@
 
 use std::path::{Path, PathBuf};
 
-use dentcraft_anatomy::{CrownParams as ShapeParams, ToothLibrary, crown};
+use dentcraft_anatomy::{CrownParams as ShapeParams, CrownTemplate, ToothLibrary, crown};
 use dentcraft_case::{
     AnatomyDesign, Arch, Case, Connector, Fdi, InnerSurfaceOverrides, Material, RestorationKind,
     Scan, ScanRole, ToothType, Unit,
 };
 use dentcraft_design::{
-    AdaptParams, Crown, CrownParams as BuildParams, CrownPlacement, InnerSurface,
+    AdaptParams, Crown, CrownParams as BuildParams, CrownPlacement, DesignError, InnerSurface,
     InnerSurfaceParams, Margin, adapt_to_neighbours, auto_placement, average_normal,
     best_insertion_axis_with_margin, build_crown, inner_surface, jaw_frame, occlusal_direction,
     original_size_placement,
@@ -1352,6 +1352,84 @@ fn adjust_placement(p: CrownPlacement, tooth: Fdi, a: &AnatomyDesign) -> CrownPl
     }
 }
 
+struct FitContext<'a> {
+    tooth: Fdi,
+    inner: &'a InnerSurface,
+    anatomy: &'a AnatomyDesign,
+    crown_params: &'a BuildParams,
+    jaw_forward: Option<DVec3>,
+}
+
+fn fit_template(
+    ctx: &FitContext<'_>,
+    template: &CrownTemplate,
+    preserve_dimensions: bool,
+    notes: &mut Vec<String>,
+) -> Result<Crown, DesignError> {
+    let hint = ctx
+        .jaw_forward
+        .and_then(|f| template_x_hint(ctx.tooth, ctx.inner.axis, f));
+    let base = auto_placement(
+        ctx.inner,
+        &template.mesh,
+        &template.cervical,
+        ctx.inner.axis,
+        hint,
+    );
+    let placement = if preserve_dimensions {
+        original_size_placement(
+            ctx.inner,
+            &template.mesh,
+            &template.cervical,
+            ctx.inner.axis,
+            hint,
+            ctx.crown_params.min_occlusal,
+        )
+    } else {
+        base
+    };
+    let relief = if preserve_dimensions {
+        base.origin - placement.origin
+    } else {
+        DVec3::ZERO
+    };
+    let placement = adjust_placement(placement, ctx.tooth, ctx.anatomy);
+    let mut built = build_crown(
+        ctx.inner,
+        &template.mesh,
+        &template.cervical,
+        placement,
+        ctx.crown_params,
+    );
+    let mut lift = 0.0;
+    if preserve_dimensions && relief.dot(ctx.inner.axis) > 0.0 {
+        for fraction in [0.25, 0.5, 0.75, 1.0] {
+            if !matches!(
+                built,
+                Err(DesignError::CrownIntersection | DesignError::CrownThickness { .. })
+            ) {
+                break;
+            }
+            let mut candidate = placement;
+            candidate.origin += relief * fraction;
+            lift = relief.length() * fraction;
+            built = build_crown(
+                ctx.inner,
+                &template.mesh,
+                &template.cervical,
+                candidate,
+                ctx.crown_params,
+            );
+        }
+    }
+    if lift > 0.01 {
+        notes.push(format!(
+            "Library dimensions retained; raised {lift:.2} mm to avoid a cervical fold."
+        ));
+    }
+    built
+}
+
 fn build_tooth_crown(
     tooth: Fdi,
     inner: &InnerSurface,
@@ -1368,38 +1446,24 @@ fn build_tooth_crown(
         wear: anatomy.wear,
         cusp_height: anatomy.cusp_height,
     };
-    let hint = jaw_forward.and_then(|f| template_x_hint(tooth, inner.axis, f));
+    let ctx = FitContext {
+        tooth,
+        inner,
+        anatomy,
+        crown_params,
+        jaw_forward,
+    };
 
     if let Some(lib) = library {
         match lib.crown(tooth, &shape) {
-            Ok(Some(template)) => {
-                let placement = adjust_placement(
-                    original_size_placement(
-                        inner,
-                        &template.mesh,
-                        &template.cervical,
-                        inner.axis,
-                        hint,
-                        crown_params.min_occlusal,
-                    ),
-                    tooth,
-                    anatomy,
-                );
-                match build_crown(
-                    inner,
-                    &template.mesh,
-                    &template.cervical,
-                    placement,
-                    crown_params,
-                ) {
-                    Ok(c) => return Ok((c, "library")),
-                    Err(e) => {
-                        notes.push(format!(
-                            "User library tooth {tooth} failed to fit ({e}); fell back to parametric library."
-                        ));
-                    }
+            Ok(Some(template)) => match fit_template(&ctx, &template, true, notes) {
+                Ok(c) => return Ok((c, "library")),
+                Err(e) => {
+                    notes.push(format!(
+                        "User library tooth {tooth} failed to fit ({e}); fell back to parametric library."
+                    ));
                 }
-            }
+            },
             Ok(None) => {
                 notes.push(format!(
                     "Tooth {tooth} not present in user library; used parametric library."
@@ -1414,19 +1478,8 @@ fn build_tooth_crown(
     }
 
     let template = crown(tooth, &shape);
-    let placement = adjust_placement(
-        auto_placement(inner, &template.mesh, &template.cervical, inner.axis, hint),
-        tooth,
-        anatomy,
-    );
-    let built = build_crown(
-        inner,
-        &template.mesh,
-        &template.cervical,
-        placement,
-        crown_params,
-    )
-    .map_err(|e| format!("crown build failed: {e}"))?;
+    let built = fit_template(&ctx, &template, false, notes)
+        .map_err(|e| format!("crown build failed: {e}"))?;
     Ok((built, "parametric"))
 }
 
