@@ -25,20 +25,7 @@ const DEFAULT_TRANSITION_WIDTH_MM: f64 = 0.5;
 /// Makes a case name safe for file and ZIP folder names: letters and digits (any script), `-` and
 /// `_` stay; runs of anything else become one `_`. An empty result becomes `"case"`.
 pub fn sanitize_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
-        if c.is_alphanumeric() || c == '-' || c == '_' {
-            out.push(c);
-        } else if !out.ends_with('_') {
-            out.push('_');
-        }
-    }
-    let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        "case".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    dentcraft_case::sanitize_case_filename(name)
 }
 
 /// File stem (without extension) for a single restoration unit: `<case>_<FDI>_<kind>`.

@@ -1,8 +1,9 @@
-//! Insertion axes, undercut maps and crown intaglio surfaces. Geometry uses `f64`,
-//! distances are millimetres, and angles in the public API are degrees.
+//! Insertion axes, undercut maps, crown intaglio surfaces and bridge connector checks. Geometry
+//! uses `f64`, distances are millimetres, and angles in the public API are degrees.
 
 pub mod axis;
 pub mod case_export;
+pub mod connector;
 pub mod crown;
 pub mod error;
 pub mod inner;
@@ -23,6 +24,13 @@ pub use axis::{
     best_insertion_axis_with_params, undercut_map, undercut_map_with_params,
 };
 pub use case_export::{MAX_SIMPLIFY_ERROR_MM, SavedCaseBuildOptions, build_saved_case_package};
+pub use connector::{
+    CONNECTOR_MARGINAL_FACTOR, ConnectorCheck, ConnectorMeasureParams, ConnectorMeasurement,
+    ConnectorSlice, ConnectorStatus, check_connector_area, check_connector_area_with_params,
+    check_units_connector_area, check_units_connector_area_with_params, classify_connector_area,
+    measure_connector_area, measure_connector_area_with_params, measure_units_connector_area,
+    measure_units_connector_area_with_params, meshes_touch,
+};
 pub use contacts::{
     AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, NEIGHBOUR_BEHIND_EXTREME_MM,
     NEIGHBOUR_BELOW_MARGIN_MM, NEIGHBOUR_BESIDE_CROWN_MM, NEIGHBOUR_BEYOND_EXTREME_MM,

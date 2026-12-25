@@ -14,7 +14,7 @@ use dentcraft_design::{
 };
 use dentcraft_io::{
     ExportCasePackage, ExportParameters, ExportSkippedUnit, ExportUnitMesh, ExportZipOptions,
-    ExportZipReport, rotate_mesh, rotation_to_plus_z, sanitize_name, write_export_zip,
+    ExportZipReport, rotate_mesh, rotation_to_plus_z, write_export_zip,
 };
 use dentcraft_mesh::{DecimateOptions, TriMesh, decimate};
 use eframe::egui;
@@ -26,15 +26,12 @@ pub const MAX_ERROR_MM: f64 = MAX_SIMPLIFY_ERROR_MM;
 /// A case name made safe for a file name: letters and digits (any script), `-` and `_` stay;
 /// runs of anything else become one `_`. An empty result becomes "case".
 pub fn sanitize(name: &str) -> String {
-    sanitize_name(name)
+    dentcraft_case::sanitize_case_filename(name)
 }
 
 /// `<case name>_<FDI>_<kind>.stl`, e.g. "Smith_J_36_crown.stl".
 pub fn file_name(case_name: &str, tooth: Fdi, kind: RestorationKind) -> String {
-    format!(
-        "{}.stl",
-        dentcraft_io::unit_file_stem(case_name, tooth, kind)
-    )
+    dentcraft_case::unit_export_file_name(case_name, tooth, kind)
 }
 
 /// Suggested ZIP file name for a case: `<case name>.zip`.
@@ -268,6 +265,10 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("Cannot open {}: {e}", dir.display()))
 }
 
+/// One unit's export: what was written and the crown it came from (`None` for ZIP entries), or
+/// the error.
+type UnitOutcome = Result<(Written, Option<Arc<Crown>>), String>;
+
 struct ZipOutcome {
     open_case_index: Option<usize>,
     result: Result<ExportZipReport, String>,
@@ -275,7 +276,8 @@ struct ZipOutcome {
 
 enum Message {
     Progress(String),
-    Done(Fdi, Result<Written, String>),
+    /// A written STL and the crown it came from (`None` for ZIP entries).
+    Done(Fdi, UnitOutcome),
     ZipDone(ZipOutcome),
     /// The worker stopped early; these teeth get the error unless they already have a result.
     Crashed(Vec<Fdi>, String),
@@ -353,7 +355,7 @@ pub struct ExportStep {
     pub axis_z: bool,
     rx: Option<Receiver<Message>>,
     progress: Option<String>,
-    results: BTreeMap<Fdi, Result<Written, String>>,
+    results: BTreeMap<Fdi, UnitOutcome>,
     zip_result: Option<ZipOutcome>,
     zip_warnings: Vec<String>,
     zip_error: Option<String>,
@@ -450,7 +452,7 @@ impl ExportStep {
                     Some(a) => write_crown_oriented(&crown, &path, simplify, Some(a)),
                     None => write_crown(&crown, &path, simplify),
                 };
-                let _ = tx.send(Message::Done(tooth, outcome));
+                let _ = tx.send(Message::Done(tooth, outcome.map(|w| (w, Some(crown)))));
             }
         };
         crate::crash::spawn_worker("export", work, move |result| {
@@ -650,11 +652,14 @@ impl ExportStep {
                                 for &tooth in &entry.teeth {
                                     self.results.insert(
                                         tooth,
-                                        Ok(Written {
-                                            path: zip.clone(),
-                                            bytes: entry.stl_bytes as u64,
-                                            triangles: entry.triangles,
-                                        }),
+                                        Ok((
+                                            Written {
+                                                path: zip.clone(),
+                                                bytes: entry.stl_bytes as u64,
+                                                triangles: entry.triangles,
+                                            },
+                                            None,
+                                        )),
                                     );
                                 }
                             }
@@ -689,7 +694,7 @@ impl ExportStep {
                 self.summary = Some(Summary {
                     dir,
                     files: written.clone().count(),
-                    bytes: written.map(|w| w.bytes).sum(),
+                    bytes: written.map(|(w, _)| w.bytes).sum(),
                     failed: self.results.values().filter(|r| r.is_err()).count(),
                     zip: None,
                 });
@@ -706,6 +711,15 @@ impl ExportStep {
     /// The last export's summary, once it has finished.
     pub fn summary(&self) -> Option<&Summary> {
         self.summary.as_ref()
+    }
+
+    /// The last successfully written STL of `tooth`, only when it came from `crown`.
+    pub fn written_for(&self, tooth: Fdi, crown: &Arc<Crown>) -> Option<&Written> {
+        self.results
+            .get(&tooth)
+            .and_then(|r| r.as_ref().ok())
+            .filter(|(_, exported)| exported.as_ref().is_some_and(|e| Arc::ptr_eq(e, crown)))
+            .map(|(w, _)| w)
     }
 
     /// The card for `items`; `anatomy_step(tooth)` is the Anatomy step's index for the tooth.
@@ -726,7 +740,7 @@ impl ExportStep {
                         .map(|c| (c.mesh.triangle_count(), c.report.min_thickness)),
                     result: self.results.get(&i.tooth).map(|r| {
                         r.as_ref()
-                            .map(|w| (w.triangles, w.bytes))
+                            .map(|(w, _)| (w.triangles, w.bytes))
                             .map_err(Clone::clone)
                     }),
                     anatomy_step: anatomy_step(i.tooth),
