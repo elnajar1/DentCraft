@@ -1127,22 +1127,15 @@ fn triangulate(
             mesh.positions.push(frame.lift(p, cell.height));
         }
     }
-    let mut cdt = ConstrainedDelaunayTriangulation::<Vertex>::bulk_load(vertices)
+    let edges = (0..n).map(|i| [i, (i + 1) % n]).collect();
+    let mut conflict = false;
+    let cdt =
+        ConstrainedDelaunayTriangulation::<Vertex>::try_bulk_load_cdt(vertices, edges, |_| {
+            conflict = true
+        })
         .map_err(|_| DesignError::Triangulation)?;
-    let mut handles = vec![None; n];
-    for vertex in cdt.vertices() {
-        let idx = vertex.data().index as usize;
-        if idx < n {
-            handles[idx] = Some(vertex.fix());
-        }
-    }
-    for i in 0..n {
-        let a = handles[i].ok_or(DesignError::Triangulation)?;
-        let b = handles[(i + 1) % n].ok_or(DesignError::Triangulation)?;
-        if !cdt.can_add_constraint(a, b) {
-            return Err(DesignError::Triangulation);
-        }
-        let _ = cdt.add_constraint(a, b);
+    if conflict {
+        return Err(DesignError::Triangulation);
     }
     for face in cdt.inner_faces() {
         let v = face.vertices().map(|v| *v.data());
