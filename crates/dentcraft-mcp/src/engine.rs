@@ -294,10 +294,10 @@ impl Engine {
             // and invalidate cached inner surfaces/crowns built under the previous material.
             for designed in state.teeth.values_mut() {
                 if let Some(ref mut v) = designed.thickness.min_occlusal {
-                    *v = v.clamp(state.case.material.min_occlusal_thickness, 3.0);
+                    *v = clamp_ordered(*v, state.case.material.min_occlusal_thickness, 3.0);
                 }
                 if let Some(ref mut v) = designed.thickness.min_wall {
-                    *v = v.clamp(state.case.material.min_wall_thickness, 3.0);
+                    *v = clamp_ordered(*v, state.case.material.min_wall_thickness, 3.0);
                 }
                 designed.inner_surface = None;
                 designed.crown = None;
@@ -364,6 +364,8 @@ impl Engine {
             }
         };
 
+        // A case file can carry a material minimum above the usual cap; the minimum wins.
+        let max = max.max(min);
         let applied = requested.clamp(min, max);
         let clamped = (applied - requested).abs() > 1e-12;
 
@@ -1242,10 +1244,21 @@ fn resolve_crown_params(material: &Material, overrides: &ThicknessOverrides) -> 
         .unwrap_or(material.min_wall_thickness)
         .max(material.min_wall_thickness);
     let mut params = BuildParams::new(min_occlusal, min_wall);
-    if let Some(margin_t) = overrides.margin_thickness {
-        params.margin_thickness = margin_t.clamp(0.04, min_wall.min(min_occlusal));
-    }
+    // The cervical ledge may not exceed either full thickness. A case file can carry a
+    // material thinner than the default ledge or the 0.04 mm floor, so cap the ledge at the
+    // thinner minimum instead of failing the build (or panicking in `clamp`).
+    let cap = min_wall.min(min_occlusal);
+    let ledge = overrides
+        .margin_thickness
+        .map_or(params.margin_thickness, |t| t.max(0.04));
+    params.margin_thickness = ledge.min(cap);
     params
+}
+
+/// `value` limited to `[lo, hi]`; when `hi < lo` (a material minimum above a fixed cap) the
+/// result is `lo`. Unlike `f64::clamp` it never panics on reversed bounds.
+fn clamp_ordered(value: f64, lo: f64, hi: f64) -> f64 {
+    value.min(hi).max(lo)
 }
 
 /// Returns the jaw frame's occlusal direction for `tooth`: the stored direction on the arch
