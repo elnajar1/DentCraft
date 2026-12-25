@@ -73,6 +73,7 @@ pub enum Command {
     New,
     Open,
     Save,
+    SaveDesignReport,
     Import,
     /// Open the case setup screen: teeth, material and scans.
     CaseSetup,

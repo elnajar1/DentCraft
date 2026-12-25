@@ -5,6 +5,13 @@
 
 ## App bar
 
+file-menu = Archivo
+file-menu-tip = Acciones de archivo del caso e informe de diseño
+file-new = Nuevo caso
+file-open = Abrir caso…
+file-save = Guardar
+file-import = Importar escaneos…
+file-save-report = Guardar informe de diseño…
 language-tip = Idioma de la interfaz
 help-menu = Ayuda
 help-menu-tip = Acerca de DentCraft y actualizaciones

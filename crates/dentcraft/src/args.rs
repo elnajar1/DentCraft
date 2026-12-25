@@ -84,7 +84,7 @@ pub struct Args {
     #[arg(long, value_name = "FDI@X,Y,Z;X,Y,Z", value_parser = parse_margin_points, allow_hyphen_values = true)]
     pub margin_points: Vec<(Fdi, Vec<DVec3>)>,
 
-    /// Design step to open: scans, orient, margin, axis, inner, anatomy, pontic-base, contacts or export.
+    /// Design step to open: scans, orient, margin, axis, inner, anatomy, pontic-base, contacts, connectors or export.
     #[arg(long, value_enum)]
     pub step: Option<StepArg>,
 
@@ -132,6 +132,7 @@ pub enum StepArg {
     Anatomy,
     PonticBase,
     Contacts,
+    Connectors,
     Export,
 }
 
@@ -146,6 +147,7 @@ impl From<StepArg> for StepId {
             StepArg::Anatomy => StepId::Anatomy,
             StepArg::PonticBase => StepId::PonticBase,
             StepArg::Contacts => StepId::Occlusion,
+            StepArg::Connectors => StepId::Connectors,
             StepArg::Export => StepId::Finish,
         }
     }
@@ -470,6 +472,8 @@ mod tests {
     fn step_contacts_opens_the_occlusion_step() {
         let args = Args::try_parse_from(["dentcraft", "--step", "contacts"]).unwrap();
         assert_eq!(args.step.map(StepId::from), Some(StepId::Occlusion));
+        let args = Args::try_parse_from(["dentcraft", "--step", "connectors"]).unwrap();
+        assert_eq!(args.step.map(StepId::from), Some(StepId::Connectors));
     }
 
     #[test]
