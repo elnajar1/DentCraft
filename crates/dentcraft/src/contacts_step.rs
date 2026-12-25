@@ -755,6 +755,18 @@ impl ContactsStep {
             .map(|a| a.crown.clone())
     }
 
+    /// The contact adaptation report of `tooth`, while it was made from `base`, the tooth's
+    /// current contact targets and the loaded scans.
+    pub fn report(
+        &self,
+        case: &Case,
+        objects: &[SceneObject],
+        tooth: Fdi,
+        base: &Arc<Crown>,
+    ) -> Option<ContactReport> {
+        self.current(case, objects, tooth, base).map(|a| a.report)
+    }
+
     fn current(
         &self,
         case: &Case,

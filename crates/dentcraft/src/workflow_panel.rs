@@ -10,6 +10,9 @@ use eframe::egui::{
 use crate::anatomy_step::{AnatomyParam, NUDGE_MM};
 use crate::app::group_thousands;
 use crate::chart::{ON_FILL, kind_color};
+use crate::connectors_step::{
+    ConnectorRowState, ConnectorsCard, RED_SUMMARY_NOTE, status_color, status_label,
+};
 use crate::contacts_step::{
     ContactParam, ContactsCard, MAP_MAX_MM, MAP_MIN_MM, NO_ANTAGONIST, THIN_WARNING, distance_color,
 };
@@ -267,6 +270,8 @@ pub struct WorkflowView<'a> {
     pub anatomy: Option<AnatomyCard>,
     /// The Occlusion & contacts step's card, when that step is active.
     pub contacts: Option<ContactsCard>,
+    /// The Connectors step's card, when that step is active.
+    pub connectors: Option<ConnectorsCard>,
     /// The Finish & export step's card, when that step is active.
     pub export: Option<ExportCard>,
     /// Live stage label when one-click "Design with defaults" is running (`GEd`).
@@ -604,6 +609,12 @@ fn active_card(
         if let Some(a) = contacts_section(ui, card, anatomy_step, p) {
             action = Some(a);
         }
+    } else if let Some(card) = view
+        .connectors
+        .as_ref()
+        .filter(|_| id == StepId::Connectors)
+    {
+        connectors_section(ui, card, p);
     } else if let Some(card) = view.export.as_ref().filter(|_| id == StepId::Finish) {
         if let Some(a) = export_section(ui, card, p) {
             action = Some(a);
@@ -1389,6 +1400,173 @@ fn contacts_section(
     action
 }
 
+/// The Connectors step's card: per-connector cross-section area vs the material minimum with a
+/// green / amber / red indicator. Red warnings stay visible and never block continuing.
+fn connectors_section(ui: &mut Ui, card: &ConnectorsCard, p: &Palette) {
+    egui::Frame::new()
+        .fill(p.panel)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Material minimum")
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(busy) = card.busy {
+                        ui.label(RichText::new(busy).size(SIZE_SMALL).color(p.text_dim));
+                        ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} mm\u{b2}",
+                                widgets::fmt_mm(card.min_area_mm2, 1)
+                            ))
+                            .color(p.text)
+                            .strong(),
+                        );
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(&card.material_name)
+                    .size(SIZE_SMALL)
+                    .color(p.text_dim),
+            );
+            if card.rows.is_empty() {
+                ui.label(
+                    RichText::new("No connectors defined in this case.")
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
+            }
+            for row in &card.rows {
+                let state_color = status_color(row.state, p);
+                let border_color = match row.state {
+                    ConnectorRowState::Measured(
+                        dentcraft_design::ConnectorStatus::BelowMinimum,
+                    )
+                    | ConnectorRowState::Error => p.danger.gamma_multiply(0.55),
+                    ConnectorRowState::Measured(dentcraft_design::ConnectorStatus::Marginal) => {
+                        p.warning.gamma_multiply(0.45)
+                    }
+                    _ => p.border,
+                };
+                egui::Frame::new()
+                    .fill(p.panel_header)
+                    .stroke(Stroke::new(1.0, border_color))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.horizontal(|ui| {
+                            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 4.0, state_color);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Connector {}\u{2013}{}",
+                                    row.connector.a, row.connector.b
+                                ))
+                                .strong()
+                                .color(p.text),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(status_label(row.state))
+                                        .size(SIZE_SMALL)
+                                        .color(state_color)
+                                        .strong(),
+                                );
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Min area").size(SIZE_SMALL).color(p.text_dim));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "(min {} mm\u{b2})",
+                                        widgets::fmt_mm(row.min_area_mm2, 1)
+                                    ))
+                                    .size(SIZE_SMALL)
+                                    .color(p.text_dim),
+                                );
+                                let area_text = match row.area_mm2 {
+                                    Some(area) => {
+                                        format!("{} mm\u{b2}", widgets::fmt_mm(area, 1))
+                                    }
+                                    None => "\u{2013}".to_owned(),
+                                };
+                                ui.label(
+                                    RichText::new(area_text)
+                                        .color(if row.area_mm2.is_some() {
+                                            state_color
+                                        } else {
+                                            p.text_dim
+                                        })
+                                        .strong(),
+                                );
+                            });
+                        });
+                        if let Some(note) = &row.note {
+                            let note_color = match row.state {
+                                ConnectorRowState::Measured(
+                                    dentcraft_design::ConnectorStatus::BelowMinimum,
+                                )
+                                | ConnectorRowState::Error => p.danger,
+                                ConnectorRowState::Measured(
+                                    dentcraft_design::ConnectorStatus::Marginal,
+                                ) => p.warning,
+                                _ => p.text_dim,
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(note).size(SIZE_SMALL).color(note_color),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            }
+            if card.has_below_minimum() {
+                egui::Frame::new()
+                    .fill(p.danger.gamma_multiply(0.08))
+                    .stroke(Stroke::new(1.0, p.danger.gamma_multiply(0.5)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (rect, _) =
+                                ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
+                            paint_icon(
+                                ui.painter(),
+                                Icon::Warning,
+                                Rect::from_center_size(rect.center(), vec2(12.0, 12.0)),
+                                p.danger,
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(RED_SUMMARY_NOTE)
+                                        .size(SIZE_SMALL)
+                                        .color(p.text),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+            }
+            if let Some(error) = &card.error {
+                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+            }
+        });
+}
+
 /// The Finish & export step's card: every unit's crown, the options and the export.
 fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAction> {
     let mut action = None;
@@ -1738,6 +1916,7 @@ mod tests {
                             inner: None,
                             anatomy: None,
                             contacts: None,
+                            connectors: None,
                             export: None,
                             auto_design: None,
                             can_auto_design: false,
@@ -1785,5 +1964,101 @@ mod tests {
         card.busy = None;
         card.error = Some("failed".to_owned());
         assert!(!card.is_clear());
+    }
+
+    #[test]
+    fn red_connector_is_visible_and_never_blocks_next() {
+        let mut case = Case::new("bridge");
+        let t14 = Fdi::new(14).unwrap();
+        let t15 = Fdi::new(15).unwrap();
+        let t16 = Fdi::new(16).unwrap();
+        case.set_unit(t14, dentcraft_case::RestorationKind::Crown);
+        case.set_unit(t15, dentcraft_case::RestorationKind::Pontic);
+        case.set_unit(t16, dentcraft_case::RestorationKind::Crown);
+        let mut session = Session::for_case(&case);
+        while session.current().unwrap().id != StepId::Connectors {
+            session.complete().unwrap();
+        }
+        assert!(blocker(StepId::Connectors, true, true).is_none());
+
+        let card = ConnectorsCard {
+            material_name: case.material.name.clone(),
+            min_area_mm2: case.material.min_connector_area,
+            rows: vec![
+                crate::connectors_step::ConnectorRow {
+                    connector: dentcraft_case::Connector::new(t16, t15),
+                    area_mm2: Some(11.2),
+                    min_area_mm2: case.material.min_connector_area,
+                    state: ConnectorRowState::Measured(dentcraft_design::ConnectorStatus::Ok),
+                    note: None,
+                    min_loops: Vec::new(),
+                },
+                crate::connectors_step::ConnectorRow {
+                    connector: dentcraft_case::Connector::new(t15, t14),
+                    area_mm2: Some(6.4),
+                    min_area_mm2: case.material.min_connector_area,
+                    state: ConnectorRowState::Measured(
+                        dentcraft_design::ConnectorStatus::BelowMinimum,
+                    ),
+                    note: Some(crate::connectors_step::RAISE_CONNECTOR_NOTE.to_owned()),
+                    min_loops: Vec::new(),
+                },
+            ],
+            busy: None,
+            error: None,
+        };
+        assert!(card.has_below_minimum());
+
+        let viewport = Rect::from_min_size(egui::pos2(0.0, 32.0), vec2(960.0, 546.0));
+        let panel = wizard_rect(viewport);
+        let next_pos = panel.right_bottom() - vec2(35.0, 29.0);
+        let ctx = egui::Context::default();
+        let mut action = None;
+        for events in [
+            vec![egui::Event::PointerMoved(next_pos)],
+            vec![egui::Event::PointerButton {
+                pos: next_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: next_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    action = action.or(WorkflowView {
+                        session: &session,
+                        case: &case,
+                        has_jaw_scan: true,
+                        error: None,
+                        tooth: None,
+                        margin: None,
+                        needs_trace: &[],
+                        orient: None,
+                        axis: None,
+                        inner: None,
+                        anatomy: None,
+                        contacts: None,
+                        connectors: Some(card.clone()),
+                        export: None,
+                        auto_design: None,
+                        can_auto_design: false,
+                    }
+                    .show(ui, viewport));
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert_eq!(action, Some(StepAction::Next));
     }
 }
