@@ -201,6 +201,19 @@ pub fn write_case_zip(
         .map_err(|e| format!("ZIP export failed: {e}"))
 }
 
+/// Shown when the open case's own file was also picked for the multi-case ZIP.
+pub const OPEN_CASE_LEFT_OUT: &str =
+    "The open case's own file was left out: the open case is already in the ZIP";
+
+/// Removes the open case's own file from `files`; `true` when it was there.
+fn leave_out_open_case(files: &mut Vec<PathBuf>, open_path: &Path) -> bool {
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let open = canonical(open_path);
+    let before = files.len();
+    files.retain(|f| canonical(f) != open);
+    files.len() < before
+}
+
 /// Writes one or more ready cases (an optional open case plus saved `.dentcraft` files) into a
 /// single ZIP archive with open JSON sidecars. Returns the package index of the open case (when
 /// included) alongside the export report.
@@ -515,22 +528,32 @@ impl ExportStep {
     }
 
     /// Bundles one or more ready `.dentcraft` case files (plus the open case if it has ready
-    /// crowns) into one ZIP archive on a worker thread.
+    /// crowns) into one ZIP archive on a worker thread. When the open case goes in, its own file
+    /// `open_path` is left out of `extra_case_files`.
     pub fn start_multi_zip(
         &mut self,
         zip_path: PathBuf,
         open_case: Option<(Case, Vec<PlanItem>)>,
+        open_path: Option<&Path>,
         extra_case_files: Vec<PathBuf>,
         library: Option<Arc<ToothLibrary>>,
     ) {
-        self.start_multi_zip_inner(zip_path, open_case, extra_case_files, library, None);
+        self.start_multi_zip_inner(
+            zip_path,
+            open_case,
+            open_path,
+            extra_case_files,
+            library,
+            None,
+        );
     }
 
     fn start_multi_zip_inner(
         &mut self,
         zip_path: PathBuf,
         open_case: Option<(Case, Vec<PlanItem>)>,
-        extra_case_files: Vec<PathBuf>,
+        open_path: Option<&Path>,
+        mut extra_case_files: Vec<PathBuf>,
         library: Option<Arc<ToothLibrary>>,
         grid_step_mm: Option<f64>,
     ) {
@@ -545,6 +568,8 @@ impl ExportStep {
         self.zip_error = None;
         self.summary = None;
         self.progress = Some("Preparing cases\u{2026}".to_owned());
+        let left_out = open_case.is_some()
+            && open_path.is_some_and(|p| leave_out_open_case(&mut extra_case_files, p));
         self.dir = Some(zip_path.parent().map(Path::to_path_buf).unwrap_or_default());
         self.zip_target = Some(zip_path.clone());
         let build_options = SavedCaseBuildOptions {
@@ -584,7 +609,10 @@ impl ExportStep {
                     poke();
                 },
             ) {
-                Ok((open_case_index, report)) => {
+                Ok((open_case_index, mut report)) => {
+                    if left_out {
+                        report.warnings.push(OPEN_CASE_LEFT_OUT.to_owned());
+                    }
                     let _ = tx.send(Message::ZipDone(ZipOutcome {
                         open_case_index,
                         result: Ok(report),
@@ -1305,6 +1333,7 @@ mod tests {
         step.start_multi_zip_inner(
             dir.join("batch_with_open.zip"),
             Some((open.clone(), open_items.clone())),
+            None,
             vec![other_path.clone()],
             None,
             Some(0.1),
@@ -1332,6 +1361,7 @@ mod tests {
         step.start_multi_zip_inner(
             dir.join("batch_without_open.zip"),
             None,
+            None,
             vec![other_path],
             None,
             Some(0.1),
@@ -1341,6 +1371,44 @@ mod tests {
         assert_eq!(card2.error, None);
         assert_eq!(card2.rows[0].result, None);
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn multi_case_zip_leaves_out_the_open_cases_own_file() {
+        use dentcraft_io::read_zip;
+
+        let dir =
+            std::env::temp_dir().join(format!("dentcraft-export-own-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let mut open = Case::new("Open Case");
+        open.set_unit(t(36), RestorationKind::Crown);
+        let open_path = dir.join("open.dentcraft");
+        open.save(&open_path).unwrap();
+        let crown = Arc::new(test_crown());
+        let items = plan(&open.units, |_| Some(crown.clone()));
+
+        let zip_path = dir.join("batch.zip");
+        let mut step = ExportStep::new(None);
+        step.simplify = false;
+        step.start_multi_zip_inner(
+            zip_path.clone(),
+            Some((open, items.clone())),
+            Some(&open_path),
+            // The same file, spelled another way.
+            vec![dir.join("sub").join("..").join("open.dentcraft")],
+            None,
+            Some(0.1),
+        );
+        wait_export_finished(&mut step);
+
+        let card = step.card(&items, |_| None);
+        assert_eq!(card.error, None);
+        assert_eq!(card.warnings, [OPEN_CASE_LEFT_OUT]);
+        let entries = read_zip(&std::fs::read(&zip_path).unwrap()).unwrap();
+        let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Open_Case_36_crown.stl", "Open_Case_36_crown.json"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

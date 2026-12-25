@@ -902,6 +902,7 @@ impl DentCraftApp {
                     self.export.start_multi_zip(
                         path,
                         open_ready,
+                        self.doc.path(),
                         case_files,
                         self.anatomy.tooth_library(),
                     );
