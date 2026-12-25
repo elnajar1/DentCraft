@@ -20,6 +20,10 @@ const MARGIN_FRACTION: f64 = 0.15;
 const COLOUR_SCALE_MM: f64 = 0.5;
 const MAX_ICP_POINTS: usize = 5000;
 const ICP_ITERATIONS: usize = 100;
+/// Corners closer than this (mm) are one vertex. STL is welded on load, PLY and OBJ are not.
+const WELD_TOLERANCE_MM: f64 = 1e-6;
+/// Triangles with less area (mm²) are dropped: their normal is rounding noise.
+const MIN_TRIANGLE_AREA_MM2: f64 = 1e-12;
 
 /// A rigid transform `p -> rotation * p + translation`.
 #[derive(Clone, Copy, Debug)]
@@ -61,18 +65,28 @@ pub struct CompareReport {
     pub min_wall_thickness_reference_mm: Option<f64>,
 }
 
-/// Signed-free triangle subset: triangles whose normal points toward `centre` are "inner".
-fn submesh(mesh: &TriMesh, inner: bool) -> TriMesh {
+/// Per triangle: whether its normal points toward the inner origin (the cement-gap side).
+fn inner_triangles(mesh: &TriMesh) -> Vec<bool> {
     let origin = inner_origin(mesh);
+    (0..mesh.triangle_count())
+        .map(|i| mesh.triangle_cross(i).dot(centroid(mesh, i) - origin) < 0.0)
+        .collect()
+}
+
+/// The inner triangles of `mesh` (`inner`) or the rest.
+fn submesh(mesh: &TriMesh, inner: bool) -> TriMesh {
     let mut out = TriMesh::new(mesh.positions.clone(), Vec::new());
-    for (i, t) in mesh.triangles.iter().enumerate() {
-        let [a, b, c] = mesh.triangle(i);
-        let facing = mesh.triangle_cross(i).dot((a + b + c) / 3.0 - origin) < 0.0;
+    for (t, facing) in mesh.triangles.iter().zip(inner_triangles(mesh)) {
         if facing == inner {
             out.triangles.push(*t);
         }
     }
     out
+}
+
+fn centroid(mesh: &TriMesh, triangle: usize) -> DVec3 {
+    let [a, b, c] = mesh.triangle(triangle);
+    (a + b + c) / 3.0
 }
 
 fn centre_of(mesh: &TriMesh) -> DVec3 {
@@ -96,13 +110,10 @@ fn inner_vertices(mesh: &TriMesh) -> Vec<usize> {
         .collect()
 }
 
-/// Sample points for measuring: vertices plus triangle centroids.
+/// Sample points for measuring: vertices, then triangle centroids in triangle order.
 fn sample_points(mesh: &TriMesh) -> Vec<DVec3> {
     let mut points = mesh.positions.clone();
-    for i in 0..mesh.triangle_count() {
-        let [a, b, c] = mesh.triangle(i);
-        points.push((a + b + c) / 3.0);
-    }
+    points.extend((0..mesh.triangle_count()).map(|i| centroid(mesh, i)));
     points
 }
 
@@ -224,15 +235,23 @@ pub fn align(ours: &TriMesh, reference: &TriMesh) -> Rigid {
     transform
 }
 
-/// Thinnest wall: along each inner-surface vertex, the distance through the wall to the outside.
+/// Thinnest wall: from each inner-surface vertex (along its normal) and inner triangle centroid
+/// (along the face normal), the distance through the wall to the outside.
 fn min_wall_thickness(mesh: &TriMesh) -> Option<f64> {
-    let inner = inner_vertices(mesh);
     let normals = mesh.vertex_normals();
+    let mut starts: Vec<(DVec3, DVec3)> = inner_vertices(mesh)
+        .into_iter()
+        .map(|i| (mesh.positions[i], -normals[i]))
+        .collect();
+    for (i, inner) in inner_triangles(mesh).into_iter().enumerate() {
+        if let (true, Some(n)) = (inner, mesh.triangle_cross(i).try_normalize()) {
+            starts.push((centroid(mesh, i), -n));
+        }
+    }
     let bvh = Bvh::build(mesh);
     let mut best: Option<f64> = None;
-    for i in inner {
-        let dir = -normals[i];
-        let origin = mesh.positions[i] + dir * 1e-6;
+    for (start, dir) in starts {
+        let origin = start + dir * 1e-6;
         if let Some(hit) = bvh.raycast(mesh, origin, dir) {
             let t = hit.t * dir.length() + 1e-6;
             best = Some(best.map_or(t, |b: f64| b.min(t)));
@@ -289,16 +308,24 @@ fn compacted(mesh: &TriMesh) -> TriMesh {
     out
 }
 
+/// `mesh` welded, without collapsed or zero-area triangles and without unused vertices.
+fn prepared(mesh: &TriMesh) -> TriMesh {
+    let mut mesh = mesh.clone();
+    mesh.weld(WELD_TOLERANCE_MM);
+    mesh.remove_degenerate_triangles(MIN_TRIANGLE_AREA_MM2);
+    compacted(&mesh)
+}
+
 /// Measures `ours` against `reference`. Returns the report and `ours` moved onto the reference.
 pub fn compare(
     ours: &TriMesh,
     reference: &TriMesh,
     margin: Option<&[DVec3]>,
 ) -> Result<(CompareReport, TriMesh), String> {
+    let (ours, reference) = (&prepared(ours), &prepared(reference));
     if ours.is_empty() || reference.is_empty() {
         return Err("both meshes need at least one triangle".into());
     }
-    let (ours, reference) = (&compacted(ours), &compacted(reference));
     let transform = align(ours, reference);
     let mut aligned = ours.clone();
     for p in &mut aligned.positions {
@@ -329,27 +356,35 @@ pub fn compare(
             .map(|p| distance_to(&our_bvh, &aligned, *p)),
     );
 
+    let our_inner = inner_vertices(&aligned);
+    let our_inner_tris = inner_triangles(&aligned);
     let ref_inner = submesh(reference, true);
     let inner_stat = if ref_inner.is_empty() {
         None
     } else {
         let inner_bvh = Bvh::build(&ref_inner);
-        let our_inner = inner_vertices(&aligned);
+        let vertices = our_inner.iter().map(|&i| aligned.positions[i]);
+        let centroids = (0..aligned.triangle_count())
+            .filter(|&i| our_inner_tris[i])
+            .map(|i| centroid(&aligned, i));
         stat(
-            our_inner
-                .iter()
-                .map(|&i| distance_to(&inner_bvh, &ref_inner, aligned.positions[i])),
+            vertices
+                .chain(centroids)
+                .map(|p| distance_to(&inner_bvh, &ref_inner, p)),
         )
     };
 
     let bounds = aligned.bounds().ok_or("empty mesh")?;
     let occlusal_z = bounds.max.z - OCCLUSAL_FRACTION * bounds.size().z;
-    let our_inner_set = inner_vertices(&aligned);
+    let vertex_count = aligned.vertex_count();
+    let occlusal_vertices = (0..vertex_count)
+        .filter(|i| aligned.positions[*i].z >= occlusal_z && our_inner.binary_search(i).is_err());
+    let occlusal_centroids = (0..aligned.triangle_count())
+        .filter(|&i| centroid(&aligned, i).z >= occlusal_z && !our_inner_tris[i])
+        .map(|i| vertex_count + i);
     let occlusal = stat(
-        (0..aligned.vertex_count())
-            .filter(|i| {
-                aligned.positions[*i].z >= occlusal_z && our_inner_set.binary_search(i).is_err()
-            })
+        occlusal_vertices
+            .chain(occlusal_centroids)
             .map(|i| to_ref[i]),
     );
 
@@ -470,9 +505,14 @@ mod tests {
     /// A hollow, asymmetric shell: outer ellipsoid, inner ellipsoid (80%) with flipped
     /// triangles, cut open at the bottom (the margin) by dropping triangles below `z0`.
     fn shell() -> TriMesh {
-        let sphere = TriMesh::uv_sphere(1.0, 48, 32);
+        shell_with((48, 32), (48, 32))
+    }
+
+    /// `shell` with the outer and inner surfaces at their own (segments, rings) resolution.
+    fn shell_with(outer: (u32, u32), inner: (u32, u32)) -> TriMesh {
         let scale = |s: f64, flip: bool| {
-            let mut m = sphere.clone();
+            let (segments, rings) = if flip { inner } else { outer };
+            let mut m = TriMesh::uv_sphere(1.0, segments, rings);
             for p in &mut m.positions {
                 // Slightly skewed so the shape has no rotational symmetry.
                 *p = DVec3::new(p.x * 5.0 * s + 0.4 * p.z, p.y * 4.0 * s, p.z * 3.0 * s);
@@ -530,16 +570,150 @@ mod tests {
         assert!(report.occlusal.unwrap().max_mm < 0.01);
     }
 
-    #[test]
-    fn measures_a_known_deviation_and_thickness() {
-        let reference = shell();
-        // Stretch the upper half of the crown: deviation grows toward the occlusal end.
-        let mut ours = reference.clone();
-        for p in &mut ours.positions {
+    /// Upper half stretched by 10%: deviation grows toward the occlusal end.
+    fn stretched(mesh: &TriMesh) -> TriMesh {
+        let mut out = mesh.clone();
+        for p in &mut out.positions {
             if p.z > 0.0 {
                 p.z *= 1.1;
             }
         }
+        out
+    }
+
+    /// Every triangle with its own three corners, as an unwelded PLY or OBJ loads.
+    fn unwelded(mesh: &TriMesh) -> TriMesh {
+        let mut out = TriMesh::default();
+        for i in 0..mesh.triangle_count() {
+            let n = out.positions.len() as u32;
+            out.positions.extend(mesh.triangle(i));
+            out.triangles.push([n, n + 1, n + 2]);
+        }
+        out
+    }
+
+    /// `mesh` plus a zero-area (collinear) triangle and a triangle that repeats a vertex.
+    fn with_degenerates(mesh: &TriMesh) -> TriMesh {
+        let mut out = mesh.clone();
+        let [a, b, _] = out.triangles[0];
+        let mid = out.positions.len() as u32;
+        out.positions
+            .push((out.positions[a as usize] + out.positions[b as usize]) / 2.0);
+        out.triangles.push([a, b, mid]);
+        out.triangles.push([a, a, b]);
+        out
+    }
+
+    fn stats(r: &CompareReport) -> Vec<f64> {
+        let mut v = vec![r.alignment_rotation_deg];
+        v.extend(r.alignment_translation_mm);
+        for s in [Some(r.surface), r.margin, r.inner, r.occlusal] {
+            let s = s.expect("every region measured");
+            v.extend([s.mean_mm, s.max_mm]);
+        }
+        v.extend([
+            r.min_wall_thickness_ours_mm.unwrap(),
+            r.min_wall_thickness_reference_mm.unwrap(),
+        ]);
+        v
+    }
+
+    #[test]
+    fn unwelded_input_gives_the_welded_report() {
+        let reference = shell();
+        let ours = stretched(&reference);
+        let (welded, _) = compare(&ours, &reference, None).unwrap();
+        let (loose, _) = compare(&unwelded(&ours), &unwelded(&reference), None).unwrap();
+        assert_eq!(stats(&loose), stats(&welded));
+    }
+
+    #[test]
+    fn degenerate_triangles_change_nothing() {
+        let reference = shell();
+        // Alignment still converges on the known rotation.
+        let ours = moved(
+            &reference,
+            DVec3::new(0.3, 0.5, 1.0),
+            4.0,
+            DVec3::new(0.8, -0.5, 0.3),
+        );
+        let (report, _) = compare(&with_degenerates(&ours), &reference, None).unwrap();
+        assert!(
+            (report.alignment_rotation_deg - 4.0).abs() < 0.1,
+            "rotation {}",
+            report.alignment_rotation_deg
+        );
+        assert!(report.surface.max_mm < 0.01, "{:?}", report.surface);
+        // The measures stay finite and as without the degenerate triangles.
+        let ours = stretched(&reference);
+        let (clean, _) = compare(&ours, &reference, None).unwrap();
+        let (dirty, _) = compare(&with_degenerates(&ours), &reference, None).unwrap();
+        for (k, (d, c)) in stats(&dirty).into_iter().zip(stats(&clean)).enumerate() {
+            assert!(
+                d.is_finite() && (d - c).abs() < 1e-3,
+                "stat {k}: {d} vs {c}"
+            );
+        }
+        assert_eq!(
+            min_wall_thickness(&prepared(&with_degenerates(&reference))),
+            min_wall_thickness(&prepared(&reference))
+        );
+    }
+
+    /// Small deterministic jitter (up to `amount` mm per axis) on every vertex.
+    fn jitter(mesh: &mut TriMesh, amount: f64) {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        for p in &mut mesh.positions {
+            *p += DVec3::new(next(), next(), next()) * amount;
+        }
+    }
+
+    #[test]
+    fn wall_thickness_finds_a_thin_spot_between_inner_vertices() {
+        // Noisy shell with a fine outer and a coarse inner surface. One outer vertex is pulled
+        // in to 0.3 mm above the middle of an inner triangle, far from its corners.
+        let mut mesh = shell_with((48, 32), (12, 8));
+        jitter(&mut mesh, 0.01);
+        let inner = inner_triangles(&mesh);
+        let top = (0..mesh.triangle_count())
+            .filter(|&i| inner[i])
+            .max_by(|&i, &j| centroid(&mesh, i).z.total_cmp(&centroid(&mesh, j).z))
+            .unwrap();
+        let (c, n) = (centroid(&mesh, top), mesh.triangle_cross(top).normalize());
+        let hit = Bvh::build(&mesh).raycast(&mesh, c - n * 1e-6, -n).unwrap();
+        let outer = (0..mesh.vertex_count())
+            .min_by(|&i, &j| {
+                let d = |k: usize| mesh.positions[k].distance_squared(hit.point);
+                d(i).total_cmp(&d(j))
+            })
+            .unwrap();
+        mesh.positions[outer] = c - n * 0.3;
+        let thin = min_wall_thickness(&prepared(&mesh)).unwrap();
+        assert!((thin - 0.3).abs() < 0.02, "thickness {thin}");
+    }
+
+    #[test]
+    fn coarse_facets_count_in_cement_gap_and_occlusal() {
+        // Every vertex of the coarse crown lies on the reference surfaces; only the middles of
+        // its flat facets deviate (the chord sag), on the inside and the outside.
+        let reference = shell();
+        let ours = shell_with((12, 8), (12, 8));
+        let (report, _) = compare(&ours, &reference, None).unwrap();
+        let (inner, occlusal) = (report.inner.unwrap(), report.occlusal.unwrap());
+        assert!(inner.max_mm > 0.05, "{inner:?}");
+        assert!(occlusal.max_mm > 0.05, "{occlusal:?}");
+    }
+
+    #[test]
+    fn measures_a_known_deviation_and_thickness() {
+        let reference = shell();
+        let ours = stretched(&reference);
         let (report, _) = compare(&ours, &reference, None).unwrap();
         assert!(report.surface.max_mm > 0.2, "{:?}", report.surface);
         assert!(report.occlusal.unwrap().max_mm > 0.1);
