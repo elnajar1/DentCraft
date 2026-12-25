@@ -377,10 +377,11 @@ pub fn check_self_intersections(mesh: &TriMesh, bvh: &Bvh) -> QualityCheck {
     }
 }
 
-/// Samples points on the outer surface of `mesh` and ray-casts inward along the face normal to the
-/// inner surface (or opposite solid wall when `inner_surface` is `None`), checking the minimum
-/// thickness against `min_thickness_mm`. A measured minimum below `floor_mm` is
-/// [`CheckStatus::Block`].
+/// Samples points on the outer surface of `mesh` (interior points, vertices and edge midpoints of
+/// each face) and measures the wall there as the smaller of a ray cast inward along the face normal
+/// and the closest-point distance, both to the inner surface (or to the opposite solid wall when
+/// `inner_surface` is `None`), checking the minimum thickness against `min_thickness_mm`. A
+/// measured minimum below `floor_mm` is [`CheckStatus::Block`].
 pub fn check_min_thickness(
     mesh: &TriMesh,
     mesh_bvh: &Bvh,
@@ -448,37 +449,56 @@ pub fn check_min_thickness(
                 }
             }
 
+            // Vertices and edge midpoints as well as interior points: a thin spot at a corner of
+            // a coarse triangle is otherwise never sampled.
             let samples = [
                 centroid,
                 a * 0.6 + b * 0.2 + c * 0.2,
                 a * 0.2 + b * 0.6 + c * 0.2,
                 a * 0.2 + b * 0.2 + c * 0.6,
+                a,
+                b,
+                c,
+                (a + b) * 0.5,
+                (b + c) * 0.5,
+                (c + a) * 0.5,
             ];
             let mut local_body = f64::INFINITY;
             let mut local_all = f64::INFINITY;
             for p in samples {
-                let hit = if let (Some(inner_mesh), Some(ibvh)) = (inner, &inner_bvh) {
-                    ibvh.raycast(inner_mesh, p - normal * eps, -normal)
-                        .map(|h| (eps + h.t, h.point))
+                // The ray along the face normal overstates the wall on an incline, so the true 3D
+                // distance to the closest point across the material is measured too.
+                let (ray, closest) = if let (Some(inner_mesh), Some(ibvh)) = (inner, &inner_bvh) {
+                    (
+                        ibvh.raycast(inner_mesh, p - normal * eps, -normal)
+                            .map(|h| (eps + h.t, h.point)),
+                        ibvh.closest_point(inner_mesh, p)
+                            .map(|cp| (cp.distance, cp.point)),
+                    )
                 } else {
-                    raycast_opposite_wall(mesh, mesh_bvh, f, p, normal, eps, max_travel)
+                    let ray = raycast_opposite_wall(mesh, mesh_bvh, f, p, normal, eps, max_travel);
+                    // Only a closer wall than the ray found can lower the minimum.
+                    let bound = ray.map_or(max_travel, |(t, _)| t);
+                    (
+                        ray,
+                        closest_opposite_wall(mesh, mesh_bvh, p, normal, eps, bound),
+                    )
                 };
-                let Some((thickness, hit_point)) = hit else {
-                    continue;
-                };
-                if !thickness.is_finite() || thickness <= 0.0 {
-                    continue;
-                }
-                local_all = local_all.min(thickness);
-                let outside_ramp = match margin_line {
-                    Some(line) if ramp > 0.0 => {
-                        polyline_distance(p, line) >= ramp
-                            && polyline_distance(hit_point, line) >= ramp
+                for (thickness, hit_point) in [ray, closest].into_iter().flatten() {
+                    if !thickness.is_finite() || thickness <= 0.0 {
+                        continue;
                     }
-                    _ => true,
-                };
-                if outside_ramp {
-                    local_body = local_body.min(thickness);
+                    local_all = local_all.min(thickness);
+                    let outside_ramp = match margin_line {
+                        Some(line) if ramp > 0.0 => {
+                            polyline_distance(p, line) >= ramp
+                                && polyline_distance(hit_point, line) >= ramp
+                        }
+                        _ => true,
+                    };
+                    if outside_ramp {
+                        local_body = local_body.min(thickness);
+                    }
                 }
             }
             (local_body, local_all)
@@ -701,6 +721,33 @@ fn raycast_opposite_wall(
     None
 }
 
+/// Distance from `point` (on a face with outward `normal`) to the closest point of the mesh's own
+/// surface across the material, nearer than `max_distance`. A candidate `q` is kept only when the
+/// direction between the two points runs within 60° of the inward normal at both ends and the two
+/// faces are within 60° of facing each other. The cones reject walls facing `point` across a
+/// fissure; the facing test rejects the far side of a convex edge, where a 90° box corner would
+/// otherwise pass both cones at 45°. Points closer than `eps` are the faces meeting at `point`.
+fn closest_opposite_wall(
+    mesh: &TriMesh,
+    bvh: &Bvh,
+    point: DVec3,
+    normal: DVec3,
+    eps: f64,
+    max_distance: f64,
+) -> Option<(f64, DVec3)> {
+    const COS_60: f64 = 0.5;
+    bvh.closest_point_filtered(mesh, point, max_distance, |triangle, q| {
+        let d = q - point;
+        let len = d.length();
+        let q_normal = mesh.triangle_cross(triangle as usize).normalize_or_zero();
+        len > eps
+            && d.dot(normal) < -COS_60 * len
+            && d.dot(q_normal) > COS_60 * len
+            && normal.dot(q_normal) < -COS_60
+    })
+    .map(|cp| (cp.distance, cp.point))
+}
+
 fn mesh_indices_valid(mesh: &TriMesh) -> bool {
     mesh.positions.iter().all(|p| p.is_finite())
         && mesh
@@ -858,6 +905,132 @@ mod tests {
         let thick = failed.check(CheckKind::MinThickness).unwrap();
         assert_eq!(thick.status, CheckStatus::Fail, "{thick:?}");
         assert!(failed.has_failures() && !failed.is_blocked());
+    }
+
+    /// Rigid motion with no grid-aligned axis, so the thickness tests do not ride on axis cases.
+    fn skew(mut mesh: TriMesh) -> TriMesh {
+        let rot = DQuat::from_axis_angle(DVec3::new(0.3, 0.8, -0.5).normalize(), 0.71);
+        for p in &mut mesh.positions {
+            *p = rot * *p + DVec3::new(-4.0, 1.5, 7.0);
+        }
+        mesh
+    }
+
+    /// The wall check alone, against a 0.5 mm minimum, no floor and no cervical ramp.
+    fn wall_check(mesh: &TriMesh, inner: Option<&TriMesh>) -> QualityCheck {
+        check_min_thickness(mesh, &Bvh::build(mesh), inner, None, 0.5, None, 0.0)
+    }
+
+    /// Square plane `[-5, 15]²` at `z`, facing +z.
+    fn plane_at(z: f64) -> TriMesh {
+        let positions = [(-5.0, -5.0), (15.0, -5.0), (15.0, 15.0), (-5.0, 15.0)]
+            .map(|(x, y)| DVec3::new(x, y, z))
+            .to_vec();
+        TriMesh::new(positions, vec![[0, 1, 2], [0, 2, 3]])
+    }
+
+    /// Input A from the review: a coarse triangle whose corner is 0.3 mm above the base while its
+    /// other corners and every interior sample sit at 0.5 mm or more.
+    #[test]
+    fn thickness_finds_a_thin_corner_of_a_coarse_triangle() {
+        let (a1, b1, c1) = (
+            DVec3::new(0.0, 0.0, 0.3),
+            DVec3::new(10.0, 0.0, 0.8),
+            DVec3::new(0.0, 10.0, 0.8),
+        );
+        // Against an explicit intaglio: the outer triangle alone over a flat inner surface.
+        let outer = skew(TriMesh::new(vec![a1, b1, c1], vec![[0, 1, 2]]));
+        let inner = skew(plane_at(0.0));
+        let check = wall_check(&outer, Some(&inner));
+        assert!((check.measured - 0.3).abs() < 1e-6, "{check:?}");
+        assert_eq!(check.status, CheckStatus::Fail);
+
+        // As a closed 10 mm square block whose top corner at the origin is lowered to 0.3 mm,
+        // measured against its own opposite wall. Every edge is near 90°, so the true wall is
+        // thinnest at that corner.
+        let mut positions = box_mesh(10.0, 10.0, 0.8).positions;
+        positions[4].z = 0.3;
+        // The box's +Z quad split through the lowered corner, so both top triangles reach it.
+        let triangles = box_mesh(10.0, 10.0, 0.8).triangles;
+        let top = triangles.iter().position(|t| *t == [4, 5, 7]).unwrap();
+        assert_eq!(triangles[top + 1], [4, 7, 6]);
+        let block = skew(TriMesh::new(positions, triangles));
+        assert_eq!(check_watertight(&block).status, CheckStatus::Pass);
+        let check = wall_check(&block, None);
+        assert!((check.measured - 0.3).abs() < 1e-6, "{check:?}");
+        assert_eq!(check.status, CheckStatus::Fail);
+    }
+
+    /// A groove whose two 45° inclines meet 0.4 mm above a flat base and rise to flat tops, extruded
+    /// 4 mm. No edge is acute, so the valley is the thinnest wall. It is off-centre so the nearest
+    /// base samples (x = 0 and 0.6) see 0.7 mm above them, and the ray alone measures the valley.
+    fn incline_over_flat_reduction() -> TriMesh {
+        let profile = [
+            (-3.0, 0.0),
+            (3.0, 0.0),
+            (3.0, 2.0),
+            (1.9, 2.0),
+            (0.3, 0.4),
+            (-1.8, 2.5),
+            (-3.0, 2.5),
+        ];
+        let n = profile.len() as u32;
+        let positions = [0.0, 4.0]
+            .iter()
+            .flat_map(|&y| profile.map(|(x, z)| DVec3::new(x, y, z)))
+            .collect();
+        // End caps (counter-clockwise profile, so as listed at y = 0 and reversed at y = 4), fanned
+        // from the valley, which sees every other profile vertex.
+        let cap = [[4, 0, 1], [4, 1, 2], [4, 2, 3], [4, 5, 6], [4, 6, 0]];
+        let mut triangles: Vec<[u32; 3]> = cap.to_vec();
+        triangles.extend(cap.map(|[a, b, c]| [c + n, b + n, a + n]));
+        for i in 0..n {
+            let j = (i + 1) % n;
+            triangles.extend([[i, j + n, j], [i, i + n, j + n]]);
+        }
+        TriMesh::new(positions, triangles)
+    }
+
+    /// Input B from the review: the ray along the incline normal travels 0.4·√2 ≈ 0.566 mm to the
+    /// base, but the wall is 0.4 mm thick at the valley.
+    #[test]
+    fn thickness_on_an_incline_is_the_true_distance_not_the_ray_length() {
+        let solid = skew(incline_over_flat_reduction());
+        assert_eq!(check_watertight(&solid).status, CheckStatus::Pass);
+        let check = wall_check(&solid, None);
+        assert!((check.measured - 0.4).abs() < 1e-6, "{check:?}");
+        assert_eq!(check.status, CheckStatus::Fail);
+
+        // The two inclines alone over an explicit intaglio at the base.
+        let groove = incline_over_flat_reduction();
+        let inclines = TriMesh::new(
+            groove.positions.clone(),
+            groove
+                .triangles
+                .iter()
+                .copied()
+                .filter(|t| {
+                    let [a, b, c] = t.map(|v| groove.positions[v as usize]);
+                    let n = (b - a).cross(c - a).normalize();
+                    n.z > 0.1 && n.z < 0.9
+                })
+                .collect(),
+        );
+        assert_eq!(inclines.triangles.len(), 4);
+        let check = wall_check(&skew(inclines), Some(&skew(plane_at(0.0))));
+        assert!((check.measured - 0.4).abs() < 1e-6, "{check:?}");
+    }
+
+    /// The inner-surface path reports the actual wall, not just a status.
+    #[test]
+    fn thickness_against_an_inner_surface_matches_a_known_value() {
+        for (z, status) in [(0.7, CheckStatus::Pass), (0.45, CheckStatus::Fail)] {
+            let outer = skew(plane_at(z));
+            let inner = skew(plane_at(0.0));
+            let check = wall_check(&outer, Some(&inner));
+            assert!((check.measured - z).abs() < 1e-6, "{check:?}");
+            assert_eq!(check.status, status);
+        }
     }
 
     #[test]

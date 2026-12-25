@@ -167,14 +167,28 @@ impl Bvh {
 
     /// The point of the mesh nearest to `p`.
     pub fn closest_point(&self, mesh: &TriMesh, p: DVec3) -> Option<ClosestPoint> {
-        if self.nodes.is_empty() {
+        self.closest_point_filtered(mesh, p, f64::INFINITY, |_, _| true)
+    }
+
+    /// The nearest of the per-triangle closest points to `p`, closer than `max_distance`, that
+    /// `accept(triangle, point)` keeps. A triangle whose closest point is rejected is skipped as a
+    /// whole. The bound keeps a query whose candidates are all rejected from visiting the whole
+    /// tree.
+    pub fn closest_point_filtered(
+        &self,
+        mesh: &TriMesh,
+        p: DVec3,
+        max_distance: f64,
+        mut accept: impl FnMut(u32, DVec3) -> bool,
+    ) -> Option<ClosestPoint> {
+        if self.nodes.is_empty() || max_distance.is_nan() || max_distance < 0.0 {
             return None;
         }
         let mut best: Option<(u32, DVec3)> = None;
-        let mut best_distance_squared = f64::INFINITY;
+        let mut best_distance_squared = max_distance * max_distance;
         let mut stack = vec![(0u32, 0.0)];
         while let Some((index, distance_squared)) = stack.pop() {
-            if distance_squared > best_distance_squared {
+            if distance_squared >= best_distance_squared {
                 continue;
             }
             let node = &self.nodes[index as usize];
@@ -182,7 +196,7 @@ impl Bvh {
                 for &triangle in self.leaf(node) {
                     let q = closest_on_triangle(mesh.triangle(triangle as usize), p);
                     let d = q.distance_squared(p);
-                    if d < best_distance_squared {
+                    if d < best_distance_squared && accept(triangle, q) {
                         best_distance_squared = d;
                         best = Some((triangle, q));
                     }
@@ -487,6 +501,99 @@ mod tests {
             let on_triangle = closest_on_triangle(mesh.triangle(actual.triangle as usize), p);
             assert!(on_triangle.distance(actual.point) < 1e-9);
         }
+    }
+
+    #[test]
+    fn bvh_filtered_closest_point_matches_brute_force_on_sphere() {
+        let mesh = sphere();
+        let bvh = Bvh::build(&mesh);
+        let mut rng = Lcg(13);
+        for i in 0..200 {
+            let p = rng.vec(15.0);
+            // Keep only the far hemisphere (z < 0) and odd triangles.
+            let keep = |t: u32, q: DVec3| t % 2 == 1 && q.z < 0.0;
+            let expected = (0..mesh.triangle_count() as u32)
+                .map(|t| (t, closest_on_triangle(mesh.triangle(t as usize), p)))
+                .filter(|&(t, q)| keep(t, q))
+                .map(|(_, q)| q.distance(p))
+                .fold(f64::INFINITY, f64::min);
+            let actual = bvh
+                .closest_point_filtered(&mesh, p, f64::INFINITY, keep)
+                .unwrap();
+            assert!((actual.distance - expected).abs() < 1e-9, "point {i}");
+            assert!(keep(actual.triangle, actual.point));
+            // The bound only cuts off what lies beyond it.
+            let bounded = bvh.closest_point_filtered(&mesh, p, expected + 1e-6, keep);
+            assert!(
+                (bounded.unwrap().distance - expected).abs() < 1e-9,
+                "point {i}"
+            );
+            assert!(
+                bvh.closest_point_filtered(&mesh, p, expected - 1e-6, keep)
+                    .is_none()
+            );
+        }
+        let none = |_: u32, _: DVec3| false;
+        assert!(
+            bvh.closest_point_filtered(&mesh, DVec3::ZERO, f64::INFINITY, none)
+                .is_none()
+        );
+        for bad in [-1.0, f64::NAN] {
+            let all = |_: u32, _: DVec3| true;
+            assert!(
+                bvh.closest_point_filtered(&mesh, DVec3::ZERO, bad, all)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn bvh_filtered_closest_point_on_degenerate_input() {
+        let all = |_: u32, _: DVec3| true;
+        let empty = TriMesh::default();
+        assert!(
+            Bvh::build(&empty)
+                .closest_point_filtered(&empty, DVec3::ZERO, f64::INFINITY, all)
+                .is_none()
+        );
+
+        // An open unit square split in two, plus a duplicate of vertex 0, a zero-area sliver on
+        // the duplicate and a collapsed triangle.
+        let positions = vec![
+            DVec3::ZERO,
+            DVec3::X,
+            DVec3::new(1.0, 1.0, 0.0),
+            DVec3::Y,
+            DVec3::ZERO,
+            DVec3::X * 0.5,
+        ];
+        let triangles = vec![[0, 1, 2], [0, 2, 3], [4, 5, 1], [3, 3, 3]];
+        let mesh = TriMesh::new(positions, triangles);
+        let bvh = Bvh::build(&mesh);
+
+        // Above the open boundary edge y = 0 the nearest point is on it, whichever triangle wins.
+        let p = DVec3::new(0.25, -1.0, 2.0);
+        let hit = bvh
+            .closest_point_filtered(&mesh, p, f64::INFINITY, all)
+            .unwrap();
+        assert!(hit.point.distance(DVec3::new(0.25, 0.0, 0.0)) < 1e-12);
+        assert!(hit.point.is_finite() && hit.distance.is_finite());
+
+        // Rejecting every proper face leaves the degenerate ones, whose points stay finite.
+        let degenerate_only = |t: u32, _: DVec3| t >= 2;
+        let hit = bvh
+            .closest_point_filtered(&mesh, p, f64::INFINITY, degenerate_only)
+            .unwrap();
+        assert!(hit.triangle >= 2);
+        assert!(hit.point.distance(DVec3::new(0.25, 0.0, 0.0)) < 1e-12);
+
+        // The collapsed triangle answers with its single point.
+        let collapsed = |t: u32, _: DVec3| t == 3;
+        let hit = bvh
+            .closest_point_filtered(&mesh, DVec3::new(0.0, 3.0, 0.0), f64::INFINITY, collapsed)
+            .unwrap();
+        assert_eq!(hit.point, DVec3::Y);
+        assert!((hit.distance - 2.0).abs() < 1e-12);
     }
 
     #[test]
