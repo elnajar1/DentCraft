@@ -5,7 +5,9 @@
 //! inward ray-casting, bridge connector area (when provided), and margin fit against the case
 //! margin.
 
-use dentcraft_mesh::{Bvh, TriMesh};
+use std::collections::HashMap;
+
+use dentcraft_mesh::{Aabb, Bvh, TriMesh};
 use glam::DVec3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -386,6 +388,11 @@ pub fn check_self_intersections(mesh: &TriMesh, bvh: &Bvh) -> QualityCheck {
 /// `inner_surface` is `None`), checking the minimum thickness against `min_thickness_mm`. A
 /// measured minimum below `floor_mm` is [`CheckStatus::Block`].
 ///
+/// With an `inner_surface`, the faces of `mesh` that are its triangles (same corners, same winding)
+/// are the intaglio and are not measured. Contact with the intaglio counts as a zero wall except
+/// along the intaglio's own open edge, where the crown closes by design. Without one, only
+/// distances that run through the solid's material count.
+///
 /// Cervical band: within `cervical_ramp_mm` of the margin the crown intentionally tapers to its
 /// ledge (`ledge + (full - ledge) * smoothstep(d / ramp)`, see `CrownParams`), so a sample there
 /// must reach `limit * smoothstep(d / ramp)` and the floor scales the same way, where `d` is the
@@ -422,6 +429,7 @@ pub fn check_min_thickness(
 
     let inner = inner_surface.filter(|m| !m.is_empty() && mesh_indices_valid(m));
     let inner_bvh = inner.map(Bvh::build);
+    let inner_rim = inner.map(open_edges).unwrap_or_default();
     let ramp = if cervical_ramp_mm.is_finite() {
         cervical_ramp_mm.max(0.0)
     } else {
@@ -462,17 +470,12 @@ pub fn check_min_thickness(
             let normal = cross / len;
             let centroid = (a + b + c) / 3.0;
 
-            // When an explicit intaglio surface is supplied, skip triangles lying on it.
+            // The restoration's own intaglio faces are not outer wall. They are recognised by their
+            // corners, not by the closest inner face: where the intaglio folds, that is another one.
             if let (Some(inner_mesh), Some(ibvh)) = (inner, &inner_bvh)
-                && let Some(cp) = ibvh.closest_point(inner_mesh, centroid)
-                && cp.distance < 0.01
+                && contains_triangle(inner_mesh, ibvh, [a, b, c])
             {
-                let inner_n = inner_mesh
-                    .triangle_cross(cp.triangle as usize)
-                    .normalize_or_zero();
-                if inner_n.dot(normal) > 0.5 {
-                    return WallSample::none();
-                }
+                return WallSample::none();
             }
 
             // Vertices and edge midpoints as well as interior points: a thin spot at a corner of
@@ -503,15 +506,24 @@ pub fn check_min_thickness(
                     )
                 } else {
                     let ray = raycast_opposite_wall(mesh, mesh_bvh, f, p, normal, eps, max_travel);
-                    // Only a closer wall than the ray found can lower the minimum.
-                    let bound = ray.map_or(max_travel, |(t, _)| t);
+                    // Only a closer wall than the ray found can lower the minimum. Nothing past
+                    // twice the limit matters, and searching further dominates on a dense crown.
+                    let bound = ray.map_or(max_travel, |(t, _)| t).min(limit * 2.0);
                     (
                         ray,
                         closest_opposite_wall(mesh, mesh_bvh, p, normal, eps, bound),
                     )
                 };
                 for (thickness, hit_point) in [ray, closest].into_iter().flatten() {
-                    if !thickness.is_finite() || thickness <= 0.0 {
+                    if !thickness.is_finite() {
+                        continue;
+                    }
+                    // The crown closes on the intaglio's open edge: that contact is not a wall.
+                    if thickness <= eps
+                        && inner_rim
+                            .iter()
+                            .any(|&[a, b]| segment_distance(p, a, b) <= eps)
+                    {
                         continue;
                     }
                     let d = d_p.min(margin_distance(hit_point));
@@ -764,6 +776,62 @@ pub fn check_margin_fit(
     }
 }
 
+/// Whether `mesh` has the triangle `corners`, in the same cyclic order. Corners match within 1 µm,
+/// which covers a file's rounding.
+fn contains_triangle(mesh: &TriMesh, bvh: &Bvh, corners: [DVec3; 3]) -> bool {
+    const TOLERANCE_MM: f64 = 1e-3;
+    let centroid = (corners[0] + corners[1] + corners[2]) / 3.0;
+    let query = Aabb {
+        min: centroid - DVec3::splat(TOLERANCE_MM),
+        max: centroid + DVec3::splat(TOLERANCE_MM),
+    };
+    let mut found = false;
+    bvh.query_aabb(query, |triangle| {
+        let t = mesh.triangle(triangle as usize);
+        found |=
+            (0..3).any(|k| (0..3).all(|i| corners[i].distance(t[(i + k) % 3]) <= TOLERANCE_MM));
+    });
+    found
+}
+
+/// Edges of `mesh` used by a single triangle.
+fn open_edges(mesh: &TriMesh) -> Vec<[DVec3; 2]> {
+    let mut uses: HashMap<[u32; 2], u32> = HashMap::new();
+    for t in &mesh.triangles {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            *uses.entry([a.min(b), a.max(b)]).or_default() += 1;
+        }
+    }
+    uses.into_iter()
+        .filter(|&(_, count)| count == 1)
+        .map(|(edge, _)| edge.map(|v| mesh.positions[v as usize]))
+        .collect()
+}
+
+/// Whether `p` lies inside the closed, outward-wound solid `mesh`: the first face met leaves the
+/// solid. The majority of three fixed skew directions decides, so one ray grazing an edge does not.
+fn in_material(mesh: &TriMesh, bvh: &Bvh, p: DVec3) -> bool {
+    const DIRECTIONS: [DVec3; 3] = [
+        DVec3::new(0.267, 0.535, 0.802),
+        DVec3::new(-0.842, 0.152, 0.518),
+        DVec3::new(0.411, -0.873, -0.264),
+    ];
+    let leaves = |dir: DVec3| {
+        bvh.raycast(mesh, p, dir)
+            .is_some_and(|hit| mesh.triangle_cross(hit.triangle as usize).dot(dir) > 0.0)
+    };
+    let first = leaves(DIRECTIONS[0]);
+    let second = leaves(DIRECTIONS[1]);
+    if first == second {
+        first
+    } else {
+        leaves(DIRECTIONS[2])
+    }
+}
+
+/// First exit through the opposite wall along the inward normal, or `None` when the way there
+/// does not run through material (its midpoint is outside the solid).
 fn raycast_opposite_wall(
     mesh: &TriMesh,
     bvh: &Bvh,
@@ -785,7 +853,8 @@ fn raycast_opposite_wall(
                 let hit_n = hit_cross / hit_len;
                 // Exiting an outward-wound solid means the hit face normal aligns with the ray.
                 if hit_n.dot(dir) > 0.05 {
-                    return Some((travel, hit.point));
+                    return in_material(mesh, bvh, (point + hit.point) * 0.5)
+                        .then_some((travel, hit.point));
                 }
             }
         }
@@ -802,7 +871,9 @@ fn raycast_opposite_wall(
 /// direction between the two points runs within 60° of the inward normal at both ends and the two
 /// faces are within 60° of facing each other. The cones reject walls facing `point` across a
 /// fissure; the facing test rejects the far side of a convex edge, where a 90° box corner would
-/// otherwise pass both cones at 45°. Points closer than `eps` are the faces meeting at `point`.
+/// otherwise pass both cones at 45°. At an edge or corner the cone of one face still reaches across
+/// the air beside its neighbour, so the midpoint must also lie in the material. Points closer than
+/// `eps` are the faces meeting at `point`.
 fn closest_opposite_wall(
     mesh: &TriMesh,
     bvh: &Bvh,
@@ -820,6 +891,7 @@ fn closest_opposite_wall(
             && d.dot(normal) < -COS_60 * len
             && d.dot(q_normal) > COS_60 * len
             && normal.dot(q_normal) < -COS_60
+            && in_material(mesh, bvh, (point + q) * 0.5)
     })
     .map(|cp| (cp.distance, cp.point))
 }
@@ -840,17 +912,19 @@ fn polyline_distance(p: DVec3, line: &[DVec3]) -> f64 {
     line.iter()
         .zip(line.iter().cycle().skip(1))
         .take(line.len())
-        .map(|(&a, &b)| {
-            let edge = b - a;
-            let len2 = edge.length_squared();
-            if len2 < 1e-24 {
-                p.distance(a)
-            } else {
-                let t = ((p - a).dot(edge) / len2).clamp(0.0, 1.0);
-                p.distance(a + edge * t)
-            }
-        })
+        .map(|(&a, &b)| segment_distance(p, a, b))
         .fold(f64::INFINITY, f64::min)
+}
+
+fn segment_distance(p: DVec3, a: DVec3, b: DVec3) -> f64 {
+    let edge = b - a;
+    let len2 = edge.length_squared();
+    if len2 < 1e-24 {
+        p.distance(a)
+    } else {
+        let t = ((p - a).dot(edge) / len2).clamp(0.0, 1.0);
+        p.distance(a + edge * t)
+    }
 }
 
 #[cfg(test)]
@@ -1085,16 +1159,21 @@ mod tests {
             (-1.8, 2.5),
             (-3.0, 2.5),
         ];
-        let n = profile.len() as u32;
-        let positions = [0.0, 4.0]
-            .iter()
-            .flat_map(|&y| profile.map(|(x, z)| DVec3::new(x, y, z)))
-            .collect();
-        // End caps (counter-clockwise profile, so as listed at y = 0 and reversed at y = 4), fanned
-        // from the valley, which sees every other profile vertex.
+        // Fanned from the valley, which sees every other profile vertex.
         let cap = [[4, 0, 1], [4, 1, 2], [4, 2, 3], [4, 5, 6], [4, 6, 0]];
+        extrude(&profile, &cap, 4.0)
+    }
+
+    /// Solid of a counter-clockwise `(x, z)` profile extruded over `y` in `[0, depth]`. `cap`
+    /// triangulates the profile, counter-clockwise, and is reversed on the far end.
+    fn extrude(profile: &[(f64, f64)], cap: &[[u32; 3]], depth: f64) -> TriMesh {
+        let n = profile.len() as u32;
+        let positions = [0.0, depth]
+            .iter()
+            .flat_map(|&y| profile.iter().map(move |&(x, z)| DVec3::new(x, y, z)))
+            .collect();
         let mut triangles: Vec<[u32; 3]> = cap.to_vec();
-        triangles.extend(cap.map(|[a, b, c]| [c + n, b + n, a + n]));
+        triangles.extend(cap.iter().map(|&[a, b, c]| [c + n, b + n, a + n]));
         for i in 0..n {
             let j = (i + 1) % n;
             triangles.extend([[i, j + n, j], [i, i + n, j + n]]);
@@ -1316,6 +1395,116 @@ mod tests {
         );
         assert_eq!(near.status, CheckStatus::Pass, "{near:?}");
         assert!(near.detail.contains("cervical band"), "{}", near.detail);
+    }
+
+    /// Intaglio facing down at z = 0 that doubles back on itself between x = 1 and x = 2, so three
+    /// layers coincide there and the middle one faces up.
+    fn folded_intaglio() -> TriMesh {
+        let positions = [-5.0, 2.0, 1.0, 15.0]
+            .iter()
+            .flat_map(|&x| [DVec3::new(x, -5.0, 0.0), DVec3::new(x, 15.0, 0.0)])
+            .collect();
+        let triangles = [0, 2, 4]
+            .iter()
+            .flat_map(|&i| [[i, i + 1, i + 3], [i, i + 3, i + 2]])
+            .collect();
+        TriMesh::new(positions, triangles)
+    }
+
+    /// The folded intaglio with an outer surface above it, moved by `place` and checked against
+    /// that intaglio.
+    fn check_over_folded_intaglio(outer: &TriMesh, place: fn(TriMesh) -> TriMesh) -> QualityCheck {
+        let inner = folded_intaglio();
+        let mut crown = inner.clone();
+        crown.merge(outer);
+        zirconia_check(
+            &place(crown),
+            Some(&place(inner)),
+            Some(&place(TriMesh::new(far_margin(), vec![])).positions),
+        )
+    }
+
+    /// Intaglio faces of a sound crown are not measured against the intaglio they belong to, even
+    /// where it is folded and the closest inner face is not the face itself.
+    #[test]
+    fn a_folded_intaglio_does_not_block_a_sound_wall() {
+        let check = check_over_folded_intaglio(&plane_at(0.6), skew);
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert!((check.measured - 0.6).abs() < 1e-6, "{check:?}");
+    }
+
+    /// An outer wall that reaches or crosses the intaglio blocks, at zero distance too.
+    #[test]
+    fn a_pierced_wall_blocks() {
+        // A flat outer wall at 0.6 mm with one vertex pulled down to `z`.
+        let dented = |z: f64| {
+            let mut outer = plane_at(0.6);
+            outer.positions.push(DVec3::new(6.0, 5.0, z));
+            outer.triangles = vec![[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]];
+            outer
+        };
+        // An outer wall lying on the intaglio: the same corners, wound the other way.
+        let mut touching = folded_intaglio();
+        touching.triangles = vec![[0, 3, 1], [0, 2, 3]];
+        for (outer, measured) in [(dented(-0.1), 0.1), (dented(0.0), 0.0), (touching, 0.0)] {
+            // Unmoved, the contact distance is exactly zero; skewed, it is a rounding error.
+            for place in [skew, |mesh| mesh] {
+                let check = check_over_folded_intaglio(&outer, place);
+                assert_eq!(check.status, CheckStatus::Block, "{check:?}");
+                assert!((check.measured - measured).abs() < 1e-6, "{check:?}");
+            }
+        }
+    }
+
+    /// Block with a cavity open on +x whose floor and roof each carry a ridge, the two crests 1 µm
+    /// apart. The solid is at least 2 mm thick apart from the cavity's back wall, `back` mm.
+    fn block_with_near_touching_intaglio(back: f64) -> TriMesh {
+        let x = -2.0 - back;
+        let profile = [
+            (x, -4.0),
+            (4.0, -4.0),
+            (4.0, -2.0),
+            (2.0, -2.0),
+            (0.0, 0.0),
+            (-2.0, -1.4),
+            (-2.0, 2.0),
+            (0.001, 0.0),
+            (2.0, 1.4),
+            (4.0, 1.4),
+            (4.0, 5.0),
+            (x, 5.0),
+        ];
+        let cap = [
+            [0, 1, 2],
+            [0, 2, 3],
+            [0, 3, 4],
+            [0, 4, 5],
+            [0, 5, 6],
+            [0, 6, 11],
+            [11, 6, 7],
+            [11, 7, 8],
+            [11, 8, 9],
+            [11, 9, 10],
+        ];
+        skew(extrude(&profile, &cap, 8.0))
+    }
+
+    /// Without a separate inner surface, the air between two intaglio faces that nearly touch is not
+    /// a wall, while a wall of the same solid that really is 0.3 mm is still found.
+    #[test]
+    fn a_near_touching_intaglio_is_not_a_wall_without_an_inner_surface() {
+        let margin = skew(TriMesh::new(far_margin(), vec![])).positions;
+        for (back, status) in [(2.0, CheckStatus::Pass), (0.3, CheckStatus::Block)] {
+            let solid = block_with_near_touching_intaglio(back);
+            assert_eq!(check_watertight(&solid).status, CheckStatus::Pass);
+            assert_eq!(
+                check_self_intersections(&solid, &Bvh::build(&solid)).status,
+                CheckStatus::Pass
+            );
+            let check = zirconia_check(&solid, None, Some(&margin));
+            assert_eq!(check.status, status, "{check:?}");
+            assert!((check.measured - back).abs() < 1e-6, "{check:?}");
+        }
     }
 
     /// The rim closes on the margin at zero thickness by design: with the margin known it neither
