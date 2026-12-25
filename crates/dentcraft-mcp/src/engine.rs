@@ -1187,7 +1187,11 @@ fn scan_role_name(role: ScanRole) -> &'static str {
 
 fn parse_material(text: &str) -> Result<Material, String> {
     match text.trim().to_ascii_lowercase().as_str() {
-        "zirconia" | "zirconia (monolithic)" => Ok(Material::zirconia()),
+        "zirconia" | "zirconia_3y" | "zirconia 3y" | "zirconia (monolithic)" => {
+            Ok(Material::zirconia())
+        }
+        "zirconia_4y" | "zirconia 4y" | "zirconia 4y (monolithic)" => Ok(Material::zirconia_4y()),
+        "zirconia_5y" | "zirconia 5y" | "zirconia 5y (monolithic)" => Ok(Material::zirconia_5y()),
         "lithium_disilicate" | "lithium disilicate" | "emax" => Ok(Material::lithium_disilicate()),
         "printed_resin" | "printed resin" | "printed resin (permanent)" | "resin" => {
             Ok(Material::printed_resin())
@@ -1196,7 +1200,8 @@ fn parse_material(text: &str) -> Result<Material, String> {
         "wax" | "wax / burnout resin" => Ok(Material::wax()),
         other => Err(format!(
             "unknown material '{other}' \
-             (expected zirconia, lithium_disilicate, printed_resin, pmma, or wax)"
+             (expected zirconia, zirconia_4y, zirconia_5y, lithium_disilicate, printed_resin, pmma, \
+             or wax)"
         )),
     }
 }
@@ -1697,6 +1702,30 @@ mod tests {
     use super::*;
     use dentcraft_case::JawFrame;
     use dentcraft_mesh::Bvh;
+
+    /// Every preset the app offers can be chosen over MCP, by key and by its stored name (the
+    /// name a saved case carries), and comes back as the same material.
+    #[test]
+    fn every_material_preset_parses_by_key_and_by_stored_name() {
+        let presets = [
+            ("zirconia", Material::zirconia()),
+            ("zirconia_4y", Material::zirconia_4y()),
+            ("zirconia_5y", Material::zirconia_5y()),
+            ("lithium_disilicate", Material::lithium_disilicate()),
+            ("printed_resin", Material::printed_resin()),
+            ("pmma", Material::pmma()),
+            ("wax", Material::wax()),
+        ];
+        for (key, preset) in presets {
+            assert_eq!(parse_material(key), Ok(preset.clone()), "key {key}");
+            assert_eq!(
+                parse_material(&preset.name),
+                Ok(preset.clone()),
+                "name {}",
+                preset.name
+            );
+        }
+    }
 
     #[test]
     fn occlusal_for_flips_for_opposing_arch_and_handles_missing_arch_flag() {
