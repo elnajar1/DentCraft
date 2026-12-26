@@ -1095,4 +1095,52 @@ mod tests {
         assert_ne!(set.is_error, Some(true), "{set:?}");
         assert_eq!(extract_json(&set)["applied"], 3.5);
     }
+
+    /// A hand-edited case file with a duplicate unit, an impossible connector, a two-point
+    /// margin and a zero insertion axis opens repaired, listing the repairs; one with a zero
+    /// wall minimum is refused with an error that names the field.
+    #[tokio::test]
+    async fn damaged_case_file_opens_repaired_without_a_panic() {
+        let dir = temp_dir("damaged");
+        let case_path = dir.join("damaged.dentcraft");
+        std::fs::write(
+            &case_path,
+            r#"{"format":"dentcraft-case","version":2,"case":{"name":"damaged",
+    "units":[{"tooth":36,"kind":"crown"},{"tooth":36,"kind":"inlay"},{"tooth":37,"kind":"crown"}],
+    "connectors":[{"a":36,"b":38}],
+    "design":{"teeth":{"36":{"margin":[[0,0,0],[1,0,0]],"insertion_axis":[0,0,0]}}}}}"#,
+        )
+        .unwrap();
+        let server = DentCraftMcp::new();
+        let opened = server
+            .open_case(Parameters(OpenCaseArgs {
+                case_file: Some(case_path.display().to_string()),
+                ..OpenCaseArgs::default()
+            }))
+            .await
+            .unwrap();
+        assert_ne!(opened.is_error, Some(true), "{opened:?}");
+        let info = extract_json(&opened);
+        assert_eq!(info["repairs"].as_array().unwrap().len(), 4, "{info}");
+        assert_eq!(info["units"].as_array().unwrap().len(), 2, "{info}");
+        assert_eq!(info["connectors"].as_array().unwrap().len(), 0, "{info}");
+        assert_eq!(info["units"][0]["has_margin"], false, "{info}");
+        assert!(info["units"][0]["insertion_axis"].is_null(), "{info}");
+
+        let mut case = dentcraft_case::Case::new("zero-wall");
+        case.material.min_wall_thickness = 0.0;
+        case.save(&case_path).unwrap();
+        let refused = server
+            .open_case(Parameters(OpenCaseArgs {
+                case_file: Some(case_path.display().to_string()),
+                ..OpenCaseArgs::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        let text = format!("{refused:?}");
+        assert!(text.contains("min_wall_thickness"), "{text}");
+        assert!(!text.contains("panic"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
