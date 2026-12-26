@@ -156,3 +156,9 @@ error-no-jaw-orient = There is no jaw scan to orient. Import an upper or lower j
 error-no-preparation = The preparation could not be found inside the margin. Check that the margin encloses the prepared tooth, or redraw it.
 error-no-jaw-tooth = No jaw scan covers this tooth. Import the matching jaw scan, or set its role in Case setup.
 error-scan-unusable = This scan could not be used ({ $reason }). Re-import it or try another scan.
+
+## Anatomy step
+
+anatomy-turn = Turn 180°
+anatomy-turn-tip = Turn the crown half a turn about its occlusal axis
+anatomy-facing-unsure = The front of the arch is not certain, so the crown may face the wrong way.

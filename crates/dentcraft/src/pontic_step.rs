@@ -149,6 +149,8 @@ pub struct PonticBaseCard {
     pub adjusted: bool,
     /// A jaw scan for this pontic's arch is loaded.
     pub has_jaw_scan: bool,
+    /// The front of the arch is a guess and no abutment pair corrects it. Set by the app.
+    pub facing_unsure: bool,
     /// Measured distances of the shaped pontic base, once computed.
     pub report: Option<PonticBaseReport>,
     /// What the step is busy with.
@@ -325,14 +327,12 @@ pub fn place_pontic_template(
     } else {
         None
     };
-    let mut x = hint_from_frame.or(span_hint).unwrap_or_else(|| {
+    // The tooth numbers of two abutments say which way the span runs, so it beats the frame,
+    // whose front may be a guess.
+    let x = span_hint.or(hint_from_frame).unwrap_or_else(|| {
         let helper = if w.x.abs() < 0.8 { DVec3::X } else { DVec3::Y };
         (helper - w * helper.dot(w)).normalize()
     });
-    if let (Some(sh), Some(fh)) = (span_hint, hint_from_frame) {
-        // Align the mesiodistal axis with the span between abutments, keeping the facial sign.
-        x = if sh.dot(fh) < 0.0 { -sh } else { sh };
-    }
     let anchor = if neighbours.len() >= 2 {
         (neighbours[0].1 + neighbours[1].1) * 0.5
     } else if let Some(&(neighbour, only)) = neighbours.first() {
@@ -546,6 +546,8 @@ pub struct StepFrame<'a> {
     pub neighbours: Vec<(Fdi, DVec3)>,
     /// Tooth library source shared with the Anatomy step.
     pub library: LibrarySource,
+    /// The jaw is being oriented: the pontic waits for its frame to know which way to face.
+    pub orienting: bool,
 }
 
 /// The app side of the Pontic base step: worker jobs, shaped pontics and reports.
@@ -718,6 +720,7 @@ impl PonticStep {
             target_gap: effective_gap(design),
             adjusted: !design.is_default(),
             has_jaw_scan,
+            facing_unsure: false,
             report,
             busy: (current && self.busy()).then_some("Shaping pontic base\u{2026}"),
             error: self.error.clone().filter(|_| current),
@@ -780,7 +783,7 @@ impl PonticStep {
         let Some(key) = self.wanted.clone() else {
             return;
         };
-        if self.running || self.shown.as_ref() == Some(&key) || self.stuck() {
+        if f.orienting || self.running || self.shown.as_ref() == Some(&key) || self.stuck() {
             return;
         }
         let Some((_, jaw)) = f.jaw else {
@@ -1133,6 +1136,28 @@ mod tests {
     }
 
     #[test]
+    fn a_guessed_front_does_not_turn_a_pontic_between_two_abutments() {
+        let flat = TriMesh::new(
+            vec![DVec3::ZERO, DVec3::X * 30.0, DVec3::Y * 30.0],
+            vec![[0, 1, 2]],
+        );
+        let abutments = [
+            (t(46), DVec3::new(15.0, -8.0, 2.0)),
+            (t(44), DVec3::new(15.0, 8.0, 2.0)),
+        ];
+        let (_, facial) = place_pontic_template(
+            &crown(t(45), &ShapeParams::default()),
+            t(45),
+            &AnatomyDesign::default(),
+            &flat,
+            DVec3::Z,
+            Some(-DVec3::Y),
+            &abutments,
+        );
+        assert!(facial.dot(DVec3::X) > 0.99, "faces {facial}");
+    }
+
+    #[test]
     fn crown_and_card_invalidate_when_neighbour_anchors_move() {
         use std::path::PathBuf;
         use std::time::Duration;
@@ -1222,6 +1247,7 @@ mod tests {
                 occlusal: Some(DVec3::Z),
                 neighbours: old_neighbours.clone(),
                 library: LibrarySource::default(),
+                orienting: false,
             });
             if !step.busy() {
                 break;

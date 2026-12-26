@@ -91,7 +91,7 @@ impl AnatomyParam {
             Self::Width | Self::Depth | Self::Height => 50.0..=200.0,
             Self::CuspHeight => 30.0..=200.0,
             Self::Wear => 0.0..=100.0,
-            Self::Rotation => -90.0..=90.0,
+            Self::Rotation => -180.0..=180.0,
         }
     }
 
@@ -259,6 +259,19 @@ pub fn nudge(design: &mut Design, history: &mut History, tooth: Fdi, axis: usize
     *offset = ((*offset + delta) * 1000.0).round() / 1000.0;
     prune(design, tooth);
     history.record(&nudge_label(axis, delta), before, design, None);
+}
+
+/// Undo label of [`turn`].
+pub const TURN_LABEL: &str = "Turn crown 180°";
+
+/// Turns the crown of `tooth` half a turn about its occlusal axis, keeping the rotation within
+/// its range, and records the edit.
+pub fn turn(design: &mut Design, history: &mut History, tooth: Fdi) {
+    let before = design.clone();
+    let rotation = &mut design.teeth.entry(tooth).or_default().anatomy.rotation_deg;
+    *rotation += if *rotation > 0.0 { -180.0 } else { 180.0 };
+    prune(design, tooth);
+    history.record(TURN_LABEL, before, design, None);
 }
 
 /// Puts the crown of `tooth` back to the library shape and the automatic placement.
@@ -557,6 +570,8 @@ pub struct StepFrame<'a> {
     pub tooth: Option<Fdi>,
     /// The tooth's current inner surface, once computed.
     pub surface: Option<Arc<InnerSurface>>,
+    /// The jaw is being oriented: the crown waits for its frame to know which way to face.
+    pub orienting: bool,
 }
 
 /// Where the Anatomy step's crown templates come from: the user's tooth library, or DentCraft's
@@ -823,6 +838,7 @@ impl AnatomyStep {
             inner_failed: inner_error.is_some(),
             values: AnatomyParam::ALL.map(|p| p.get(&anatomy)),
             offset: anatomy.offset,
+            facing_unsure: false,
             adjusted: !anatomy.is_default(),
             report: self
                 .report
@@ -934,7 +950,7 @@ impl AnatomyStep {
         let Some(key) = self.wanted.clone() else {
             return;
         };
-        if self.running || self.shown.as_ref() == Some(&key) || self.stuck() {
+        if f.orienting || self.running || self.shown.as_ref() == Some(&key) || self.stuck() {
             return;
         }
         self.running = true;
@@ -1582,5 +1598,118 @@ mod tests {
             note.contains("13") && note.contains("parametric"),
             "unexpected fallback note: {note}"
         );
+    }
+
+    /// Runs the app's per-frame order (orientation, then crown) until the crown of `code` is
+    /// built on `scan`, and returns the facial direction it was placed with.
+    fn facial_without_a_frame(
+        case: &mut Case,
+        orient: &mut crate::orient_step::OrientStep,
+        code: u8,
+        scan: dentcraft_mesh::TriMesh,
+    ) -> DVec3 {
+        use crate::orient_step::{FrontHints, tests::object};
+        let tooth = t(code);
+        case.set_unit(tooth, RestorationKind::Crown);
+        let role = match tooth.arch() {
+            Arch::Upper => dentcraft_case::ScanRole::Upper,
+            Arch::Lower => dentcraft_case::ScanRole::Lower,
+        };
+        let objects = [object(1, role, scan)];
+        let surface = synthetic_inner();
+        let axis = surface.axis;
+        let mut history = History::default();
+        let mut step = AnatomyStep::new(None, LibrarySource::default());
+        for _ in 0..6000 {
+            orient.update(&mut case.design, &mut history);
+            let orienting =
+                orient.before_crown(&objects, &case.design, &[tooth], FrontHints::default());
+            step.update(StepFrame {
+                case,
+                tooth: Some(tooth),
+                surface: Some(surface.clone()),
+                orienting,
+            });
+            assert!(step.error.is_none(), "{:?}", step.error);
+            if !step.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let (_, mesial) = step.placed(case, tooth).expect("the crown was built");
+        axis.cross(mesial * template_sign(tooth))
+    }
+
+    #[test]
+    fn facing_without_a_jaw_frame_points_out_of_the_arch() {
+        // Where the tooth sits on an arch whose front is +Y, seen with the biting side (+Z)
+        // towards the viewer: the patient's left is -X on a lower jaw and +X on an upper one.
+        for (code, out) in [
+            (33, DVec3::new(-1.0, 1.0, 0.0)),
+            (43, DVec3::new(1.0, 1.0, 0.0)),
+            (23, DVec3::new(1.0, 1.0, 0.0)),
+            (36, DVec3::new(-1.0, 0.0, 0.0)),
+        ] {
+            let out = out.normalize();
+            // Turn the arch until the crown would face the tongue if world X were its mesial.
+            let turn = glam::DQuat::from_rotation_z(
+                (-std::f64::consts::FRAC_PI_2 - out.y.atan2(out.x)) + 0.3,
+            );
+            let mut scan = dentcraft_design::synthetic::arch(false);
+            for p in &mut scan.positions {
+                *p = turn * *p;
+            }
+            let out = turn * out;
+            assert!(out.y < -0.9, "world X must be a wrong answer");
+            let mut case = Case::new("facing");
+            let mut orient = crate::orient_step::OrientStep::new(None);
+            let facial = facial_without_a_frame(&mut case, &mut orient, code, scan);
+            let angle = facial.angle_between(out).to_degrees();
+            assert!(angle < 45.0, "tooth {code} faces {angle:.0}° off outward");
+            assert!(!orient.front_unsure(case.design.jaw_frame.as_ref()));
+        }
+    }
+
+    #[test]
+    fn facing_on_a_guessed_or_missing_front_still_builds_and_is_flagged() {
+        let quadrant = dentcraft_design::synthetic::open_arch_cut(1.3, 8.0);
+        // A sphere has no occlusal plane at all: the orientation fails.
+        let ball = dentcraft_mesh::TriMesh::uv_sphere(5.0, 24, 12);
+        for (scan, has_frame) in [(quadrant, true), (ball, false)] {
+            let mut case = Case::new("facing");
+            let mut orient = crate::orient_step::OrientStep::new(None);
+            facial_without_a_frame(&mut case, &mut orient, 36, scan);
+            assert_eq!(case.design.jaw_frame.is_some(), has_frame);
+            assert!(orient.front_unsure(case.design.jaw_frame.as_ref()));
+        }
+    }
+
+    #[test]
+    fn facing_turn_is_half_a_turn_within_the_range_and_undoes() {
+        for (from, to) in [(0.0, 180.0), (30.0, -150.0), (-30.0, 150.0), (180.0, 0.0)] {
+            let mut design = Design::default();
+            let mut history = History::default();
+            let tooth = t(33);
+            design.teeth.entry(tooth).or_default().anatomy.rotation_deg = from;
+            let before = design.clone();
+            turn(&mut design, &mut history, tooth);
+            let a = design
+                .teeth
+                .get(&tooth)
+                .map(|t| t.anatomy)
+                .unwrap_or_default();
+            assert_eq!(a.rotation_deg, to);
+            assert!(AnatomyParam::Rotation.range().contains(&a.rotation_deg));
+            let p = CrownPlacement {
+                origin: DVec3::ZERO,
+                occlusal: DVec3::Z,
+                mesial: DVec3::X,
+                scale: DVec3::ONE,
+            };
+            let was = adjust(p, tooth, &before.teeth[&tooth].anatomy).mesial;
+            assert!(close(adjust(p, tooth, &a).mesial, -was));
+            history.undo(&mut design);
+            assert_eq!(design, before);
+        }
     }
 }
