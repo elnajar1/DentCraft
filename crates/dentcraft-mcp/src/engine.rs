@@ -598,14 +598,14 @@ impl Engine {
             (curve, region, axis)
         };
 
+        let default_overrides = InnerSurfaceOverrides::default();
         let overrides = state
             .case
             .design
             .teeth
             .get(&tooth)
-            .map(|t| t.inner_surface)
-            .unwrap_or_default();
-        let mut inner_params = resolve_inner_params(&state.case.material, &overrides);
+            .map_or(&default_overrides, |t| &t.inner_surface);
+        let mut inner_params = resolve_inner_params(&state.case.material, overrides);
         if let Some(step) = args.grid_step_mm {
             if !step.is_finite() {
                 return Err("grid_step_mm must be finite".into());
@@ -1565,8 +1565,9 @@ fn build_case_info(state: &OpenCaseState) -> CaseInfoOutput {
         .map(|u| {
             let td = state.case.design.teeth.get(&u.tooth);
             let designed = state.teeth.get(&u.tooth);
-            let overrides = td.map(|t| t.inner_surface).unwrap_or_default();
-            let inner_p = resolve_inner_params(mat, &overrides);
+            let default_overrides = InnerSurfaceOverrides::default();
+            let overrides = td.map_or(&default_overrides, |t| &t.inner_surface);
+            let inner_p = resolve_inner_params(mat, overrides);
             let thickness = designed.map(|d| d.thickness).unwrap_or_default();
             let crown_p = resolve_crown_params(mat, &thickness);
             let contacts = td.map(|t| t.contacts).unwrap_or_default();
