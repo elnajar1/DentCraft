@@ -373,9 +373,7 @@ mod tests {
         let report = DesignReport::from_case(&case, &options);
         let json = report.to_json();
         let parsed = DesignReport::from_json(&json).unwrap();
-        // serde_json without `float_roundtrip` may shift arbitrary computed f64 bounds by 1 ULP;
-        // verify exact equality for metadata/parameters/checks, <= 1e-12 mm for mesh floats, and
-        // exact idempotence on a second round-trip.
+        // `dentcraft-case` enables serde_json's `float_roundtrip`, so every f64 reloads exactly.
         assert_eq!(parsed.format, report.format);
         assert_eq!(parsed.schema_version, report.schema_version);
         assert_eq!(parsed.case_id, report.case_id);

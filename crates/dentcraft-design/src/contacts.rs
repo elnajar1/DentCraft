@@ -249,6 +249,18 @@ fn distance(point: DVec3, other: &TriMesh, bvh: &Bvh) -> (f64, DVec3) {
     (hit.distance * sign, gradient)
 }
 
+/// Signed 3D distance (mm) from `point` to `other`, using the closest triangle's outward normal
+/// for the sign (negative on the back side).
+///
+/// `other_bvh` must have been built on unmodified `other`. Returns `NaN` when `point` is
+/// non-finite or `other_bvh` is empty.
+pub fn signed_distance_at(point: DVec3, other: &TriMesh, other_bvh: &Bvh) -> f64 {
+    if !point.is_finite() {
+        return f64::NAN;
+    }
+    distance(point, other, other_bvh).0
+}
+
 /// Distances in the order of `vertices`. Uses closest-face normal signs (see
 /// module documentation). `other_bvh` must have been built on unmodified `other`.
 /// This infallible API returns NaN for an invalid index/nonfinite query or an
@@ -827,4 +839,34 @@ pub fn adapt_to_neighbours(
         moved_area,
         thickness_ok,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_distance_at_measures_both_sides_and_handles_degenerate_inputs() {
+        // Plane z = 0 with outward normal +Z.
+        let plane = TriMesh::new(
+            vec![
+                DVec3::new(-4.0, -4.0, 0.0),
+                DVec3::new(4.0, -4.0, 0.0),
+                DVec3::new(4.0, 4.0, 0.0),
+                DVec3::new(-4.0, 4.0, 0.0),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let bvh = Bvh::build(&plane);
+        assert!(
+            (signed_distance_at(DVec3::new(0.5, -0.25, 0.35), &plane, &bvh) - 0.35).abs() < 1e-12
+        );
+        assert!(
+            (signed_distance_at(DVec3::new(-0.5, 0.75, -0.15), &plane, &bvh) + 0.15).abs() < 1e-12
+        );
+        assert!(signed_distance_at(DVec3::NAN, &plane, &bvh).is_nan());
+        let empty = TriMesh::default();
+        let empty_bvh = Bvh::build(&empty);
+        assert!(signed_distance_at(DVec3::ZERO, &empty, &empty_bvh).is_nan());
+    }
 }

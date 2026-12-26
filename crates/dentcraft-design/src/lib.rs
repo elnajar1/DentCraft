@@ -8,6 +8,7 @@ pub mod crown;
 pub mod error;
 pub mod inner;
 pub mod synthetic;
+pub mod thickness;
 
 mod geometry;
 mod margin_overhang;
@@ -35,7 +36,7 @@ pub use contacts::{
     AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, NEIGHBOUR_BEHIND_EXTREME_MM,
     NEIGHBOUR_BELOW_MARGIN_MM, NEIGHBOUR_BESIDE_CROWN_MM, NEIGHBOUR_BEYOND_EXTREME_MM,
     NEIGHBOUR_EXCLUDE_MM, NEIGHBOUR_KEEP_MM, NEIGHBOUR_MARGIN_GROW_MM, adapt_to_neighbours,
-    antagonist_near, crop_neighbours, signed_distance_map,
+    antagonist_near, crop_neighbours, signed_distance_at, signed_distance_map,
 };
 pub use crown::contacts;
 pub use crown::{
@@ -45,6 +46,10 @@ pub use crown::{
 pub use error::DesignError;
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
+pub use thickness::{
+    CrownThicknessQuery, THICKNESS_TOLERANCE_MM, ThicknessMeasurement, ThicknessSample,
+    crown_thickness_map, signed_wall_thickness_at, wall_thickness_map,
+};
 
 pub mod margin;
 pub mod orient;
