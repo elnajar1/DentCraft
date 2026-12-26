@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dentcraft_case::{Case, Fdi, Material, Scan, ScanRole};
+use dentcraft_case::{Case, CaseRepair, Fdi, Material, Scan, ScanRole};
 use dentcraft_mesh::Aabb;
 use dentcraft_render::{MeshId, ViewPreset};
 use dentcraft_workflow::{Session, StepId, plan};
@@ -920,12 +920,57 @@ impl DentCraftApp {
                 self.export.simplify = on;
                 return;
             }
+            StepAction::SetAxisZ(on) => {
+                self.export.axis_z = on;
+                return;
+            }
             StepAction::ExportStl => {
                 if let Some(dir) = rfd::FileDialog::new()
                     .set_title("Export crowns as STL")
                     .pick_folder()
                 {
-                    self.export.start(dir, &self.case.name, &self.export_plan());
+                    self.export.start(dir, &self.case, &self.export_plan());
+                }
+                return;
+            }
+            StepAction::ExportZip => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export case as ZIP")
+                    .add_filter("ZIP archive", &["zip"])
+                    .set_file_name(export_step::zip_file_name(&self.case.name))
+                    .save_file()
+                {
+                    let path = export_step::with_zip_extension(path);
+                    self.export
+                        .start_zip(path, self.case.clone(), &self.export_plan());
+                }
+                return;
+            }
+            StepAction::ExportMultiZip => {
+                if let Some(case_files) = rfd::FileDialog::new()
+                    .set_title("Select ready cases to include in ZIP")
+                    .add_filter("DentCraft case", &[document::EXTENSION])
+                    .pick_files()
+                    && !case_files.is_empty()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("Save multi-case ZIP")
+                        .add_filter("ZIP archive", &["zip"])
+                        .set_file_name("dentcraft_cases.zip")
+                        .save_file()
+                {
+                    let path = export_step::with_zip_extension(path);
+                    let plan = self.export_plan();
+                    let open_ready = plan
+                        .iter()
+                        .any(|i| i.crown.is_some())
+                        .then(|| (self.case.clone(), plan));
+                    self.export.start_multi_zip(
+                        path,
+                        open_ready,
+                        self.doc.path(),
+                        case_files,
+                        self.anatomy.tooth_library(),
+                    );
                 }
                 return;
             }
@@ -1290,7 +1335,7 @@ impl DentCraftApp {
                 return;
             }
             let plan = self.export_plan();
-            self.export.start(dir, &self.case.name, &plan);
+            self.export.start(dir, &self.case, &plan);
         }
     }
 
@@ -1438,10 +1483,13 @@ impl DentCraftApp {
     /// Opens a case file and re-imports its scans with their saved roles.
     fn open_case(&mut self, path: PathBuf) {
         match document::load(&path) {
-            Ok(case) => {
+            Ok((case, repairs)) => {
                 self.show_case(case);
                 self.doc = Document::at(path, &self.case);
                 self.remember_recent();
+                if let Some(message) = CaseRepair::note(&repairs) {
+                    self.toasts.push(Toast { message });
+                }
             }
             Err(err) => self.fail(err.to_string()),
         }
@@ -3821,6 +3869,16 @@ fn object_row(ui: &mut egui::Ui, obj: &mut SceneObject, hovered: bool, p: &Palet
         .size(SIZE_SMALL)
         .color(p.text_dim),
     );
+    if let Some(dropped) = obj.loaded().map(|l| l.collapsed_dropped).filter(|&n| n > 0) {
+        ui.label(
+            RichText::new(tr!(
+                "scan-collapsed-dropped",
+                count = group_thousands(dropped)
+            ))
+            .size(SIZE_SMALL)
+            .color(p.text_dim),
+        );
+    }
     remove
 }
 
@@ -4136,6 +4194,7 @@ mod tests {
             state: ObjectState::Ready(Box::new(Loaded {
                 bvh: Bvh::build(&jaw),
                 render: Arc::new(MeshData::from_mesh(&jaw)),
+                collapsed_dropped: 0,
                 mesh: jaw,
             })),
         }];
