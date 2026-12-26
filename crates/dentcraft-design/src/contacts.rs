@@ -19,6 +19,16 @@ use crate::{DesignError, InnerSurface, geometry::unit_axis};
 /// Residual distance accepted by the contact solver, in millimetres.
 pub const CONTACT_TOLERANCE_MM: f64 = 0.001;
 
+/// How contact adaptation modifies the outer crown surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdaptMode {
+    /// Smoothly deform a neighbourhood around the contact so morphology is preserved.
+    #[default]
+    ShapePreserving,
+    /// Trim only the intersecting or over-close region directly to the target distance.
+    PlainCut,
+}
+
 /// Contact distances and bounded deformation controls, all in mm.
 #[derive(Clone, Copy, Debug)]
 pub struct AdaptParams {
@@ -30,6 +40,8 @@ pub struct AdaptParams {
     pub influence_radius: f64,
     /// Maximum total displacement of any vertex from its input position.
     pub max_move: f64,
+    /// Whether to deform smoothly around contacts or plain-cut only the over-close area.
+    pub mode: AdaptMode,
 }
 
 impl Default for AdaptParams {
@@ -39,8 +51,96 @@ impl Default for AdaptParams {
             occlusal_clearance: 0.0,
             influence_radius: 1.5,
             max_move: 1.0,
+            mode: AdaptMode::ShapePreserving,
         }
     }
+}
+
+/// A spherical brush region protecting crown vertices from contact adaptation
+/// and disc trimming.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExclusionSphere {
+    /// Centre of the sphere in scan coordinates (mm).
+    pub center: DVec3,
+    /// Radius of the sphere in mm (must be finite and positive).
+    pub radius: f64,
+}
+
+/// Returns a per-vertex mask over `mesh.positions` marking every vertex inside
+/// any [`ExclusionSphere`]. Rejects non-finite coordinates or non-positive radii.
+pub fn exclusion_mask(
+    mesh: &TriMesh,
+    regions: &[ExclusionSphere],
+) -> Result<Vec<bool>, DesignError> {
+    for region in regions {
+        if !region.center.is_finite() || !region.radius.is_finite() || region.radius <= 0.0 {
+            return Err(DesignError::InvalidParameter("exclusion brush region"));
+        }
+    }
+    if regions.is_empty() {
+        return Ok(vec![false; mesh.positions.len()]);
+    }
+    Ok(mesh
+        .positions
+        .par_iter()
+        .map(|&p| {
+            p.is_finite()
+                && regions
+                    .iter()
+                    .any(|r| p.distance_squared(r.center) <= r.radius * r.radius)
+        })
+        .collect())
+}
+
+/// An interproximal cutting disc plane that trims a crown along `-normal`.
+///
+/// Non-excluded outer points within `radius` of the disc axis and extending past
+/// `center - normal * gap` are pushed back along `-normal` so that
+/// `(p - center).dot(normal) <= -gap`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CuttingDisc {
+    /// Centre of the disc in scan coordinates (mm).
+    pub center: DVec3,
+    /// Outward plane normal pointing toward the trimmed / neighbour side.
+    pub normal: DVec3,
+    /// Active radius of the disc in mm (must be positive).
+    pub radius: f64,
+    /// Requested clearance behind the disc plane in mm (`>= 0.0`).
+    pub gap: f64,
+    /// Maximum vertex displacement allowed during the trim in mm (`>= 0.0`).
+    pub max_move: f64,
+}
+
+impl CuttingDisc {
+    /// Creates a cutting disc with a 2.0 mm maximum displacement bound.
+    pub fn new(center: DVec3, normal: DVec3, radius: f64, gap: f64) -> Self {
+        Self {
+            center,
+            normal,
+            radius,
+            gap,
+            max_move: 2.0,
+        }
+    }
+}
+
+/// Result of trimming a crown with an interproximal [`CuttingDisc`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiscTrimReport {
+    /// Maximum signed excursion `(p - center)·normal` among non-excluded outer
+    /// points inside the disc cylinder after trimming (negative means behind the
+    /// plane). `None` if no non-excluded outer point lay inside the disc cylinder.
+    pub max_excursion: Option<f64>,
+    /// Minimum clearance from the trimmed crown (inside the disc cylinder) to the
+    /// disc plane, equal to `-max_excursion` (positive means behind the plane).
+    pub min_clearance: Option<f64>,
+    /// Original area (mm²) of outer triangles incident to moved vertices.
+    pub moved_area: f64,
+    /// Maximum vertex displacement applied during the trim (mm).
+    pub max_displacement: f64,
+    /// False if a thickness constraint prevented reaching `disc.gap` everywhere
+    /// inside the disc cylinder.
+    pub thickness_ok: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -334,7 +434,14 @@ impl Scan<'_> {
         let queries: Vec<_> = self.vertices.iter().map(|v| v.1).collect();
         let mut amounts: Vec<_> = queries
             .iter()
-            .map(|q| (self.target - q.0).max(0.0))
+            .enumerate()
+            .map(|(v, q)| {
+                if locked[v] {
+                    0.0
+                } else {
+                    (self.target - q.0).max(0.0)
+                }
+            })
             .collect();
         self.faces.resize(outer.triangles.len(), None);
         // Cache validity depends on positions only: the other scan and target
@@ -367,6 +474,9 @@ impl Scan<'_> {
                         .sum();
                     if denominator > 1e-12 {
                         for i in 0..3 {
+                            if locked[tri[i] as usize] {
+                                continue;
+                            }
                             corrections[i] = corrections[i]
                                 .max((missing - covered).max(0.0) * w[i] * slopes[i] / denominator);
                         }
@@ -384,7 +494,9 @@ impl Scan<'_> {
             minimum = minimum.min(face.minimum);
             for (&vertex, &correction) in tri.iter().zip(&face.corrections) {
                 let v = vertex as usize;
-                amounts[v] = amounts[v].max((self.target - queries[v].0).max(0.0) + correction);
+                if !locked[v] {
+                    amounts[v] = amounts[v].max((self.target - queries[v].0).max(0.0) + correction);
+                }
             }
         }
         ContactField {
@@ -406,7 +518,8 @@ impl Scan<'_> {
             mut amounts,
             minimum,
         } = self.inspect(outer, locked);
-        let growing = self.grow && minimum > self.target + 0.0001;
+        let growing =
+            self.grow && adapt.mode == AdaptMode::ShapePreserving && minimum > self.target + 0.0001;
         if growing
             && let Some((v, q)) = queries
                 .iter()
@@ -417,7 +530,9 @@ impl Scan<'_> {
         {
             amounts[v] = q.0 - self.target;
         }
-        spread(&mut amounts, original, locked, adapt.influence_radius);
+        if adapt.mode == AdaptMode::ShapePreserving {
+            spread(&mut amounts, original, locked, adapt.influence_radius);
+        }
         amounts
             .into_iter()
             .zip(queries)
@@ -432,44 +547,52 @@ impl Scan<'_> {
             .collect()
     }
 }
-/// Adapt the outer cap, preserving inner and cervical vertices bit-for-bit.
-/// Input must be an unmodified `build_crown` assembly for this `inner` (or an
-/// earlier adaptation). Invalid inputs/errors leave the entire crown unchanged.
-/// Unreachable or conflicting contacts retain their measured residual distances.
-/// A conservative line search stops at the first thickness/fold constraint;
-/// this does not promise a global optimum for mutually incompatible scans.
-#[allow(clippy::too_many_arguments)]
-pub fn adapt_to_neighbours(
-    crown: &mut Crown,
-    inner: &InnerSurface,
-    params: &CrownParams,
-    adapt: &AdaptParams,
-    mesial: Option<&TriMesh>,
-    distal: Option<&TriMesh>,
-    antagonist: Option<&TriMesh>,
-) -> Result<AdaptReport, DesignError> {
-    if !adapt.proximal_contact.is_finite()
-        || !adapt.occlusal_clearance.is_finite()
-        || !adapt.influence_radius.is_finite()
-        || adapt.influence_radius <= 0.0
-        || !adapt.max_move.is_finite()
-        || adapt.max_move < 0.0
-        || [
-            params.margin_thickness,
-            params.min_wall,
-            params.min_occlusal,
-            params.thickness_ramp,
-        ]
-        .iter()
-        .any(|v| !v.is_finite() || *v <= 0.0)
+
+fn face_valid(mesh: &TriMesh, index: usize, reference: DVec3, polar: Polar) -> bool {
+    let cross = mesh.triangle_cross(index);
+    let [a, b, c] = mesh.triangle(index);
+    cross.is_finite()
+        && cross.length_squared() >= 1e-24
+        && cross.dot(reference) > 0.0
+        && cross.dot((a + b + c) / 3.0 - polar.origin + polar.z * 0.01) > 0.0
+}
+
+struct OuterSetup<'a> {
+    offset: usize,
+    inner_edges: Vec<[u32; 2]>,
+    edges: Vec<[u32; 2]>,
+    outer: TriMesh,
+    original: TriMesh,
+    locked: Vec<bool>,
+    has_user_excluded: bool,
+    reference: Vec<DVec3>,
+    polar: Polar,
+    thickness: Thickness<'a>,
+    initial_min: f64,
+}
+
+fn prepare_outer<'a>(
+    crown: &Crown,
+    inner: &'a InnerSurface,
+    params: &'a CrownParams,
+    excluded: &[bool],
+) -> Result<OuterSetup<'a>, DesignError> {
+    if [
+        params.margin_thickness,
+        params.min_wall,
+        params.min_occlusal,
+        params.thickness_ramp,
+    ]
+    .iter()
+    .any(|v| !v.is_finite() || *v <= 0.0)
         || params.margin_thickness > params.min_wall.min(params.min_occlusal)
     {
-        return Err(DesignError::InvalidParameter("contact adaptation controls"));
+        return Err(DesignError::InvalidParameter("crown thicknesses"));
     }
     validate_mesh(&crown.mesh)?;
     validate_mesh(&inner.mesh)?;
-    for scan in [mesial, distal, antagonist].into_iter().flatten() {
-        validate_mesh(scan)?;
+    if !excluded.is_empty() && excluded.len() != crown.mesh.positions.len() {
+        return Err(DesignError::InvalidParameter("excluded vertex mask length"));
     }
     let axis = unit_axis(inner.axis)?;
     let inner_edges = validate_surface(&inner.mesh, &inner.boundary)?;
@@ -484,7 +607,7 @@ pub fn adapt_to_neighbours(
     {
         return Err(DesignError::InvalidCrownSurface);
     }
-    let mut outer = TriMesh::new(
+    let outer = TriMesh::new(
         crown.mesh.positions[offset..].to_vec(),
         crown
             .mesh
@@ -503,6 +626,17 @@ pub fn adapt_to_neighbours(
     let mut locked = vec![false; outer.positions.len()];
     for &v in &loops[0] {
         locked[v as usize] = true;
+    }
+    let mut has_user_excluded = false;
+    if !excluded.is_empty() {
+        for (v, is_locked) in locked.iter_mut().enumerate() {
+            if excluded[offset + v] {
+                if !*is_locked {
+                    has_user_excluded = true;
+                }
+                *is_locked = true;
+            }
+        }
     }
     let reference: Vec<_> = (0..outer.triangles.len())
         .map(|i| outer.triangle_cross(i))
@@ -530,6 +664,227 @@ pub fn adapt_to_neighbours(
     if initial.1 > 0.001 {
         return Err(DesignError::CrownThickness { deficit: initial.1 });
     }
+    Ok(OuterSetup {
+        offset,
+        inner_edges,
+        edges,
+        outer,
+        original,
+        locked,
+        has_user_excluded,
+        reference,
+        polar,
+        thickness,
+        initial_min: initial.0,
+    })
+}
+
+struct GuardedStep {
+    accepted_min: f64,
+    thickness_blocked: bool,
+    progress: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_guarded_step(
+    outer: &mut TriMesh,
+    previous: &[DVec3],
+    proposed: &mut [DVec3],
+    locked: &[bool],
+    reference: &[DVec3],
+    polar: Polar,
+    thickness: &mut Thickness<'_>,
+    current_min: f64,
+    local_damping: bool,
+) -> GuardedStep {
+    let mut thickness_blocked = false;
+    if local_damping {
+        for _ in 0..10 {
+            outer.positions.copy_from_slice(proposed);
+            let mut bad_vertex = vec![false; previous.len()];
+            let mut any_bad_face = false;
+            for (f, &ref_n) in reference.iter().enumerate() {
+                if !face_valid(outer, f, ref_n, polar) {
+                    any_bad_face = true;
+                    for &v in &outer.triangles[f] {
+                        if !locked[v as usize] {
+                            bad_vertex[v as usize] = true;
+                        }
+                    }
+                }
+            }
+            if !any_bad_face {
+                let measured = thickness.measure(outer);
+                if measured.1 <= 0.001 {
+                    let progress = previous
+                        .iter()
+                        .zip(&outer.positions)
+                        .map(|(a, b)| a.distance(*b))
+                        .fold(0.0, f64::max);
+                    return GuardedStep {
+                        accepted_min: measured.0,
+                        thickness_blocked,
+                        progress,
+                    };
+                }
+                thickness_blocked = true;
+                for (f, cache) in thickness.cache.iter().enumerate() {
+                    if cache.is_some_and(|c| c.result.1 > 0.001) {
+                        for &v in &outer.triangles[f] {
+                            if !locked[v as usize] {
+                                bad_vertex[v as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut damped = false;
+            for v in 0..previous.len() {
+                if bad_vertex[v] && proposed[v] != previous[v] {
+                    let mid = previous[v].lerp(proposed[v], 0.5);
+                    proposed[v] = if mid.distance(previous[v]) < 1e-5 {
+                        previous[v]
+                    } else {
+                        mid
+                    };
+                    damped = true;
+                }
+            }
+            if !damped {
+                break;
+            }
+        }
+    }
+    let mut lo = 0.0;
+    let mut hi = 1.0;
+    let mut alpha = 1.0;
+    let mut accepted_min = current_min;
+    // First try the whole field; bisect only when a safety constraint binds.
+    for _ in 0..13 {
+        for v in 0..previous.len() {
+            outer.positions[v] = if proposed[v] == previous[v] {
+                previous[v]
+            } else {
+                previous[v].lerp(proposed[v], alpha)
+            };
+        }
+        let valid_faces = check_faces(outer, reference, polar).is_ok();
+        let measured = if valid_faces {
+            thickness.measure(outer)
+        } else {
+            (0.0, f64::INFINITY)
+        };
+        if valid_faces && measured.1 <= 0.001 {
+            lo = alpha;
+            accepted_min = measured.0;
+            if alpha == 1.0 {
+                break;
+            }
+        } else {
+            if valid_faces {
+                thickness_blocked = true;
+            }
+            hi = alpha;
+        }
+        alpha = (lo + hi) * 0.5;
+    }
+    let mut progress = 0.0_f64;
+    for v in 0..previous.len() {
+        outer.positions[v] = if lo == 0.0 || proposed[v] == previous[v] {
+            previous[v]
+        } else {
+            previous[v].lerp(proposed[v], lo)
+        };
+        progress = progress.max(previous[v].distance(outer.positions[v]));
+    }
+    GuardedStep {
+        accepted_min,
+        thickness_blocked,
+        progress,
+    }
+}
+
+fn moved_outer_area(original: &TriMesh, outer: &TriMesh) -> f64 {
+    original
+        .triangles
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.iter()
+                .any(|&v| original.positions[v as usize] != outer.positions[v as usize])
+        })
+        .map(|(i, _)| original.triangle_cross(i).length() * 0.5)
+        .sum()
+}
+
+/// Adapt the outer cap, preserving inner and cervical vertices bit-for-bit.
+/// Input must be an unmodified `build_crown` assembly for this `inner` (or an
+/// earlier adaptation). Invalid inputs/errors leave the entire crown unchanged.
+/// Unreachable or conflicting contacts retain their measured residual distances.
+/// A conservative line search stops at the first thickness/fold constraint;
+/// this does not promise a global optimum for mutually incompatible scans.
+#[allow(clippy::too_many_arguments)]
+pub fn adapt_to_neighbours(
+    crown: &mut Crown,
+    inner: &InnerSurface,
+    params: &CrownParams,
+    adapt: &AdaptParams,
+    mesial: Option<&TriMesh>,
+    distal: Option<&TriMesh>,
+    antagonist: Option<&TriMesh>,
+) -> Result<AdaptReport, DesignError> {
+    adapt_to_neighbours_with_exclusions(
+        crown,
+        inner,
+        params,
+        adapt,
+        &[],
+        mesial,
+        distal,
+        antagonist,
+    )
+}
+
+/// Like [`adapt_to_neighbours`], additionally preserving every vertex marked
+/// `true` in `excluded` bit-for-bit. `excluded` may be empty (no extra
+/// exclusions) or have length equal to `crown.mesh.positions.len()`.
+#[allow(clippy::too_many_arguments)]
+pub fn adapt_to_neighbours_with_exclusions(
+    crown: &mut Crown,
+    inner: &InnerSurface,
+    params: &CrownParams,
+    adapt: &AdaptParams,
+    excluded: &[bool],
+    mesial: Option<&TriMesh>,
+    distal: Option<&TriMesh>,
+    antagonist: Option<&TriMesh>,
+) -> Result<AdaptReport, DesignError> {
+    if !adapt.proximal_contact.is_finite()
+        || !adapt.occlusal_clearance.is_finite()
+        || !adapt.influence_radius.is_finite()
+        || adapt.influence_radius <= 0.0
+        || !adapt.max_move.is_finite()
+        || adapt.max_move < 0.0
+    {
+        return Err(DesignError::InvalidParameter("contact adaptation controls"));
+    }
+    for scan in [mesial, distal, antagonist].into_iter().flatten() {
+        validate_mesh(scan)?;
+    }
+    let OuterSetup {
+        offset,
+        inner_edges,
+        edges,
+        mut outer,
+        original,
+        locked,
+        has_user_excluded,
+        reference,
+        polar,
+        mut thickness,
+        initial_min,
+    } = prepare_outer(crown, inner, params, excluded)?;
+
     let mut scans: Vec<_> = [mesial, distal, antagonist]
         .into_iter()
         .enumerate()
@@ -542,21 +897,22 @@ pub fn adapt_to_neighbours(
                 } else {
                     adapt.proximal_contact
                 },
-                grow: i != 2,
+                grow: i != 2 && adapt.mode == AdaptMode::ShapePreserving,
                 faces: Vec::new(),
                 vertices: Vec::new(),
             })
         })
         .collect();
 
+    let local_damping = has_user_excluded || adapt.mode == AdaptMode::PlainCut;
     let mut thickness_ok = true;
-    let mut minimum = initial.0;
+    let mut minimum = initial_min;
     for _ in 0..8 {
         let mut progress = 0.0_f64;
         for scan in scans.iter_mut().flatten() {
             let moves = scan.proposal(&outer, &original, &locked, adapt);
             let previous = outer.positions.clone();
-            let proposed: Vec<_> = previous
+            let mut proposed: Vec<_> = previous
                 .iter()
                 .zip(&moves)
                 .zip(&original.positions)
@@ -575,48 +931,22 @@ pub fn adapt_to_neighbours(
             {
                 continue;
             }
-            let mut lo = 0.0;
-            let mut hi = 1.0;
-            let mut alpha = 1.0;
-            let mut accepted_min = minimum;
-            // First try the whole field; bisect only when a safety constraint binds.
-            for _ in 0..13 {
-                for v in 0..previous.len() {
-                    outer.positions[v] = if proposed[v] == previous[v] {
-                        previous[v]
-                    } else {
-                        previous[v].lerp(proposed[v], alpha)
-                    };
-                }
-                let valid_faces = check_faces(&outer, &reference, polar).is_ok();
-                let measured = if valid_faces {
-                    thickness.measure(&outer)
-                } else {
-                    (0.0, f64::INFINITY)
-                };
-                if valid_faces && measured.1 <= 0.001 {
-                    lo = alpha;
-                    accepted_min = measured.0;
-                    if alpha == 1.0 {
-                        break;
-                    }
-                } else {
-                    if valid_faces {
-                        thickness_ok = false;
-                    }
-                    hi = alpha;
-                }
-                alpha = (lo + hi) * 0.5;
+            let step = apply_guarded_step(
+                &mut outer,
+                &previous,
+                &mut proposed,
+                &locked,
+                &reference,
+                polar,
+                &mut thickness,
+                minimum,
+                local_damping,
+            );
+            if step.thickness_blocked {
+                thickness_ok = false;
             }
-            for v in 0..previous.len() {
-                outer.positions[v] = if lo == 0.0 || proposed[v] == previous[v] {
-                    previous[v]
-                } else {
-                    previous[v].lerp(proposed[v], lo)
-                };
-                progress = progress.max(previous[v].distance(outer.positions[v]));
-            }
-            minimum = accepted_min;
+            minimum = step.accepted_min;
+            progress = progress.max(step.progress);
         }
         if progress < 0.0001 {
             break;
@@ -641,16 +971,7 @@ pub fn adapt_to_neighbours(
     }) {
         thickness_ok = true;
     }
-    let moved_area = original
-        .triangles
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| {
-            t.iter()
-                .any(|&v| original.positions[v as usize] != outer.positions[v as usize])
-        })
-        .map(|(i, _)| original.triangle_cross(i).length() * 0.5)
-        .sum();
+    let moved_area = moved_outer_area(&original, &outer);
     // Commit only after every geometric check succeeds.
     let mut result = crown.mesh.clone();
     result.positions[offset..].copy_from_slice(&outer.positions);
@@ -664,6 +985,169 @@ pub fn adapt_to_neighbours(
         distal_contact: distances[1],
         min_occlusal_distance: distances[2],
         moved_area,
+        thickness_ok,
+    })
+}
+
+/// Trim a crown's outer surface against an interproximal cutting disc plane.
+///
+/// Non-excluded outer vertices within `disc.radius` of the disc axis and past
+/// `disc.center - normal * disc.gap` are pushed along `-normal` so that every
+/// trimmed point satisfies `(p - disc.center)·normal <= -disc.gap`, leaving
+/// at least `disc.gap` clearance behind the disc plane. Inner, cervical and
+/// `excluded` vertices remain bit-for-bit unchanged. Minimum thickness and
+/// fold-free surface validity are enforced; invalid inputs leave `crown`
+/// unchanged.
+pub fn trim_with_disc(
+    crown: &mut Crown,
+    inner: &InnerSurface,
+    params: &CrownParams,
+    disc: &CuttingDisc,
+    excluded: &[bool],
+) -> Result<DiscTrimReport, DesignError> {
+    if !disc.center.is_finite()
+        || !disc.radius.is_finite()
+        || disc.radius <= 0.0
+        || !disc.gap.is_finite()
+        || disc.gap < 0.0
+        || !disc.max_move.is_finite()
+        || disc.max_move < 0.0
+    {
+        return Err(DesignError::InvalidParameter("cutting disc controls"));
+    }
+    let normal = unit_axis(disc.normal)?;
+    let OuterSetup {
+        offset,
+        inner_edges,
+        edges,
+        mut outer,
+        original,
+        locked,
+        reference,
+        polar,
+        mut thickness,
+        initial_min,
+        ..
+    } = prepare_outer(crown, inner, params, excluded)?;
+
+    let rim = (disc.radius * 0.15).clamp(0.25, 1.0);
+    let mut thickness_ok = true;
+    let mut minimum = initial_min;
+
+    for _ in 0..4 {
+        let previous = outer.positions.clone();
+        let mut proposed = previous.clone();
+        let mut any_move = false;
+        for v in 0..previous.len() {
+            if locked[v] {
+                continue;
+            }
+            let p = previous[v];
+            let rel = p - disc.center;
+            let along = rel.dot(normal);
+            let excess = along + disc.gap;
+            if excess <= 0.00001 {
+                continue;
+            }
+            let radial = (rel - normal * along).length();
+            let weight = if radial <= disc.radius {
+                1.0
+            } else if radial < disc.radius + rim {
+                falloff((radial - disc.radius) / rim)
+            } else {
+                0.0
+            };
+            if weight <= 0.0 {
+                continue;
+            }
+            let target_pos = p - normal * (excess * weight);
+            let start = original.positions[v];
+            let clamped = start + (target_pos - start).clamp_length_max(disc.max_move);
+            if clamped.distance(p) >= 1e-7 {
+                proposed[v] = clamped;
+                any_move = true;
+            }
+        }
+        if !any_move {
+            break;
+        }
+        let step = apply_guarded_step(
+            &mut outer,
+            &previous,
+            &mut proposed,
+            &locked,
+            &reference,
+            polar,
+            &mut thickness,
+            minimum,
+            true,
+        );
+        if step.thickness_blocked {
+            thickness_ok = false;
+        }
+        minimum = step.accepted_min;
+        if step.progress < 0.0001 {
+            break;
+        }
+    }
+
+    check_faces(&outer, &reference, polar)?;
+    check_crossings(&outer, &inner.mesh, &thickness.bvh, &edges, &inner_edges)?;
+
+    // Measure worst signed excursion across unlocked outer vertices and
+    // triangle interiors inside the active disc cylinder.
+    let mut max_excursion = f64::NEG_INFINITY;
+    for (v, &p) in outer.positions.iter().enumerate() {
+        if locked[v] {
+            continue;
+        }
+        let rel = p - disc.center;
+        let along = rel.dot(normal);
+        let radial = (rel - normal * along).length();
+        if radial <= disc.radius {
+            max_excursion = max_excursion.max(along);
+        }
+    }
+    for tri in &outer.triangles {
+        if tri.iter().any(|&v| locked[v as usize]) {
+            continue;
+        }
+        let p = tri.map(|v| outer.positions[v as usize]);
+        for w in face_samples(p) {
+            let pt = p[0] * w[0] + p[1] * w[1] + p[2] * w[2];
+            let rel = pt - disc.center;
+            let along = rel.dot(normal);
+            let radial = (rel - normal * along).length();
+            if radial <= disc.radius {
+                max_excursion = max_excursion.max(along);
+            }
+        }
+    }
+    let max_excursion = max_excursion.is_finite().then_some(max_excursion);
+    if max_excursion.is_none_or(|e| e <= -disc.gap + CONTACT_TOLERANCE_MM) {
+        thickness_ok = true;
+    }
+
+    let moved_area = moved_outer_area(&original, &outer);
+    let max_displacement = original
+        .positions
+        .iter()
+        .zip(&outer.positions)
+        .map(|(a, b)| a.distance(*b))
+        .fold(0.0, f64::max);
+
+    let mut result = crown.mesh.clone();
+    result.positions[offset..].copy_from_slice(&outer.positions);
+    if result.signed_volume() <= 0.0 {
+        return Err(DesignError::CrownIntersection);
+    }
+    crown.mesh = result;
+    crown.report.min_thickness = minimum;
+    Ok(DiscTrimReport {
+        max_excursion,
+        min_clearance: max_excursion.map(|e| -e),
+        moved_area,
+        max_displacement,
         thickness_ok,
     })
 }

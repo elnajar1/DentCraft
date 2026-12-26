@@ -238,7 +238,7 @@ pub fn build_app_report(input: &AppReportInput<'_>, target_dir: &Path) -> Design
         let tooth = unit.tooth;
         let design = input.case.design.teeth.get(&tooth);
         let margin = design.and_then(|t| t.margin.as_deref());
-        let contact_targets = design.map(|t| t.contacts).unwrap_or_default();
+        let contact_targets = design.map(|t| t.contacts.clone()).unwrap_or_default();
         let library = Some(input.anatomy.library_label_for(input.case, tooth));
 
         let anatomy_crown: Option<Arc<Crown>> = input.anatomy.crown(input.case, tooth);
@@ -360,6 +360,7 @@ mod tests {
             mesial: Some(-0.0195),
             distal: Some(-0.0205),
             occlusal: Some(0.01),
+            disc_clearance: None,
             moved_area: 14.5,
             thickness_ok: true,
         };
@@ -370,7 +371,7 @@ mod tests {
             margin: Some(&margin),
             crown_report: Some(crown.report),
             contact_report: Some(contact_report),
-            contact_targets: d.contacts,
+            contact_targets: d.contacts.clone(),
             library: Some("DentCraft parametric".into()),
         });
         let mut options = ReportOptions {

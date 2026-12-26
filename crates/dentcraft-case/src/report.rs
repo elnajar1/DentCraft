@@ -638,7 +638,7 @@ fn unit_parameters(
         library,
     };
 
-    let ct = design.map(|d| d.contacts).unwrap_or_default();
+    let ct = design.map(|d| d.contacts.clone()).unwrap_or_default();
     let contacts = ContactParameters {
         proximal_contact_mm: ct.proximal_contact,
         occlusal_clearance_mm: ct.occlusal_clearance,
@@ -1577,6 +1577,7 @@ mod tests {
         d14.contacts = ContactDesign {
             proximal_contact: -0.03,
             occlusal_clearance: 0.05,
+            ..Default::default()
         };
         case
     }

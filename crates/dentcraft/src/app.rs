@@ -891,6 +891,99 @@ impl DentCraftApp {
                 self.contacts.end_drag(&mut self.history);
                 return;
             }
+            StepAction::SetContactMode(mode) => {
+                if let Some(tooth) = self.tooth {
+                    self.contacts
+                        .set_mode(&mut self.case.design, &mut self.history, tooth, mode);
+                }
+                return;
+            }
+            StepAction::SetContactsSubTool(sub_tool) => {
+                self.contacts.set_sub_tool(sub_tool);
+                return;
+            }
+            StepAction::SetExcludeBrushErase(erase) => {
+                self.contacts.set_brush_erase(erase);
+                return;
+            }
+            StepAction::SetExcludeBrushRadius(radius) => {
+                self.contacts.set_brush_radius(radius);
+                return;
+            }
+            StepAction::ClearContactExclusions => {
+                if let Some(tooth) = self.tooth {
+                    self.contacts
+                        .clear_exclusions(&mut self.case.design, &mut self.history, tooth);
+                }
+                return;
+            }
+            StepAction::PlaceContactDisc(mesial_side) => {
+                if let Some(tooth) = self.tooth
+                    && let Some((base, mesial)) = self.anatomy.placed(&self.case, tooth)
+                {
+                    let crown = self
+                        .contacts
+                        .adapted(&self.case, &self.objects, tooth, &base)
+                        .unwrap_or(base);
+                    self.contacts.place_disc(
+                        &mut self.case.design,
+                        &mut self.history,
+                        tooth,
+                        &crown.mesh,
+                        mesial,
+                        mesial_side,
+                    );
+                }
+                return;
+            }
+            StepAction::RemoveContactDisc => {
+                if let Some(tooth) = self.tooth {
+                    self.contacts
+                        .remove_disc(&mut self.case.design, &mut self.history, tooth);
+                }
+                return;
+            }
+            StepAction::FlipContactDisc => {
+                if let Some(tooth) = self.tooth {
+                    self.contacts
+                        .flip_disc(&mut self.case.design, &mut self.history, tooth);
+                }
+                return;
+            }
+            StepAction::AlignContactDiscAxis => {
+                if let Some(tooth) = self.tooth {
+                    self.contacts.align_disc_to_axis(
+                        &mut self.case.design,
+                        &mut self.history,
+                        tooth,
+                    );
+                }
+                return;
+            }
+            StepAction::SetContactDiscGap(gap, dragging) => {
+                if let Some(tooth) = self.tooth {
+                    self.contacts.set_disc_gap(
+                        &mut self.case.design,
+                        &mut self.history,
+                        tooth,
+                        gap,
+                        dragging,
+                    );
+                }
+                return;
+            }
+            StepAction::SetContactDiscRadius(radius, dragging) => {
+                if let Some(tooth) = self.tooth {
+                    self.contacts.set_disc_radius(
+                        &mut self.case.design,
+                        &mut self.history,
+                        tooth,
+                        radius,
+                        dragging,
+                    );
+                }
+                return;
+            }
             StepAction::MapReference(reference) => {
                 self.contacts.reference = reference;
                 return;
@@ -3094,6 +3187,8 @@ impl DentCraftApp {
             parts,
             lines,
         };
+        self.contacts
+            .set_shift_held(ui.input(|i| i.modifiers.shift));
         let out = self.viewport.show(ui, rect, scene, &mut self.tools);
         if let Some(click) = out.selection {
             let pick = selection::Pick {
@@ -3217,13 +3312,17 @@ impl DentCraftApp {
                 _ => None,
             }
         });
+        let placed = tooth.and_then(|t| self.anatomy.placed(&self.case, t));
+        let surface = tooth.and_then(|t| self.inner.surface(t));
+        let prep = tooth.and_then(|t| self.inner.prep(t));
         self.contacts.update(contacts_step::StepFrame {
-            case: &self.case,
+            case: &mut self.case,
+            history: &mut self.history,
             objects: &self.objects,
             tooth,
-            placed: tooth.and_then(|t| self.anatomy.placed(&self.case, t)),
-            surface: tooth.and_then(|t| self.inner.surface(t)),
-            prep: tooth.and_then(|t| self.inner.prep(t)),
+            placed,
+            surface,
+            prep,
             jaw,
         });
         self.update_color_maps(maps_allowed);
