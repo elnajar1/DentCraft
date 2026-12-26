@@ -40,6 +40,7 @@ use crate::pontic_step::{self, PONTIC_BASE, PonticStep};
 use crate::recovery::{self, Autosave};
 use crate::report::{self, AppReportInput};
 use crate::selection::{self, Object as SelectedObject, Selection};
+use crate::start_screen::{self, RECENT_KEY, RecentCase, RecentCases, StartAction};
 use crate::step_parameters;
 use crate::theme::{self, Palette, RADIUS_LG, SIZE_SMALL, ThemeKind};
 use crate::toolbar::{self, Command, ToolbarView, WorkspaceMenu};
@@ -240,6 +241,8 @@ pub struct DentCraftApp {
     about_open: bool,
     /// Open and collapsed sections of the side panels.
     sections: Sections,
+    /// The cases opened or saved last, offered on the start screen.
+    recent: RecentCases,
     /// The active viewport tool.
     tools: Tools,
     /// Points from `--measure`, waiting for the scans to load.
@@ -334,6 +337,10 @@ impl DentCraftApp {
             .and_then(|s| s.get_string(SECTIONS_KEY))
             .map(|k| Sections::from_key(&k))
             .unwrap_or_default();
+        let recent = storage
+            .and_then(|s| s.get_string(RECENT_KEY))
+            .map(|k| RecentCases::from_key(&k))
+            .unwrap_or_default();
         let theme = start.theme.or(stored).unwrap_or_default();
         theme::install(&cc.egui_ctx, theme);
         let stored_language = storage
@@ -374,6 +381,7 @@ impl DentCraftApp {
             case_setup: false,
             about_open: start.about_open,
             sections,
+            recent,
             tools: Tools::default(),
             pending_measure: start.measure,
             margin: MarginStep::new(Some(cc.egui_ctx.clone())),
@@ -430,10 +438,12 @@ impl DentCraftApp {
                 exit_code: start.exit_code.clone(),
             }),
         };
-        if let Some(path) = start.case {
+        let start_case = start.case;
+        let start_files = start.files;
+        if let Some(path) = start_case.clone() {
             app.open_case(path);
         }
-        app.import(start.files);
+        app.import(start_files.clone());
         for role in start.hide {
             objects::set_role_visible(&mut app.objects, role, false);
         }
@@ -442,8 +452,11 @@ impl DentCraftApp {
                 message: format!("Autosave is off: {reason}"),
             });
         }
-        // A scripted run of a case with units (or `--open about`) skips auto-opening case setup.
-        app.case_setup = start.case_setup_open || (!start.about_open && app.case.units.is_empty());
+        // A scripted run of a case with units (or `--open about`) skips auto-opening case setup,
+        // and so does a start without a case or scans, which shows the start screen.
+        let without_case = start_case.is_none() && start_files.is_empty();
+        app.case_setup = start.case_setup_open
+            || (!start.about_open && !without_case && app.case.units.is_empty());
         app
     }
 
@@ -1410,6 +1423,11 @@ impl DentCraftApp {
         else {
             return;
         };
+        self.request_open_path(path);
+    }
+
+    /// Opens the case file at `path`, asking first when the open case has unsaved changes.
+    fn request_open_path(&mut self, path: PathBuf) {
         if self.is_dirty() {
             self.confirm_discard = Some(Discard::Open(path));
         } else {
@@ -1423,9 +1441,28 @@ impl DentCraftApp {
             Ok(case) => {
                 self.show_case(case);
                 self.doc = Document::at(path, &self.case);
+                self.remember_recent();
             }
             Err(err) => self.fail(err.to_string()),
         }
+    }
+
+    /// Puts the open case's file first on the recent list.
+    fn remember_recent(&mut self) {
+        if let Some(path) = self.doc.path() {
+            let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+            self.recent.touch(RecentCase::of(&self.case, path, date));
+        }
+    }
+
+    /// The start screen is shown: no scans, and the case is a new, untouched one.
+    fn shows_start_screen(&self) -> bool {
+        self.objects.is_empty()
+            && self.doc.path().is_none()
+            && !self.is_dirty()
+            && !self.case_setup
+            && !self.about_open
+            && self.recovery_prompt.is_none()
     }
 
     /// Makes `case` the open case and re-imports its scans with their saved roles.
@@ -1551,6 +1588,7 @@ impl DentCraftApp {
         match document::save(&self.case, &path) {
             Ok(()) => {
                 self.doc.mark_saved(path, &self.case);
+                self.remember_recent();
                 true
             }
             Err(err) => {
@@ -1780,7 +1818,10 @@ impl DentCraftApp {
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect()
         });
-        self.import(dropped);
+        match dropped.iter().find(|p| document::is_case_file(p)) {
+            Some(case_file) => self.request_open_path(case_file.clone()),
+            None => self.import(dropped),
+        }
 
         if ctx.egui_wants_keyboard_input() {
             return;
@@ -3337,7 +3378,16 @@ impl DentCraftApp {
             }
         }
         let p = self.palette();
-        if self.objects.is_empty() && !self.case_setup && !self.about_open {
+        if self.shows_start_screen() {
+            match start_screen::show(ui, rect, &self.logo_large, &self.recent, &p) {
+                Some(StartAction::New) => self.request_new(),
+                Some(StartAction::Open) => self.request_open(),
+                Some(StartAction::Import) => self.pick_files(),
+                Some(StartAction::OpenRecent(path)) => self.request_open_path(path),
+                Some(StartAction::Remove(path)) => self.recent.remove(&path),
+                None => {}
+            }
+        } else if self.objects.is_empty() && !self.case_setup && !self.about_open {
             let mut clicked = false;
             let area = egui::Rect::from_center_size(rect.center(), vec2(420.0, 260.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
@@ -3903,6 +3953,7 @@ impl eframe::App for DentCraftApp {
             storage.set_string(THEME_KEY, self.theme.key().to_owned());
             storage.set_string(LANGUAGE_KEY, self.language.key().to_owned());
             storage.set_string(SECTIONS_KEY, self.sections.to_key());
+            storage.set_string(RECENT_KEY, self.recent.to_key());
         }
     }
 

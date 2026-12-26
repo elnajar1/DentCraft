@@ -30,5 +30,10 @@ rfd = "0.17"
 # Language tags for the Fluent bundles (MIT OR Apache-2.0).
 unic-langid = "0.9.6"
 
+[dev-dependencies]
+# Reads and writes the settings file the way eframe's storage does, in tests (MIT OR Apache-2.0).
+# Same version as eframe's.
+ron = "0.12"
+
 [lints]
 workspace = true

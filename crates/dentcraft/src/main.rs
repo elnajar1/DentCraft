@@ -29,6 +29,7 @@ mod pontic_step;
 mod recovery;
 mod report;
 mod selection;
+mod start_screen;
 mod step_parameters;
 mod theme;
 mod toolbar;
