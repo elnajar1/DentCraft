@@ -730,6 +730,7 @@ name = "dentcraft-mesh"
 version = "0.2.1"
 dependencies = [
  "glam 0.34.1",
+ "manifold-csg",
  "parry3d-f64",
  "serde",
 ]
@@ -1935,6 +1936,34 @@ name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+
+[[package]]
+name = "manifold-csg"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14a94f784e015b7fd8e658e3c3ffba7719ba76443f5ad78d6ca91a4151efc0db"
+dependencies = [
+ "manifold3d",
+]
+
+[[package]]
+name = "manifold3d"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "489b7262b730312aa29a59fe5579f6be72ededf7a86eb6e6a5e3c13b9f95f793"
+dependencies = [
+ "manifold3d-sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "manifold3d-sys"
+version = "4.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b54e1f2a8ec66f3e4b2930458dde366148c5295edfd0b99fd33141ec7b5cc14"
+dependencies = [
+ "libm",
+]
 
 [[package]]
 name = "memchr"
