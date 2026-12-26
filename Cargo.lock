@@ -672,6 +672,7 @@ dependencies = [
  "clap",
  "dentcraft-anatomy",
  "dentcraft-case",
+ "dentcraft-design",
  "dentcraft-io",
  "dentcraft-mcp",
  "dentcraft-mesh",
@@ -733,6 +734,7 @@ dependencies = [
  "manifold-csg",
  "parry3d-f64",
  "serde",
+ "spade",
 ]
 
 [[package]]

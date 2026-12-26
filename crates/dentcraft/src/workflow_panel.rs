@@ -1764,16 +1764,13 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
             }
             for row in &card.rows {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("{} {}", row.tooth, row.kind.label()))
-                            .strong()
-                            .color(p.text),
-                    );
+                    ui.label(RichText::new(&row.label).strong().color(p.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (text, color) = match (&row.result, row.crown) {
                             (Some(Ok(_)), _) => ("Written", p.accent),
                             (Some(Err(_)), _) => ("Failed", p.danger),
                             (None, Some(_)) => ("Ready", p.text),
+                            (None, None) if row.missing.is_some() => ("Incomplete", p.text_dim),
                             (None, None) => ("Missing crown", p.text_dim),
                         };
                         ui.label(RichText::new(text).size(SIZE_SMALL).color(color));
@@ -1796,6 +1793,9 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
                         ui.label(RichText::new(text).size(SIZE_SMALL).color(p.text_dim));
                     }
                     None => {
+                        if let Some(missing) = &row.missing {
+                            ui.label(RichText::new(missing).size(SIZE_SMALL).color(p.text_dim));
+                        }
                         if let Some(index) = row.anatomy_step
                             && small_button(ui, "Anatomy step", true, false)
                                 .on_hover_text("Build this tooth's crown in the Anatomy step")
@@ -1824,8 +1824,8 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
             let ready = card.rows.iter().any(|r| r.crown.is_some());
             ui.horizontal(|ui| {
                 if small_button(ui, "Export STL\u{2026}", ready && !busy, true)
-                    .on_hover_text("Choose a folder and write one STL per crown")
-                    .on_disabled_hover_text("No crown is built yet")
+                    .on_hover_text("Choose a folder and write one STL per crown or bridge")
+                    .on_disabled_hover_text("No restoration is ready yet")
                     .clicked()
                 {
                     action = Some(StepAction::ExportStl);

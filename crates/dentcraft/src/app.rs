@@ -27,7 +27,7 @@ use crate::contacts_step::{self, CONTACTS, ContactsStep};
 use crate::crash;
 use crate::design_objects::{self, DesignObjects, DesignPart, PartGeometry, PartKind};
 use crate::document::{self, Document};
-use crate::export_step::{self, ExportStep, PlanItem};
+use crate::export_step::{self, ExportStep, ExportTarget};
 use crate::history::History;
 use crate::i18n::{self, Language, tr};
 use crate::inner_step::{self, INNER, InnerStep};
@@ -909,7 +909,7 @@ impl DentCraftApp {
             }
             StepAction::ExportStl => {
                 if let Some(dir) = rfd::FileDialog::new()
-                    .set_title("Export crowns as STL")
+                    .set_title("Export restorations as STL")
                     .pick_folder()
                 {
                     self.export.start(dir, &self.case.name, &self.export_plan());
@@ -1220,9 +1220,9 @@ impl DentCraftApp {
         self.enter_step(Some(tooth));
     }
 
-    /// Every unit of the case with its current crown.
-    fn export_plan(&self) -> Vec<PlanItem> {
-        export_step::plan(&self.case.units, |tooth| {
+    /// Every standalone unit and connected bridge of the case with its current meshes.
+    fn export_plan(&self) -> Vec<ExportTarget> {
+        let unit = |tooth| {
             resolve_unit_crown(
                 &self.case,
                 &self.objects,
@@ -1231,7 +1231,8 @@ impl DentCraftApp {
                 &self.contacts,
                 tooth,
             )
-        })
+        };
+        export_step::plan_targets(&self.case, unit, unit, |_| None)
     }
 
     /// `--step export`: once the Anatomy step has built (or failed to build) the crown, moves

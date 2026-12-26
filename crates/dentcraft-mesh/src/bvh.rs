@@ -584,6 +584,40 @@ mod tests {
     }
 
     #[test]
+    fn bvh_query_aabb_finds_every_overlapping_triangle() {
+        let mesh = sphere();
+        let bvh = Bvh::build(&mesh);
+        let query = Aabb {
+            min: DVec3::new(2.0, -3.0, 1.0),
+            max: DVec3::new(11.0, 3.0, 9.0),
+        };
+        let mut got = Vec::new();
+        bvh.query_aabb(query, |t| got.push(t));
+        got.sort_unstable();
+        got.dedup();
+        for i in 0..mesh.triangle_count() as u32 {
+            let b = triangle_bounds(mesh.triangle(i as usize));
+            if boxes_overlap(&b, &query) {
+                assert!(got.binary_search(&i).is_ok(), "missed triangle {i}");
+            }
+        }
+        let mut far = Vec::new();
+        bvh.query_aabb(
+            Aabb {
+                min: DVec3::splat(50.0),
+                max: DVec3::splat(60.0),
+            },
+            |t| far.push(t),
+        );
+        assert!(far.is_empty());
+        let empty = TriMesh::default();
+        let empty_bvh = Bvh::build(&empty);
+        let mut none = Vec::new();
+        empty_bvh.query_aabb(query, |t| none.push(t));
+        assert!(none.is_empty());
+    }
+
+    #[test]
     fn bvh_query_aabb_visits_every_overlapping_triangle() {
         let mesh = sphere();
         let bvh = Bvh::build(&mesh);
