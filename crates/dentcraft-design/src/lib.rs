@@ -54,7 +54,10 @@ pub use thickness::{
 
 pub mod margin;
 pub mod orient;
-pub use margin::{Margin, MarginTracer, PROPOSAL_MARGIN_LENGTH_MM};
+pub use margin::{
+    Margin, MarginSection, MarginTracer, PROPOSAL_MARGIN_LENGTH_MM, RIDGE_SNAP_RADIUS_MM,
+    TraceWaypoint, margin_section,
+};
 pub use orient::{JawFrame, arch_front, jaw_frame, occlusal_direction};
 pub use synthetic::{FinishLine, ToothParams, prepared_tooth};
 

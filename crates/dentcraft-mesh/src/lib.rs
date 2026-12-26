@@ -13,6 +13,7 @@ mod path;
 mod proximity;
 mod region;
 mod repair;
+mod section;
 mod shapes;
 mod smooth;
 mod topology;
@@ -26,6 +27,7 @@ pub use fill::{FillReport, fill_holes};
 pub use path::{SurfacePath, path_through, ridge_cost, shortest_path, smooth_polyline_on_surface};
 pub use proximity::MeshProximity;
 pub use region::{grow_region, inside_closed_path, region_triangles};
+pub use section::slice_plane;
 pub use topology::EdgeMap;
 
 use glam::DVec3;

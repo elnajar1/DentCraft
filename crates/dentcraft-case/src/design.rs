@@ -42,6 +42,11 @@ pub struct ToothDesign {
     /// Margin line on the preparation, as an ordered closed loop of surface points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margin: Option<Vec<DVec3>>,
+    /// Handles the margin was last edited through, in loop order. Empty when the margin was
+    /// detected or traced as a whole, and in older files. Whoever replaces `margin` replaces
+    /// or clears these too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub margin_controls: Vec<MarginControl>,
     /// Direction the restoration is seated along, pointing out of the preparation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub insertion_axis: Option<DVec3>,
@@ -103,6 +108,16 @@ impl PonticBaseDesign {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// One handle of an edited margin line.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MarginControl {
+    pub point: DVec3,
+    /// The user placed the handle here, so a later edit must not snap it to the ridge.
+    pub pinned: bool,
+    /// Whether the margin arriving at this handle follows the ridge.
+    pub snap_segment: bool,
 }
 
 /// The tooth's contact targets, in millimetres of signed distance (negative = into the other
@@ -205,6 +220,26 @@ mod tests {
         let old: ToothDesign = serde_json::from_str(r#"{"insertion_axis":[0.0,0.0,1.0]}"#).unwrap();
         assert_eq!(old, tooth);
         assert!(old.anatomy.is_default());
+    }
+
+    #[test]
+    fn margin_controls_are_optional_and_round_trip() {
+        let old: ToothDesign =
+            serde_json::from_str(r#"{"margin":[[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]]}"#)
+                .unwrap();
+        assert!(old.margin_controls.is_empty());
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("margin_controls"), "{text}");
+        let edited = ToothDesign {
+            margin_controls: vec![MarginControl {
+                point: DVec3::new(1.0 / 3.0, 0.0, -0.3),
+                pinned: true,
+                snap_segment: false,
+            }],
+            ..old
+        };
+        let text = serde_json::to_string(&edited).unwrap();
+        assert_eq!(serde_json::from_str::<ToothDesign>(&text).unwrap(), edited);
     }
 
     #[test]

@@ -305,12 +305,14 @@ struct Stamp {
 impl Stamp {
     fn of(case: &Case, tooth: Fdi) -> Self {
         // The contact targets and pontic base do not shape this crown: later steps adapt a copy.
+        // Nor do the margin's handles, only the margin itself.
         let tooth = case
             .design
             .teeth
             .get(&tooth)
             .map(|t| ToothDesign {
                 contacts: Default::default(),
+                margin_controls: Vec::new(),
                 pontic_base: Default::default(),
                 ..t.clone()
             })
