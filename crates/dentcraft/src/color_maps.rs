@@ -1224,6 +1224,7 @@ mod tests {
         let crown = Arc::new(Crown {
             mesh: outer_mesh,
             margin_vertices: vec![],
+            radial_pole: DVec3::ZERO,
             report: CrownReport {
                 min_thickness: 0.4,
                 thickened_area: 0.0,
@@ -1309,6 +1310,7 @@ mod tests {
         let crown = Arc::new(Crown {
             mesh: outer_mesh.clone(),
             margin_vertices: vec![],
+            radial_pole: DVec3::ZERO,
             report: CrownReport {
                 min_thickness: nominal,
                 thickened_area: 0.0,
@@ -1384,6 +1386,7 @@ mod tests {
         let unshifted_crown = Arc::new(Crown {
             mesh: unshifted_outer.clone(),
             margin_vertices: vec![],
+            radial_pole: DVec3::ZERO,
             report: CrownReport {
                 min_thickness: nominal,
                 thickened_area: 0.0,
@@ -1479,6 +1482,7 @@ mod tests {
         let crown = Arc::new(Crown {
             mesh: outer_mesh.clone(),
             margin_vertices: vec![],
+            radial_pole: DVec3::ZERO,
             report: CrownReport {
                 min_thickness: 0.7,
                 thickened_area: 0.0,
@@ -1761,6 +1765,7 @@ mod tests {
         let shell_crown = Arc::new(Crown {
             mesh: shell_outer.clone(),
             margin_vertices: vec![],
+            radial_pole: DVec3::ZERO,
             report: CrownReport {
                 min_thickness: 0.60,
                 thickened_area: 0.0,
@@ -1946,6 +1951,7 @@ mod tests {
         let crown = Arc::new(Crown {
             mesh: outer_mesh.clone(),
             margin_vertices: vec![],
+            radial_pole: DVec3::ZERO,
             report: CrownReport {
                 min_thickness: 0.8,
                 thickened_area: 0.0,

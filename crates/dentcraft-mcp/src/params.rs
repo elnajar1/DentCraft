@@ -268,6 +268,8 @@ pub struct ContactSummary {
     pub distal_contact_mm: Option<f64>,
     pub moved_area_mm2: f64,
     pub thickness_ok: bool,
+    /// Distance still missing to a target because moving further would fold the crown.
+    pub fold_shortfall_mm: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]

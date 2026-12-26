@@ -485,6 +485,8 @@ fn run(job: Job) -> Result<Outcome, String> {
     let crown = Arc::new(Crown {
         mesh: built.mesh,
         margin_vertices: Vec::new(),
+        // Not a `build_crown` cap: nothing was certified, so contact adaptation refuses it.
+        radial_pole: DVec3::NAN,
         report: CrownReport {
             min_thickness: 0.0,
             thickened_area: 0.0,
@@ -1204,6 +1206,7 @@ mod tests {
                 ],
             ),
             margin_vertices: Vec::new(),
+            radial_pole: DVec3::ZERO,
             report: CrownReport {
                 min_thickness: 0.0,
                 thickened_area: 0.0,

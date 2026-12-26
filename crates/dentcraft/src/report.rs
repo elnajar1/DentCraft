@@ -362,6 +362,7 @@ mod tests {
             occlusal: Some(0.01),
             moved_area: 14.5,
             thickness_ok: true,
+            fold_shortfall: None,
         };
         let extras = unit_extras_from_live(LiveUnitInput {
             mesh: &crown.mesh,
@@ -754,6 +755,7 @@ mod tests {
         let crown_14 = Arc::new(Crown {
             mesh: box_mesh(DVec3::new(-9.0, -3.0, 1.0), DVec3::new(-3.0, 3.0, 7.0)),
             margin_vertices: Vec::new(),
+            radial_pole: DVec3::ZERO,
             report: CrownReport {
                 min_thickness: 0.6,
                 thickened_area: 0.0,
@@ -763,6 +765,7 @@ mod tests {
         let crown_16 = Arc::new(Crown {
             mesh: box_mesh(DVec3::new(3.0, -3.0, 1.0), DVec3::new(9.0, 3.0, 7.0)),
             margin_vertices: Vec::new(),
+            radial_pole: DVec3::ZERO,
             report: CrownReport {
                 min_thickness: 0.6,
                 thickened_area: 0.0,
@@ -772,6 +775,7 @@ mod tests {
         let pontic_15 = Arc::new(Crown {
             mesh: box_mesh(DVec3::new(-3.5, -3.0, 0.5), DVec3::new(3.5, 3.0, 7.0)),
             margin_vertices: Vec::new(),
+            radial_pole: DVec3::ZERO,
             report: CrownReport {
                 min_thickness: 0.0,
                 thickened_area: 0.0,

@@ -921,6 +921,7 @@ mod tests {
         let empty_crown = Crown {
             mesh: TriMesh::default(),
             margin_vertices: vec![],
+            radial_pole: DVec3::ZERO,
             report,
         };
         assert!(crown_thickness_map(&empty_crown, &valid_inner).is_empty());
@@ -937,6 +938,7 @@ mod tests {
                 vec![[0, 1, 2]],
             ),
             margin_vertices: vec![],
+            radial_pole: DVec3::ZERO,
             report,
         };
         for bad_mesh in [
@@ -979,6 +981,7 @@ mod tests {
         let empty_cap_crown = Crown {
             mesh: TriMesh::new(empty_cap_positions, vec![[0, 1, 2], [0, 1, 3]]),
             margin_vertices: vec![0, 1, 2],
+            radial_pole: DVec3::ZERO,
             report,
         };
         let empty_cap_vals = crown_thickness_map(&empty_cap_crown, &valid_inner);

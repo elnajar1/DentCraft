@@ -12,10 +12,10 @@ use dentcraft_case::{
     Scan, ScanRole, ToothType, Unit,
 };
 use dentcraft_design::{
-    AdaptParams, Crown, CrownParams as BuildParams, CrownPlacement, DesignError, InnerSurface,
-    InnerSurfaceParams, Margin, adapt_to_neighbours, auto_placement, average_normal,
-    best_insertion_axis_with_margin, build_crown, inner_surface, jaw_frame, occlusal_direction,
-    original_size_placement,
+    AdaptParams, AdaptReport, Crown, CrownParams as BuildParams, CrownPlacement, DesignError,
+    InnerSurface, InnerSurfaceParams, Margin, adapt_to_neighbours, auto_placement, average_normal,
+    best_insertion_axis_with_margin, build_crown, fold_shortfall_note, inner_surface, jaw_frame,
+    occlusal_direction, original_size_placement,
 };
 use dentcraft_io::{load_mesh, save_mesh};
 use dentcraft_mesh::{Aabb, TriMesh};
@@ -680,14 +680,7 @@ impl Engine {
                 ) {
                     Ok(report) => {
                         built = candidate;
-                        contact_summary = Some(ContactSummary {
-                            adapted: true,
-                            min_occlusal_distance_mm: report.min_occlusal_distance,
-                            mesial_contact_mm: report.mesial_contact,
-                            distal_contact_mm: report.distal_contact,
-                            moved_area_mm2: report.moved_area,
-                            thickness_ok: report.thickness_ok,
-                        });
+                        contact_summary = Some(adapted_summary(&report, &mut notes));
                         new_adapt_report = Some(report);
                     }
                     Err(e) => {
@@ -701,6 +694,7 @@ impl Engine {
                             distal_contact_mm: None,
                             moved_area_mm2: 0.0,
                             thickness_ok: true,
+                            fold_shortfall_mm: None,
                         });
                     }
                 }
@@ -1508,6 +1502,20 @@ fn build_tooth_crown(
     Ok((built, "parametric"))
 }
 
+/// Summary of an applied contact adaptation; a fold that stopped it short of the target adds a note.
+fn adapted_summary(report: &AdaptReport, notes: &mut Vec<String>) -> ContactSummary {
+    notes.extend(report.fold_shortfall.map(fold_shortfall_note));
+    ContactSummary {
+        adapted: true,
+        min_occlusal_distance_mm: report.min_occlusal_distance,
+        mesial_contact_mm: report.mesial_contact,
+        distal_contact_mm: report.distal_contact,
+        moved_area_mm2: report.moved_area,
+        thickness_ok: report.thickness_ok,
+        fold_shortfall_mm: report.fold_shortfall,
+    }
+}
+
 fn margin_output(tooth: Fdi, mode: &str, margin: &Margin, axis: Option<DVec3>) -> MarginOutput {
     let n = margin.points.len();
     let perimeter_mm = if n >= 2 {
@@ -1762,6 +1770,26 @@ mod tests {
         assert_eq!(occlusal_for(&legacy, &[t16, t36], Some(t36)), -DVec3::Z);
         assert_eq!(occlusal_for(&legacy, &[], Some(t36)), DVec3::Z);
         assert_eq!(occlusal_for(&legacy, &[], Some(t16)), -DVec3::Z);
+    }
+
+    #[test]
+    fn adapted_summary_notes_a_fold_limit_with_the_remaining_distance() {
+        let mut report = AdaptReport {
+            mesial_contact: None,
+            distal_contact: None,
+            min_occlusal_distance: Some(-0.207),
+            moved_area: 3.0,
+            thickness_ok: true,
+            fold_shortfall: None,
+        };
+        let mut notes = Vec::new();
+        assert_eq!(adapted_summary(&report, &mut notes).fold_shortfall_mm, None);
+        assert!(notes.is_empty());
+        report.fold_shortfall = Some(0.207);
+        let summary = adapted_summary(&report, &mut notes);
+        assert_eq!(summary.fold_shortfall_mm, Some(0.207));
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("0.207 mm"), "{notes:?}");
     }
 
     #[test]
