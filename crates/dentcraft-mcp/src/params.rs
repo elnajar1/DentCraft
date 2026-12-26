@@ -31,7 +31,8 @@ pub struct OpenCaseArgs {
     pub case_file: Option<String>,
     /// Case display name (used when creating a new case without `case_file`).
     pub name: Option<String>,
-    /// Material preset name: `zirconia`, `lithium_disilicate`, `pmma`, or `wax`.
+    /// Material preset name: `zirconia` (3Y), `zirconia_4y`, `zirconia_5y`,
+    /// `lithium_disilicate`, `printed_resin`, `pmma`, or `wax`.
     pub material: Option<String>,
     /// Scans to load (paths and roles).
     #[serde(default)]
