@@ -1,4 +1,7 @@
-//! Headless DentCraft: mesh info, mesh conversion, case plans and tooth library import.
+//! Headless DentCraft: mesh info, mesh conversion, case plans, batch processing and tooth
+//! library import.
+
+mod batch;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -65,6 +68,20 @@ enum Command {
     Library {
         #[command(subcommand)]
         command: LibraryCommand,
+    },
+    /// Process every case folder inside a directory headlessly and write batch-manifest.json.
+    Batch {
+        /// Directory containing one subfolder per case.
+        dir: PathBuf,
+        /// Output directory for exported STLs and batch-manifest.json (defaults to <dir>/batch-out).
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// Number of cases to process in parallel (defaults to available CPU cores).
+        #[arg(short = 'j', long, value_name = "N")]
+        jobs: Option<usize>,
+        /// Optional tooth library folder (falls back to DENTCRAFT_TOOTH_LIBRARY, then parametric).
+        #[arg(long, value_name = "DIR")]
+        tooth_library: Option<PathBuf>,
     },
     /// Write report.json and self-contained report.html for a .dentcraft case.
     Report {
@@ -443,6 +460,22 @@ fn run(command: Command) -> Result<String, String> {
         Command::Library {
             command: LibraryCommand::FromSetup { setup, out },
         } => library_from_setup(&load_mesh(&setup).map_err(|e| e.to_string())?, &out),
+        Command::Batch {
+            dir,
+            out,
+            jobs,
+            tooth_library,
+        } => {
+            let options = batch::BatchOptions {
+                out,
+                jobs: jobs.unwrap_or_else(batch::default_jobs),
+                tooth_library,
+                ignore_env_tooth_library: false,
+                grid_step_mm: None,
+            };
+            let (manifest, manifest_path) = batch::run_batch(&dir, &options)?;
+            Ok(batch::format_batch_summary(&manifest, &manifest_path))
+        }
         Command::Report {
             case,
             out,
@@ -560,6 +593,48 @@ mod tests {
     fn mcp_is_a_subcommand() {
         let cli = Cli::try_parse_from(["dentcraft", "mcp"]);
         assert!(matches!(cli.map(|c| c.command), Ok(Command::Mcp)));
+    }
+
+    #[test]
+    fn batch_subcommand_parses_options() {
+        let cli = Cli::try_parse_from([
+            "dentcraft",
+            "batch",
+            "cases",
+            "--out",
+            "out",
+            "--jobs",
+            "4",
+            "--tooth-library",
+            "lib",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Batch {
+                ref dir,
+                out: Some(ref out),
+                jobs: Some(4),
+                tooth_library: Some(ref lib),
+            } if dir == Path::new("cases") && out == Path::new("out") && lib == Path::new("lib")
+        ));
+
+        let minimal = Cli::try_parse_from(["dentcraft", "batch", "cases"]).unwrap();
+        assert!(matches!(
+            minimal.command,
+            Command::Batch {
+                ref dir,
+                out: None,
+                jobs: None,
+                tooth_library: None,
+            } if dir == Path::new("cases")
+        ));
+
+        let short_jobs = Cli::try_parse_from(["dentcraft", "batch", "cases", "-j", "2"]).unwrap();
+        assert!(matches!(
+            short_jobs.command,
+            Command::Batch { jobs: Some(2), .. }
+        ));
     }
 
     #[test]

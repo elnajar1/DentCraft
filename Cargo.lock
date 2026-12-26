@@ -672,6 +672,7 @@ dependencies = [
  "clap",
  "dentcraft-anatomy",
  "dentcraft-case",
+ "dentcraft-design",
  "dentcraft-io",
  "dentcraft-mcp",
  "dentcraft-mesh",

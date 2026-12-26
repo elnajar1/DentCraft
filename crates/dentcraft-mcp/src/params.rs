@@ -44,7 +44,9 @@ pub struct OpenCaseArgs {
     #[serde(default)]
     pub connectors: Vec<[u8; 2]>,
     /// Optional folder containing a user tooth library (`library.json` + meshes).
-    /// Falls back to `DENTCRAFT_TOOTH_LIBRARY` env var, then the built-in parametric library.
+    /// When omitted (`None`), uses `DENTCRAFT_TOOTH_LIBRARY` if set and non-empty, then
+    /// falls back to the built-in parametric library. Pass `""` to skip
+    /// `DENTCRAFT_TOOTH_LIBRARY` and use the built-in parametric library directly.
     pub tooth_library: Option<String>,
 }
 
@@ -245,6 +247,11 @@ pub struct MarginOutput {
     pub centroid_mm: [f64; 3],
     pub axis: Option<[f64; 3]>,
     pub points_mm: Vec<[f64; 3]>,
+    /// True when automatic detection succeeded only via a fallback pass (tapered wall
+    /// or stump-top recentering); the margin may sit above the finish line and should
+    /// be checked by a technician.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fallback_pass: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
