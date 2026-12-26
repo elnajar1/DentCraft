@@ -4340,6 +4340,53 @@ mod tests {
     }
 
     #[test]
+    fn resample_anchored_keeps_every_anchor_exactly() {
+        // Corners that an even 0.1 mm resampling of the whole loop would step over.
+        let loop_points = [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(1.03, 0.0, 0.0),
+            DVec3::new(1.03, 0.77, 0.2),
+            DVec3::new(0.41, 1.21, 0.0),
+            DVec3::new(0.0, 0.58, 0.0),
+        ];
+        let check = |points: &[DVec3], anchors: &[usize]| {
+            let out = resample_anchored(points, anchors, 0.1);
+            assert!(out.iter().all(|p| p.is_finite()), "{anchors:?}: {out:?}");
+            // The anchors are curve points, bit for bit and in loop order.
+            let mut at = 0;
+            for &a in anchors {
+                let found = out[at..].iter().position(|p| *p == points[a]);
+                at += found.unwrap_or_else(|| panic!("{anchors:?}: anchor {a} lost")) + 1;
+            }
+            for i in 0..out.len() {
+                let gap = out[i].distance(out[(i + 1) % out.len()]);
+                assert!(gap <= 0.1 + 1e-9, "{anchors:?}: {gap} mm gap after {i}");
+            }
+            // No sample leaves the loop.
+            assert!(distance_to_curve(&out, points) <= 1e-9, "{anchors:?}");
+            out
+        };
+        // One anchor: the whole loop is one stretch from the anchor back to itself.
+        for a in 0..loop_points.len() {
+            assert_eq!(check(&loop_points, &[a])[0], loop_points[a]);
+        }
+        // Adjacent anchors, also across the end of the loop.
+        check(&loop_points, &[1, 2]);
+        check(&loop_points, &[0, 4]);
+        check(&loop_points, &[0, 1, 2, 3, 4]);
+        // Two anchors at the same place: the stretch between them has no length.
+        let mut doubled = loop_points.to_vec();
+        doubled.insert(2, loop_points[1]);
+        let out = check(&doubled, &[1, 2]);
+        assert_eq!(out.iter().filter(|p| **p == loop_points[1]).count(), 2);
+        // No anchor: the plain resampling.
+        assert_eq!(
+            resample_anchored(&loop_points, &[], 0.1),
+            resample(&loop_points, 0.1)
+        );
+    }
+
+    #[test]
     fn noisy_scan_accuracy_for_ridge_snap_magnetic_segment_and_mixed_trace() {
         for finish in [FinishLine::Shoulder, FinishLine::Chamfer] {
             let params = ToothParams {
@@ -4432,8 +4479,8 @@ mod tests {
                 .map(|p| p.distance(w[2]))
                 .fold(f64::INFINITY, f64::min);
             assert!(
-                pinned_dist <= 0.08,
-                "noisy {finish:?}: pinned Ctrl waypoint drifted {pinned_dist:.4} mm"
+                pinned_dist <= 1e-9,
+                "noisy {finish:?}: pinned Ctrl waypoint drifted {pinned_dist:.2e} mm"
             );
             let snapped_dist = mixed
                 .points

@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use dentcraft_case::{Arch, Design, Fdi, ScanRole, ToothDesign};
+use dentcraft_case::{Arch, Design, Fdi, MarginControl, ScanRole, ToothDesign};
 use dentcraft_design::{
     DesignError, Margin, MarginSection, MarginTracer, RIDGE_SNAP_RADIUS_MM, TraceWaypoint,
     margin_section,
@@ -263,6 +263,27 @@ impl Shared {
         self.control_snap_segment = vec![true; n];
     }
 
+    /// Replaces the edit-mode control points with the ones stored with an edited margin.
+    fn restore_controls(&mut self, stored: &[MarginControl]) {
+        self.controls = stored.iter().map(|c| c.point).collect();
+        self.control_pinned = stored.iter().map(|c| c.pinned).collect();
+        self.control_snap_segment = stored.iter().map(|c| c.snap_segment).collect();
+    }
+
+    /// The edit-mode control points as they are stored with the margin.
+    fn stored_controls(&mut self) -> Vec<MarginControl> {
+        self.sync_control_flags();
+        self.controls
+            .iter()
+            .enumerate()
+            .map(|(i, &point)| MarginControl {
+                point,
+                pinned: self.control_pinned[i],
+                snap_segment: self.control_snap_segment[i],
+            })
+            .collect()
+    }
+
     /// Keeps per-control snap flags aligned with `controls` (e.g. after direct test setup).
     fn sync_control_flags(&mut self) {
         let n = self.controls.len();
@@ -447,8 +468,16 @@ fn distance_to_closed_curve(curve: &[DVec3], p: DVec3) -> f64 {
     if curve.len() < 2 {
         return f64::INFINITY;
     }
+    closest_on_closed_curve(curve, p).distance(p)
+}
+
+/// The point of a closed polyline `curve` closest to `p`; `p` itself for fewer than two points.
+fn closest_on_closed_curve(curve: &[DVec3], p: DVec3) -> DVec3 {
+    if curve.len() < 2 {
+        return p;
+    }
     let n = curve.len();
-    let mut best2 = f64::INFINITY;
+    let mut best = (f64::INFINITY, p);
     for i in 0..n {
         let a = curve[i];
         let b = curve[(i + 1) % n];
@@ -459,12 +488,13 @@ fn distance_to_closed_curve(curve: &[DVec3], p: DVec3) -> f64 {
         } else {
             0.0
         };
-        let d2 = p.distance_squared(a + ab * t);
-        if d2 < best2 {
-            best2 = d2;
+        let q = a + ab * t;
+        let d2 = p.distance_squared(q);
+        if d2 < best.0 {
+            best = (d2, q);
         }
     }
-    best2.sqrt()
+    best.1
 }
 
 /// Index of the point of `points` nearest to `p` within `radius`.
@@ -541,7 +571,8 @@ impl Tool for MarginTool {
                     .copied()
                     .unwrap_or(true);
                 s.controls.insert(i, hit.point);
-                s.control_pinned.insert(i, true);
+                // Snaps to the ridge like the trace around it; only a drag pins it.
+                s.control_pinned.insert(i, false);
                 s.control_snap_segment.insert(i, seg_snap);
                 s.selected = Some(i);
                 let waypoints = s.edit_waypoints(false);
@@ -767,12 +798,31 @@ pub fn set_margin(
     label: &str,
     group: Option<EditGroup>,
 ) {
+    set_edited_margin(design, history, tooth, margin, Vec::new(), label, group);
+}
+
+/// [`set_margin`] for a margin edited through `controls`, stored with it so that undo, another
+/// tooth or a reload brings back the same handles and pins.
+fn set_edited_margin(
+    design: &mut Design,
+    history: &mut History,
+    tooth: Fdi,
+    margin: Option<Vec<DVec3>>,
+    controls: Vec<MarginControl>,
+    label: &str,
+    group: Option<EditGroup>,
+) {
     let before = design.clone();
     match margin {
-        Some(points) => design.teeth.entry(tooth).or_default().margin = Some(points),
+        Some(points) => {
+            let t = design.teeth.entry(tooth).or_default();
+            t.margin = Some(points);
+            t.margin_controls = controls;
+        }
         None => {
             if let Some(t) = design.teeth.get_mut(&tooth) {
                 t.margin = None;
+                t.margin_controls.clear();
                 if *t == ToothDesign::default() {
                     design.teeth.remove(&tooth);
                 }
@@ -850,6 +900,9 @@ struct Job {
     kind: JobKind,
     edit: Edit,
     group: Option<EditGroup>,
+    /// The handles this edit traces through, stored with its margin. Empty for a detection or
+    /// a hand trace.
+    controls: Vec<MarginControl>,
 }
 
 enum Message {
@@ -889,8 +942,9 @@ pub struct MarginStep {
     running: bool,
     tx: Sender<Message>,
     rx: Receiver<Message>,
-    /// The stored curve (and its tooth) the controls were derived from or last written.
-    synced: (Option<Fdi>, Option<Vec<DVec3>>),
+    /// The stored curve and handles (and their tooth) the controls were derived from or last
+    /// written.
+    synced: (Option<Fdi>, Option<Vec<DVec3>>, Vec<MarginControl>),
     /// Scan the current tooth's margin was last traced on.
     scan: Option<MeshId>,
     seeds: HashMap<Fdi, (MeshId, DVec3)>,
@@ -928,7 +982,7 @@ impl MarginStep {
             running: false,
             tx,
             rx,
-            synced: (None, None),
+            synced: (None, None, Vec::new()),
             scan: None,
             seeds: HashMap::new(),
             fallback: HashMap::new(),
@@ -1074,6 +1128,7 @@ impl MarginStep {
             kind: JobKind::Trace(points),
             edit: Edit::Manual,
             group: None,
+            controls: Vec::new(),
         });
     }
 
@@ -1117,7 +1172,7 @@ impl MarginStep {
             default_control_count(curve_length(&curve)),
         ));
         s.curve = curve.clone();
-        self.synced = (Some(tooth), Some(curve));
+        self.synced = (Some(tooth), Some(curve), Vec::new());
     }
 
     /// Proposes a margin for `tooth` from `seed` on `scan`.
@@ -1138,6 +1193,7 @@ impl MarginStep {
             kind: JobKind::Propose { seed, axis },
             edit: Edit::Detect,
             group: None,
+            controls: Vec::new(),
         });
     }
 
@@ -1165,6 +1221,7 @@ impl MarginStep {
             kind: JobKind::ProposeGuides { seed, guides, axis },
             edit: Edit::Guide,
             group: None,
+            controls: Vec::new(),
         });
     }
 
@@ -1201,7 +1258,7 @@ impl MarginStep {
                 _ => None,
             })
             .unwrap_or(DVec3::Z);
-        let waypoints = {
+        let (waypoints, controls) = {
             let mut s = self.shared.borrow_mut();
             if s.mode != Mode::Edit || s.tooth != Some(tooth) {
                 return false;
@@ -1212,7 +1269,7 @@ impl MarginStep {
             s.controls = next;
             s.sync_control_flags();
             s.control_pinned.fill(true);
-            s.edit_waypoints(true)
+            (s.edit_waypoints(true), s.stored_controls())
         };
         self.error = None;
         self.push(Job {
@@ -1221,6 +1278,7 @@ impl MarginStep {
             kind: JobKind::TraceMixed(waypoints),
             edit: Edit::Nudge,
             group: None,
+            controls,
         });
         true
     }
@@ -1262,13 +1320,14 @@ impl MarginStep {
             .map(|g| g.guides.clone())
     }
 
-    /// Re-derives the controls when the stored curve of the current tooth is not the one they
-    /// came from (undo, redo, case load, another tooth). Returns true when it did.
+    /// Re-derives the controls when the stored margin of the current tooth is not the one they
+    /// came from (undo, redo, case load, another tooth): the handles stored with an edited
+    /// margin, else evenly spaced ones. Returns true when it did.
     fn sync(&mut self, design: &Design, tooth: Option<Fdi>) -> bool {
-        let stored = tooth
-            .and_then(|t| design.teeth.get(&t))
-            .and_then(|t| t.margin.clone());
-        if self.synced.0 == tooth && self.synced.1 == stored {
+        let saved = tooth.and_then(|t| design.teeth.get(&t));
+        let stored = saved.and_then(|t| t.margin.clone());
+        let handles = saved.map(|t| t.margin_controls.clone()).unwrap_or_default();
+        if self.synced.0 == tooth && self.synced.1 == stored && self.synced.2 == handles {
             return false;
         }
         let mut s = self.shared.borrow_mut();
@@ -1306,11 +1365,15 @@ impl MarginStep {
         }
         s.tooth = tooth;
         s.curve = stored.clone().unwrap_or_default();
-        let controls = control_points(&s.curve, default_control_count(curve_length(&s.curve)));
-        s.set_controls(controls);
+        if s.has_margin() && handles.len() >= MIN_CONTROLS {
+            s.restore_controls(&handles);
+        } else {
+            let controls = control_points(&s.curve, default_control_count(curve_length(&s.curve)));
+            s.set_controls(controls);
+        }
         s.hovered = None;
         s.selected = None;
-        self.synced = (tooth, stored);
+        self.synced = (tooth, stored, handles);
         true
     }
 
@@ -1362,6 +1425,7 @@ impl MarginStep {
                         kind: JobKind::Trace(controls),
                         edit,
                         group,
+                        controls: Vec::new(),
                     });
                 }
                 Request::TraceMixed {
@@ -1384,12 +1448,14 @@ impl MarginStep {
                             g
                         }
                     });
+                    let controls = self.shared.borrow_mut().stored_controls();
                     self.push(Job {
                         tooth,
                         scan,
                         kind: JobKind::TraceMixed(waypoints),
                         edit,
                         group,
+                        controls,
                     });
                 }
                 Request::DragEnd => {
@@ -1767,12 +1833,19 @@ impl MarginStep {
             }
             JobKind::Trace(_) | JobKind::TraceMixed(_) => {}
         }
+        // A handle the trace snapped to the ridge moves onto the margin with it: left where it
+        // was clicked, the next drag or nudge would trace through that point.
+        let mut controls = job.controls;
+        for c in controls.iter_mut().filter(|c| !c.pinned) {
+            c.point = closest_on_closed_curve(&margin, c.point);
+        }
         let label = job.edit.label(job.tooth);
-        set_margin(
+        set_edited_margin(
             design,
             history,
             job.tooth,
             Some(margin.clone()),
+            controls.clone(),
             &label,
             job.group,
         );
@@ -1804,9 +1877,16 @@ impl MarginStep {
                 }
                 JobKind::Trace(_) | JobKind::TraceMixed(_) => {
                     s.guides.clear();
+                    s.sync_control_flags();
+                    for i in 0..s.controls.len() {
+                        if !s.control_pinned[i] {
+                            s.controls[i] = closest_on_closed_curve(&margin, s.controls[i]);
+                        }
+                    }
                 }
             }
             self.synced.1 = Some(margin);
+            self.synced.2 = controls;
         }
     }
 
@@ -2404,6 +2484,7 @@ mod tests {
             kind,
             edit,
             group: None,
+            controls: Vec::new(),
         }
     }
 
@@ -3185,6 +3266,275 @@ mod tests {
             "Nudge pulled dragged point back toward shoulder (dist {:.4} mm)",
             min_dist(&nudged.points, nudged_target)
         );
+    }
+
+    /// The step on a synthetic preparation, driven frame by frame through [`MarginStep::update`]
+    /// with its real worker, as the app does.
+    struct Bench {
+        die: dentcraft_design::PreparedStump,
+        tracer: Arc<MarginTracer>,
+        design: Design,
+        history: History,
+        step: MarginStep,
+        tool: Box<dyn Tool>,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let die = dentcraft_design::prepared_tooth(&dentcraft_design::ToothParams::default())
+                .unwrap();
+            let tracer = Arc::new(MarginTracer::new(Arc::new(die.mesh.clone())).unwrap());
+            let step = MarginStep::new(None);
+            let tool = step.tool();
+            let mut bench = Self {
+                die,
+                tracer,
+                design: Design::default(),
+                history: History::default(),
+                step,
+                tool,
+            };
+            bench.open(33);
+            bench
+        }
+
+        /// Shows `tooth`, with the scan its margin is traced on.
+        fn open(&mut self, tooth: u8) {
+            self.step
+                .tracers
+                .insert(MeshId(1), Slot::Ready(self.tracer.clone(), None));
+            self.frame(tooth);
+            self.step.scan = Some(MeshId(1));
+        }
+
+        fn frame(&mut self, tooth: u8) {
+            self.step.update(StepFrame {
+                design: &mut self.design,
+                history: &mut self.history,
+                objects: &[],
+                tooth: Some(t(tooth)),
+                axis: Some(self.die.axis),
+            });
+        }
+
+        /// Runs frames until the queued edit is stored.
+        fn settle(&mut self) {
+            let start = std::time::Instant::now();
+            self.frame(33);
+            while self.step.busy() {
+                assert!(start.elapsed().as_secs() < 120, "the trace never finished");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                self.frame(33);
+            }
+            assert_eq!(self.step.error, None);
+        }
+
+        fn detect(&mut self) {
+            let (seed, axis) = (self.die.axis * 12.0, self.die.axis);
+            self.step.propose(t(33), MeshId(1), seed, Some(axis));
+            self.settle();
+        }
+
+        /// Drags handle `i` to `to` as one undo step.
+        fn drag(&mut self, i: usize, to: DVec3) {
+            let from = self.step.shared.borrow().controls[i];
+            self.tool.drag_start(i, &pointer(from));
+            self.tool.drag(i, &pointer(to));
+            self.tool.drag_end(i, &pointer(to));
+            self.settle();
+            assert_eq!(self.history.undo_label(), Some("Move margin point"));
+        }
+
+        /// Drags handle 0 about 0.3 mm down onto the root wall and returns where it went.
+        fn drag_down(&mut self) -> DVec3 {
+            let from = self.step.shared.borrow().controls[0];
+            let near = from - self.die.axis * 0.3;
+            let to = *self
+                .die
+                .mesh
+                .positions
+                .iter()
+                .min_by(|a, b| {
+                    a.distance_squared(near)
+                        .total_cmp(&b.distance_squared(near))
+                })
+                .unwrap();
+            assert!(from.z - to.z >= 0.25, "{from} -> {to} is not on the root");
+            self.drag(0, to);
+            self.assert_through(to, "the drag");
+            to
+        }
+
+        /// The margin point farthest from every handle.
+        fn between_handles(&self) -> DVec3 {
+            let s = self.step.shared.borrow();
+            let gap = |p: &DVec3| {
+                s.controls
+                    .iter()
+                    .map(|c| c.distance(*p))
+                    .fold(f64::INFINITY, f64::min)
+            };
+            *s.curve
+                .iter()
+                .max_by(|a, b| gap(a).total_cmp(&gap(b)))
+                .unwrap()
+        }
+
+        fn insert(&mut self, at: DVec3) {
+            let n = self.step.shared.borrow().controls.len();
+            self.tool.click(&pointer(at));
+            assert_eq!(self.step.shared.borrow().controls.len(), n + 1);
+            self.settle();
+            assert_eq!(self.history.undo_label(), Some("Insert margin point"));
+        }
+
+        fn delete_far_from(&mut self, p: DVec3) {
+            {
+                let mut s = self.step.shared.borrow_mut();
+                let i = s.controls.iter().position(|c| c.distance(p) > 3.0);
+                s.selected = Some(i.unwrap());
+                s.hovered = None;
+            }
+            self.tool.delete();
+            self.settle();
+            assert_eq!(self.history.undo_label(), Some("Delete margin point"));
+        }
+
+        fn undo(&mut self) {
+            self.history.undo(&mut self.design).unwrap();
+            self.settle();
+        }
+
+        fn redo(&mut self) {
+            self.history.redo(&mut self.design).unwrap();
+            self.settle();
+        }
+
+        fn margin(&self) -> &[DVec3] {
+            self.design.teeth[&t(33)].margin.as_deref().unwrap()
+        }
+
+        fn assert_through(&self, p: DVec3, after: &str) {
+            let d = distance_to_closed_curve(self.margin(), p);
+            assert!(d <= 1e-6, "{after} left the dragged point {d:.4} mm off");
+        }
+
+        /// Largest distance from the margin to the shoulder edge (r = 4, z = 8).
+        fn worst_off_edge(&self) -> f64 {
+            let m = self.margin();
+            (0..m.len())
+                .flat_map(|i| [m[i], m[i].lerp(m[(i + 1) % m.len()], 0.5)])
+                .map(|p| (p.x.hypot(p.y) - 4.0).hypot(p.z - 8.0))
+                .fold(0.0, f64::max)
+        }
+    }
+
+    #[test]
+    fn dragged_point_stays_pinned_after_undo_and_redo() {
+        let mut b = Bench::new();
+        b.detect();
+        let detected = b.margin().to_vec();
+        let dragged = b.drag_down();
+        b.insert(b.between_handles());
+        b.assert_through(dragged, "Insert");
+        b.undo();
+        b.assert_through(dragged, "Undo");
+        b.delete_far_from(dragged);
+        b.assert_through(dragged, "Undo then Delete");
+
+        // Back past the drag there is no pin left; redo brings the drag's pin back.
+        b.undo();
+        b.undo();
+        assert_eq!(b.margin(), detected);
+        assert!(!b.step.shared.borrow().control_pinned.contains(&true));
+        b.redo();
+        b.insert(b.between_handles());
+        b.assert_through(dragged, "Redo then Insert");
+    }
+
+    #[test]
+    fn dragged_point_stays_pinned_after_a_tooth_switch() {
+        let mut b = Bench::new();
+        b.detect();
+        let dragged = b.drag_down();
+        b.open(37);
+        assert!(b.step.shared.borrow().controls.is_empty());
+        b.open(33);
+        b.insert(b.between_handles());
+        b.assert_through(dragged, "a tooth switch then Insert");
+    }
+
+    #[test]
+    fn dragged_point_stays_pinned_after_save_and_reload() {
+        let mut b = Bench::new();
+        b.detect();
+        let dragged = b.drag_down();
+
+        let dir = std::env::temp_dir().join(format!("dentcraft-margin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("case.dentcraft");
+        let mut case = dentcraft_case::Case::new("margin");
+        case.design = b.design.clone();
+        case.save(&path).unwrap();
+        b.design = dentcraft_case::Case::load(&path).unwrap().design;
+        std::fs::remove_dir_all(&dir).unwrap();
+        b.history.clear();
+        b.step.reset();
+        b.tool = b.step.tool();
+
+        b.open(33);
+        b.insert(b.between_handles());
+        b.assert_through(dragged, "a reload then Insert");
+    }
+
+    #[test]
+    fn a_handle_inserted_off_the_line_snaps_to_the_ridge() {
+        let mut b = Bench::new();
+        // A margin traced by hand: clicks up to 0.5 mm off it insert a handle.
+        let n = b.die.margin.len();
+        let clicks: Vec<DVec3> = (0..6).map(|k| b.die.margin[k * n / 6]).collect();
+        let traced = b.tracer.trace(&clicks).unwrap().points;
+        set_margin(
+            &mut b.design,
+            &mut b.history,
+            t(33),
+            Some(traced),
+            "Trace margin",
+            None,
+        );
+        b.settle();
+        assert!(b.worst_off_edge() <= 0.05);
+
+        let on_line = b.between_handles();
+        let inward = -DVec3::new(on_line.x, on_line.y, 0.0).normalize();
+        let click = b.tracer.snap_to_ridge(on_line + inward * 0.4, 0.0).unwrap();
+        let off = distance_to_closed_curve(b.margin(), click);
+        assert!((0.35..NEAR).contains(&off), "clicked {off:.3} mm off");
+        b.insert(click);
+        let err = b.worst_off_edge();
+        assert!(err <= 0.05, "Insert left a {err:.4} mm kink");
+
+        // The handle sits on the line now, so dragging another one does not trace the click.
+        let far = {
+            let s = b.step.shared.borrow();
+            (0..s.controls.len())
+                .max_by(|&i, &j| {
+                    s.controls[i]
+                        .distance(click)
+                        .total_cmp(&s.controls[j].distance(click))
+                })
+                .unwrap()
+        };
+        let edge = b.step.shared.borrow().controls[far];
+        let to = *b
+            .margin()
+            .iter()
+            .filter(|p| **p != edge)
+            .min_by(|p, q| p.distance(edge).total_cmp(&q.distance(edge)))
+            .unwrap();
+        b.drag(far, to);
+        let err = b.worst_off_edge();
+        assert!(err <= 0.05, "a later drag left a {err:.4} mm kink");
     }
 
     #[test]

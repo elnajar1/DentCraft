@@ -303,12 +303,14 @@ struct Stamp {
 impl Stamp {
     fn of(case: &Case, tooth: Fdi) -> Self {
         // The contact targets do not shape this crown: the Occlusion step adapts a copy of it.
+        // Nor do the margin's handles, only the margin itself.
         let tooth = case
             .design
             .teeth
             .get(&tooth)
             .map(|t| ToothDesign {
                 contacts: Default::default(),
+                margin_controls: Vec::new(),
                 ..t.clone()
             })
             .filter(|t| *t != ToothDesign::default());

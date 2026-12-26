@@ -8,7 +8,8 @@ mod tooth;
 
 pub use case::{Case, CaseFileError, CaseIssue, Connector, RestorationKind, Scan, ScanRole, Unit};
 pub use design::{
-    AnatomyDesign, ContactDesign, Design, InnerSurfaceOverrides, JawFrame, ToothDesign,
+    AnatomyDesign, ContactDesign, Design, InnerSurfaceOverrides, JawFrame, MarginControl,
+    ToothDesign,
 };
 pub use material::Material;
 pub use report::{
