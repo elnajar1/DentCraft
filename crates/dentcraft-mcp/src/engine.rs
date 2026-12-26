@@ -12,8 +12,8 @@ use dentcraft_case::{
     Scan, ScanRole, ToothType, Unit,
 };
 use dentcraft_design::{
-    AdaptParams, Crown, CrownParams as BuildParams, CrownPlacement, DesignError, InnerSurface,
-    InnerSurfaceParams, Margin, adapt_to_neighbours, auto_placement, average_normal,
+    AdaptParams, Crown, CrownBuildLimit, CrownParams as BuildParams, CrownPlacement, DesignError,
+    InnerSurface, InnerSurfaceParams, Margin, adapt_to_neighbours, auto_placement, average_normal,
     best_insertion_axis_with_margin, build_crown, inner_surface, jaw_frame, occlusal_direction,
     original_size_placement,
 };
@@ -1382,6 +1382,22 @@ struct FitContext<'a> {
     jaw_forward: Option<DVec3>,
 }
 
+/// Whether an axial lift may clear a failed build. A build stopped by its time limit is not
+/// retried; the retries are otherwise bounded by each build's own counted limits.
+fn retries_with_lift(err: &DesignError) -> bool {
+    matches!(
+        err,
+        DesignError::CrownIntersection
+            | DesignError::CrownThickness { .. }
+            | DesignError::CrownBuildBudget {
+                limit: CrownBuildLimit::Work { .. }
+                    | CrownBuildLimit::FaceSize
+                    | CrownBuildLimit::Displacement,
+                ..
+            }
+    )
+}
+
 fn fit_template(
     ctx: &FitContext<'_>,
     template: &CrownTemplate,
@@ -1426,10 +1442,7 @@ fn fit_template(
     let mut lift = 0.0;
     if preserve_dimensions && relief.dot(ctx.inner.axis) > 0.0 {
         for fraction in [0.25, 0.5, 0.75, 1.0] {
-            if !matches!(
-                built,
-                Err(DesignError::CrownIntersection | DesignError::CrownThickness { .. })
-            ) {
+            if !built.as_ref().is_err_and(retries_with_lift) {
                 break;
             }
             let mut candidate = placement;
@@ -1444,7 +1457,7 @@ fn fit_template(
             );
         }
     }
-    if lift > 0.01 {
+    if built.is_ok() && lift > 0.01 {
         notes.push(format!(
             "Library dimensions retained; raised {lift:.2} mm to avoid a cervical fold."
         ));
@@ -1846,6 +1859,142 @@ mod tests {
         let out_sq = margin_output(t36, "follow", &square, None);
         assert!((out_sq.perimeter_mm - 8.0).abs() < 1e-9);
         assert_eq!(out_sq.centroid_mm, [1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn lift_retry_covers_folds_and_thickness_budget_stops() {
+        assert!(retries_with_lift(&DesignError::CrownIntersection));
+        assert!(retries_with_lift(&DesignError::CrownThickness {
+            deficit: 0.25,
+            reason: "round limit",
+        }));
+        for limit in [
+            CrownBuildLimit::Work { allowed: 1 },
+            CrownBuildLimit::FaceSize,
+            CrownBuildLimit::Displacement,
+        ] {
+            assert!(retries_with_lift(&DesignError::CrownBuildBudget {
+                stage: "thickness correction",
+                limit,
+            }));
+        }
+        assert!(!retries_with_lift(&DesignError::InvalidCrownSurface));
+        assert!(!retries_with_lift(&DesignError::UnsupportedCrownOutline));
+        assert!(!retries_with_lift(&DesignError::CrownBuildBudget {
+            stage: "thickness correction",
+            limit: CrownBuildLimit::Time,
+        }));
+    }
+
+    #[test]
+    fn build_tooth_crown_lifts_library_tooth_to_clear_cervical_fold() {
+        let mut die = dentcraft_design::prepared_stump(&dentcraft_design::StumpParams {
+            base_radius: 3.4,
+            top_radius: 2.8,
+            height: 2.5,
+            margin_height: 3.0,
+            plate_half_width: 7.0,
+            segments: 96,
+            wall_steps: 12,
+            ..Default::default()
+        })
+        .unwrap();
+        let scallop = |p: &mut DVec3| {
+            let r = (p.x * p.x + p.y * p.y).sqrt();
+            if r > 1e-12 {
+                let scale = (r / 3.4).min(1.0);
+                p.z += 1.0 * (p.x / r) * scale;
+            }
+            if r > 3.4 + 1e-6 {
+                p.z -= (r - 3.4) * 0.5;
+            }
+        };
+        die.mesh.positions.iter_mut().for_each(scallop);
+        die.margin.iter_mut().for_each(scallop);
+        let inner = inner_surface(
+            &die.mesh,
+            &die.region,
+            &die.margin,
+            die.axis,
+            &InnerSurfaceParams {
+                grid_step: 0.1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (mut mesh, _) = dentcraft_design::synthetic::crown_template(3.4, 13.8, 64, 48).unwrap();
+        for p in &mut mesh.positions {
+            let flare = if p.z <= 0.46 {
+                1.0 + 0.65 * (p.z / 0.46).clamp(0.0, 1.0)
+            } else {
+                let u = ((p.z - 0.46) / 4.04).clamp(0.0, 1.0);
+                1.0 + 0.65 * (1.0 - u * u * (3.0 - 2.0 * u))
+            };
+            p.x *= flare;
+            p.y *= flare;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("dentcraft-mcp-engine-lift-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tooth35.stl"),
+            dentcraft_io::write_stl_binary(&mesh),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("library.json"),
+            r#"{ "teeth": [ { "file": "tooth35.stl", "serves": [35], "occlusal": [0, 0, 1],
+                "facial": [0, 1, 0], "cervical": [0, 3.4, 0] } ] }"#,
+        )
+        .unwrap();
+        let lib = ToothLibrary::load(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let tooth = Fdi::new(35).unwrap();
+        let crown_params = BuildParams::new(1.0, 0.6);
+        let template = lib.crown(tooth, &ShapeParams::default()).unwrap().unwrap();
+        let deep = original_size_placement(
+            &inner,
+            &template.mesh,
+            &template.cervical,
+            inner.axis,
+            None,
+            crown_params.min_occlusal,
+        );
+        let unlifted = build_crown(
+            &inner,
+            &template.mesh,
+            &template.cervical,
+            deep,
+            &crown_params,
+        );
+        assert!(
+            unlifted.as_ref().is_err_and(retries_with_lift),
+            "fixture must fail at unlifted deep seating with a retryable fold/budget error, got {unlifted:?}"
+        );
+
+        let mut notes = Vec::new();
+        let (_crown, source) = build_tooth_crown(
+            tooth,
+            &inner,
+            &AnatomyDesign::default(),
+            &crown_params,
+            None,
+            Some(&lib),
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(
+            source, "library",
+            "lift retry should keep the library crown; notes: {notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("raised") && n.contains("cervical fold")),
+            "expected lift note, got: {notes:?}"
+        );
     }
 
     /// An open, ovoid molar-like dome (42 facial + 6 lingual cervical columns) with a lingual

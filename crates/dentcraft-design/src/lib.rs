@@ -40,7 +40,7 @@ pub use crown::{
     Crown, CrownParams, CrownPlacement, CrownReport, auto_placement, build_crown,
     original_size_placement,
 };
-pub use error::DesignError;
+pub use error::{CrownBuildLimit, DesignError};
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
 pub use pontic::{
     PONTIC_CLEARANCE_MAX_MM, PONTIC_CLEARANCE_MIN_MM, PonticBase, PonticBaseParams,

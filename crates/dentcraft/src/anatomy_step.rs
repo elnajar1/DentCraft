@@ -20,8 +20,8 @@ use dentcraft_case::{
     ToothType,
 };
 use dentcraft_design::{
-    Crown, CrownParams as BuildParams, CrownPlacement, CrownReport, DesignError, InnerSurface,
-    auto_placement, build_crown,
+    Crown, CrownBuildLimit, CrownParams as BuildParams, CrownPlacement, CrownReport, DesignError,
+    InnerSurface, auto_placement, build_crown,
 };
 use dentcraft_render::{DrawItem, MeshData, MeshId};
 use eframe::egui;
@@ -338,14 +338,14 @@ struct Outcome {
     note: Option<String>,
 }
 
+/// Whether a library fit should try the next lifted or turned placement: every failure an
+/// axial lift can clear, plus outlines a rotation about the insertion axis may resolve.
 fn is_fit_retryable(e: &DesignError) -> bool {
-    matches!(
-        e,
-        DesignError::CrownIntersection
-            | DesignError::CrownThickness { .. }
-            | DesignError::UnsupportedCrownOutline
-            | DesignError::InvalidCrownSurface
-    )
+    retries_with_lift(e)
+        || matches!(
+            e,
+            DesignError::UnsupportedCrownOutline | DesignError::InvalidCrownSurface
+        )
 }
 
 fn mesial_of(p: CrownPlacement, tooth: Fdi) -> DVec3 {
@@ -394,6 +394,23 @@ fn run(key: Key, stamp: Stamp, source: &LibrarySource) -> Result<Outcome, String
         stamp,
         key,
     })
+}
+
+/// Whether a rigid-seating build failure should be retried with an axial lift. The retries are
+/// bounded by their fixed number and each build's own counted limits, never by the clock; a
+/// build stopped by its time limit is not retried.
+fn retries_with_lift(err: &DesignError) -> bool {
+    matches!(
+        err,
+        DesignError::CrownIntersection
+            | DesignError::CrownThickness { .. }
+            | DesignError::CrownBuildBudget {
+                limit: CrownBuildLimit::Work { .. }
+                    | CrownBuildLimit::FaceSize
+                    | CrownBuildLimit::Displacement,
+                ..
+            }
+    )
 }
 
 /// Places `template` on the key's inner surface and builds the crown, with the tooth's mesial
@@ -1250,6 +1267,151 @@ mod tests {
         let broken = LibrarySource::load(Some(&dir));
         let err = template_for(&broken, t(11), &params).err().unwrap();
         assert!(err.contains("could not be loaded"), "{err}");
+    }
+
+    #[test]
+    fn lift_retry_covers_folds_and_thickness_budget_stops() {
+        assert!(retries_with_lift(&DesignError::CrownIntersection));
+        assert!(retries_with_lift(&DesignError::CrownThickness {
+            deficit: 0.25,
+            reason: "round limit",
+        }));
+        for limit in [
+            CrownBuildLimit::Work { allowed: 1 },
+            CrownBuildLimit::FaceSize,
+            CrownBuildLimit::Displacement,
+        ] {
+            assert!(retries_with_lift(&DesignError::CrownBuildBudget {
+                stage: "thickness correction",
+                limit,
+            }));
+        }
+        assert!(!retries_with_lift(&DesignError::InvalidCrownSurface));
+        assert!(!retries_with_lift(&DesignError::UnsupportedCrownOutline));
+        assert!(!retries_with_lift(&DesignError::CrownBuildBudget {
+            stage: "thickness correction",
+            limit: CrownBuildLimit::Time,
+        }));
+    }
+
+    #[test]
+    fn library_cervical_fold_clears_with_axial_lift_and_keeps_library_crown() {
+        // Gently scalloped die paired with a tall, cervically flared library cap:
+        // deep rigid seating leaves the cervical band unable to reach the
+        // required thickness, while an axial lift clears it and retains the
+        // library crown with a note.
+        let mut die = dentcraft_design::prepared_stump(&dentcraft_design::StumpParams {
+            base_radius: 3.4,
+            top_radius: 2.8,
+            height: 2.5,
+            margin_height: 3.0,
+            plate_half_width: 7.0,
+            segments: 96,
+            wall_steps: 12,
+            ..Default::default()
+        })
+        .unwrap();
+        let scallop = |p: &mut DVec3| {
+            let r = (p.x * p.x + p.y * p.y).sqrt();
+            if r > 1e-12 {
+                let scale = (r / 3.4).min(1.0);
+                p.z += 1.0 * (p.x / r) * scale;
+            }
+            if r > 3.4 + 1e-6 {
+                p.z -= (r - 3.4) * 0.5;
+            }
+        };
+        die.mesh.positions.iter_mut().for_each(scallop);
+        die.margin.iter_mut().for_each(scallop);
+        let inner = Arc::new(
+            dentcraft_design::inner_surface(
+                &die.mesh,
+                &die.region,
+                &die.margin,
+                die.axis,
+                &dentcraft_design::InnerSurfaceParams {
+                    grid_step: 0.1,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+
+        let (mut mesh, _) = dentcraft_design::synthetic::crown_template(3.4, 13.8, 64, 48).unwrap();
+        for p in &mut mesh.positions {
+            let flare = if p.z <= 0.46 {
+                1.0 + 0.65 * (p.z / 0.46).clamp(0.0, 1.0)
+            } else {
+                let u = ((p.z - 0.46) / 4.04).clamp(0.0, 1.0);
+                1.0 + 0.65 * (1.0 - u * u * (3.0 - 2.0 * u))
+            };
+            p.x *= flare;
+            p.y *= flare;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-anatomy-step-lift-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tooth35.stl"),
+            dentcraft_io::write_stl_binary(&mesh),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("library.json"),
+            r#"{ "teeth": [ { "file": "tooth35.stl", "serves": [35], "occlusal": [0, 0, 1],
+                "facial": [0, 1, 0], "cervical": [0, 3.4, 0] } ] }"#,
+        )
+        .unwrap();
+        let lib = LibrarySource::load(Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lib.error, None);
+
+        let tooth = t(35);
+        let (template, _) = template_for(&lib, tooth, &ShapeParams::default()).unwrap();
+        let deep = dentcraft_design::original_size_placement(
+            &inner,
+            &template.mesh,
+            &template.cervical,
+            inner.axis,
+            None,
+            1.0,
+        );
+        let unlifted = build_crown(
+            &inner,
+            &template.mesh,
+            &template.cervical,
+            deep,
+            &BuildParams::new(1.0, 0.6),
+        );
+        assert!(
+            unlifted.as_ref().is_err_and(retries_with_lift),
+            "fixture must fail at unlifted deep seating with a retryable fold/budget error, got {unlifted:?}"
+        );
+
+        let key = Key {
+            tooth,
+            surface: inner,
+            anatomy: AnatomyDesign::default(),
+            forward: None,
+            min_occlusal: 1.0,
+            min_wall: 0.6,
+        };
+        let stamp = Stamp::of(&Case::new("lift-test"), tooth);
+        let outcome = run(key, stamp, &lib).unwrap();
+        let note = outcome
+            .note
+            .as_deref()
+            .expect("expected a lift note when deep seating folded");
+        assert!(
+            note.contains("Raised") && note.contains("cervical fold"),
+            "expected lift note, got: {note}"
+        );
+        assert!(
+            !note.contains("parametric"),
+            "should keep the library crown via lift rather than falling back: {note}"
+        );
     }
 
     fn dome_sized(rx: f64, ry: f64, height: f64) -> dentcraft_mesh::TriMesh {
