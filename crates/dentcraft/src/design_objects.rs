@@ -60,6 +60,14 @@ impl PartKind {
     fn mesh_id(self, tooth: Fdi) -> MeshId {
         MeshId(FIRST_ID + 256 * self.index() as u64 + u64::from(tooth.code()))
     }
+
+    /// Recovers the tooth when `id` belongs to this design part kind.
+    pub fn tooth_of(self, id: MeshId) -> Option<Fdi> {
+        let base = FIRST_ID + 256 * self.index() as u64;
+        let offset = id.0.checked_sub(base)?;
+        let code = u8::try_from(offset).ok()?;
+        Fdi::new(code).ok()
+    }
 }
 
 /// The geometry of one designed part.
@@ -387,6 +395,21 @@ mod tests {
             .iter()
             .find(|(i, _)| i.mesh == kind.mesh_id(fdi(tooth)))
             .is_some_and(|(i, _)| i.visible)
+    }
+
+    #[test]
+    fn part_kind_mesh_id_round_trips_its_tooth() {
+        let tooth = fdi(36);
+        for kind in PartKind::ALL {
+            let id = kind.mesh_id(tooth);
+            assert_eq!(kind.tooth_of(id), Some(tooth));
+            for other in PartKind::ALL {
+                if other != kind {
+                    assert_eq!(other.tooth_of(id), None);
+                }
+            }
+        }
+        assert_eq!(PartKind::Crown.tooth_of(MeshId(1)), None);
     }
 
     #[test]

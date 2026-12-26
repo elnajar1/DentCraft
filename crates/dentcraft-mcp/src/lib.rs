@@ -1205,4 +1205,108 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A case file can carry a material thinner than the default 0.08 mm cervical ledge (or
+    /// the 0.04 mm floor of a ledge override). Building its crown must cap the ledge instead of
+    /// panicking in `f64::clamp` or rejecting the thicknesses.
+    #[tokio::test]
+    async fn thin_material_from_a_case_file_caps_the_ledge_instead_of_panicking() {
+        use dentcraft_case::{Case, Fdi, RestorationKind, Scan, ScanRole};
+        let dir = temp_dir("thin-material");
+        let stump = prepared_stump(&StumpParams::default()).unwrap();
+        save_mesh(&dir.join("lower.stl"), &stump.mesh).unwrap();
+        let mut case = Case::new("thin-material");
+        case.scans.push(Scan {
+            role: ScanRole::Lower,
+            file: "lower.stl".into(),
+        });
+        case.set_unit(Fdi::new(36).unwrap(), RestorationKind::Crown);
+        case.material.min_wall_thickness = 0.02;
+        case.material.min_occlusal_thickness = 0.03;
+        let case_path = dir.join("thin.dentcraft");
+        case.save(&case_path).unwrap();
+
+        let server = DentCraftMcp::new();
+        let opened = server
+            .open_case(Parameters(OpenCaseArgs {
+                case_file: Some(case_path.display().to_string()),
+                ..OpenCaseArgs::default()
+            }))
+            .await
+            .unwrap();
+        assert_ne!(opened.is_error, Some(true), "{opened:?}");
+        let margin_pts: Vec<[f64; 3]> = stump.margin.iter().map(|p| p.to_array()).collect();
+        let margin = server
+            .set_margin_points(Parameters(SetMarginPointsArgs {
+                tooth: 36,
+                points_mm: margin_pts,
+                mode: Some("follow".into()),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(margin.is_error, Some(true), "{margin:?}");
+
+        for ledge in [None, Some(0.06)] {
+            if let Some(value) = ledge {
+                let set = server
+                    .set_parameter(Parameters(SetParameterArgs {
+                        tooth: Some(36),
+                        parameter: "margin_thickness".into(),
+                        value: Some(value),
+                        string_value: None,
+                    }))
+                    .await
+                    .unwrap();
+                assert_ne!(set.is_error, Some(true), "{set:?}");
+            }
+            let built = server
+                .design_crown(Parameters(DesignCrownArgs {
+                    tooth: 36,
+                    insertion_axis: Some([0.0, 0.0, 1.0]),
+                    prep_seed_mm: None,
+                    adapt_contacts: Some(false),
+                    grid_step_mm: Some(0.1),
+                }))
+                .await
+                .unwrap();
+            let text = format!("{built:?}");
+            assert!(!text.contains("panic"), "ledge {ledge:?}: {text}");
+            assert!(
+                !text.contains("crown thicknesses"),
+                "ledge {ledge:?}: {text}"
+            );
+        }
+    }
+
+    /// A material minimum above the 3 mm cap of `set_parameter` keeps the minimum.
+    #[tokio::test]
+    async fn material_minimum_above_the_cap_does_not_panic_in_set_parameter() {
+        use dentcraft_case::{Case, Fdi, RestorationKind};
+        let dir = temp_dir("thick-material");
+        let mut case = Case::new("thick-material");
+        case.set_unit(Fdi::new(36).unwrap(), RestorationKind::Crown);
+        case.material.min_occlusal_thickness = 3.5;
+        let case_path = dir.join("thick.dentcraft");
+        case.save(&case_path).unwrap();
+
+        let server = DentCraftMcp::new();
+        server
+            .open_case(Parameters(OpenCaseArgs {
+                case_file: Some(case_path.display().to_string()),
+                ..OpenCaseArgs::default()
+            }))
+            .await
+            .unwrap();
+        let set = server
+            .set_parameter(Parameters(SetParameterArgs {
+                tooth: Some(36),
+                parameter: "min_occlusal_thickness".into(),
+                value: Some(1.0),
+                string_value: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(set.is_error, Some(true), "{set:?}");
+        assert_eq!(extract_json(&set)["applied"], 3.5);
+    }
 }
