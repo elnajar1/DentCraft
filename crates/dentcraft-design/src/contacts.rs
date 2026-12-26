@@ -528,7 +528,10 @@ pub fn adapt_to_neighbours(
     };
     let initial = thickness.measure(&outer);
     if initial.1 > 0.001 {
-        return Err(DesignError::CrownThickness { deficit: initial.1 });
+        return Err(DesignError::CrownThickness {
+            deficit: initial.1,
+            reason: "crown is too thin before contacts",
+        });
     }
     let mut scans: Vec<_> = [mesial, distal, antagonist]
         .into_iter()

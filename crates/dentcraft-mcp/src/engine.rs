@@ -12,8 +12,8 @@ use dentcraft_case::{
     Scan, ScanRole, ToothType, Unit,
 };
 use dentcraft_design::{
-    AdaptParams, Crown, CrownParams as BuildParams, CrownPlacement, DesignError, InnerSurface,
-    InnerSurfaceParams, Margin, adapt_to_neighbours, auto_placement, average_normal,
+    AdaptParams, Crown, CrownBuildLimit, CrownParams as BuildParams, CrownPlacement, DesignError,
+    InnerSurface, InnerSurfaceParams, Margin, adapt_to_neighbours, auto_placement, average_normal,
     best_insertion_axis_with_margin, build_crown, inner_surface, jaw_frame, occlusal_direction,
     original_size_placement,
 };
@@ -1382,19 +1382,18 @@ struct FitContext<'a> {
     jaw_forward: Option<DVec3>,
 }
 
-const FIT_RETRY_BUDGET: std::time::Duration = if cfg!(debug_assertions) {
-    std::time::Duration::from_secs(300)
-} else {
-    std::time::Duration::from_secs(60)
-};
-
+/// Whether an axial lift may clear a failed build. A build stopped by its time limit is not
+/// retried; the retries are otherwise bounded by each build's own counted limits.
 fn retries_with_lift(err: &DesignError) -> bool {
     matches!(
         err,
         DesignError::CrownIntersection
             | DesignError::CrownThickness { .. }
             | DesignError::CrownBuildBudget {
-                stage: "thickness correction" | "cervical unfolding",
+                limit: CrownBuildLimit::Work { .. }
+                    | CrownBuildLimit::FaceSize
+                    | CrownBuildLimit::Displacement,
+                ..
             }
     )
 }
@@ -1433,7 +1432,6 @@ fn fit_template(
         DVec3::ZERO
     };
     let placement = adjust_placement(placement, ctx.tooth, ctx.anatomy);
-    let fit_started = std::time::Instant::now();
     let mut built = build_crown(
         ctx.inner,
         &template.mesh,
@@ -1444,9 +1442,7 @@ fn fit_template(
     let mut lift = 0.0;
     if preserve_dimensions && relief.dot(ctx.inner.axis) > 0.0 {
         for fraction in [0.25, 0.5, 0.75, 1.0] {
-            if !built.as_ref().is_err_and(retries_with_lift)
-                || fit_started.elapsed() >= FIT_RETRY_BUDGET
-            {
+            if !built.as_ref().is_err_and(retries_with_lift) {
                 break;
             }
             let mut candidate = placement;
@@ -1869,18 +1865,24 @@ mod tests {
     fn lift_retry_covers_folds_and_thickness_budget_stops() {
         assert!(retries_with_lift(&DesignError::CrownIntersection));
         assert!(retries_with_lift(&DesignError::CrownThickness {
-            deficit: 0.25
+            deficit: 0.25,
+            reason: "round limit",
         }));
-        assert!(retries_with_lift(&DesignError::CrownBuildBudget {
-            stage: "thickness correction",
-        }));
-        assert!(retries_with_lift(&DesignError::CrownBuildBudget {
-            stage: "cervical unfolding",
-        }));
+        for limit in [
+            CrownBuildLimit::Work { allowed: 1 },
+            CrownBuildLimit::FaceSize,
+            CrownBuildLimit::Displacement,
+        ] {
+            assert!(retries_with_lift(&DesignError::CrownBuildBudget {
+                stage: "thickness correction",
+                limit,
+            }));
+        }
         assert!(!retries_with_lift(&DesignError::InvalidCrownSurface));
         assert!(!retries_with_lift(&DesignError::UnsupportedCrownOutline));
         assert!(!retries_with_lift(&DesignError::CrownBuildBudget {
-            stage: "margin offset",
+            stage: "thickness correction",
+            limit: CrownBuildLimit::Time,
         }));
     }
 

@@ -20,8 +20,8 @@ use dentcraft_case::{
     ToothType,
 };
 use dentcraft_design::{
-    Crown, CrownParams as BuildParams, CrownPlacement, CrownReport, DesignError, InnerSurface,
-    auto_placement, build_crown,
+    Crown, CrownBuildLimit, CrownParams as BuildParams, CrownPlacement, CrownReport, DesignError,
+    InnerSurface, auto_placement, build_crown,
 };
 use dentcraft_render::{DrawItem, MeshData, MeshId};
 use eframe::egui;
@@ -396,21 +396,19 @@ fn run(key: Key, stamp: Stamp, source: &LibrarySource) -> Result<Outcome, String
     })
 }
 
-/// Total wall-clock budget across the lift and turn retries of one library crown fit.
-const FIT_RETRY_BUDGET: std::time::Duration = if cfg!(debug_assertions) {
-    std::time::Duration::from_secs(300)
-} else {
-    std::time::Duration::from_secs(60)
-};
-
-/// Whether a rigid-seating build failure should be retried with an axial lift.
+/// Whether a rigid-seating build failure should be retried with an axial lift. The retries are
+/// bounded by their fixed number and each build's own counted limits, never by the clock; a
+/// build stopped by its time limit is not retried.
 fn retries_with_lift(err: &DesignError) -> bool {
     matches!(
         err,
         DesignError::CrownIntersection
             | DesignError::CrownThickness { .. }
             | DesignError::CrownBuildBudget {
-                stage: "thickness correction" | "cervical unfolding",
+                limit: CrownBuildLimit::Work { .. }
+                    | CrownBuildLimit::FaceSize
+                    | CrownBuildLimit::Displacement,
+                ..
             }
     )
 }
@@ -447,8 +445,6 @@ fn fit(
     };
     let placement = adjust(rigid, key.tooth, &key.anatomy);
     let params = BuildParams::new(key.min_occlusal, key.min_wall);
-    let fit_started = std::time::Instant::now();
-    let out_of_time = || fit_started.elapsed() >= FIT_RETRY_BUDGET;
     let try_build = |candidate: CrownPlacement| {
         build_crown(
             inner,
@@ -470,9 +466,6 @@ fn fit(
     let mut lift_base = placement.origin;
     if relief.dot(axis) > 0.0 {
         for fraction in [0.25, 0.5, 0.75, 1.0] {
-            if out_of_time() {
-                return Err(first_err);
-            }
             let mut candidate = placement;
             candidate.origin += relief * fraction;
             match try_build(candidate) {
@@ -493,9 +486,6 @@ fn fit(
         lift_base = placement.origin + relief;
     }
     for extra in [0.5, 1.0, 2.0] {
-        if out_of_time() {
-            return Err(first_err);
-        }
         let mut candidate = placement;
         candidate.origin = lift_base + axis * extra;
         match try_build(candidate) {
@@ -515,9 +505,6 @@ fn fit(
     // Tier 3: retain library dimensions and allow a bounded rotation around the insertion axis
     // (canines at arch corners often sit rotated relative to the nominal 45° hint).
     for deg in [-15.0_f64, 15.0, -30.0, 30.0] {
-        if out_of_time() {
-            return Err(first_err);
-        }
         let mut candidate = placement;
         candidate.origin = lift_base;
         candidate.mesial = rotate(candidate.mesial, axis, deg.to_radians());
@@ -1286,18 +1273,24 @@ mod tests {
     fn lift_retry_covers_folds_and_thickness_budget_stops() {
         assert!(retries_with_lift(&DesignError::CrownIntersection));
         assert!(retries_with_lift(&DesignError::CrownThickness {
-            deficit: 0.25
+            deficit: 0.25,
+            reason: "round limit",
         }));
-        assert!(retries_with_lift(&DesignError::CrownBuildBudget {
-            stage: "thickness correction",
-        }));
-        assert!(retries_with_lift(&DesignError::CrownBuildBudget {
-            stage: "cervical unfolding",
-        }));
+        for limit in [
+            CrownBuildLimit::Work { allowed: 1 },
+            CrownBuildLimit::FaceSize,
+            CrownBuildLimit::Displacement,
+        ] {
+            assert!(retries_with_lift(&DesignError::CrownBuildBudget {
+                stage: "thickness correction",
+                limit,
+            }));
+        }
         assert!(!retries_with_lift(&DesignError::InvalidCrownSurface));
         assert!(!retries_with_lift(&DesignError::UnsupportedCrownOutline));
         assert!(!retries_with_lift(&DesignError::CrownBuildBudget {
-            stage: "margin offset",
+            stage: "thickness correction",
+            limit: CrownBuildLimit::Time,
         }));
     }
 

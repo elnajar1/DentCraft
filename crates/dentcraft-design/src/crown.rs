@@ -16,7 +16,7 @@ use dentcraft_mesh::{Bvh, TriMesh};
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
 
-use crate::{DesignError, InnerSurface, geometry::unit_axis};
+use crate::{CrownBuildLimit, DesignError, InnerSurface, geometry::unit_axis};
 
 // A child module shares the crown's private geometric certification routines.
 #[path = "contacts.rs"]
@@ -113,30 +113,67 @@ pub struct CrownReport {
     pub max_thickening: f64,
 }
 
-/// Last-resort wall-clock backstop for a single [`build_crown`] call, set well
-/// above worst-case normal builds so results do not depend on machine speed;
-/// deterministic iteration, stagnation, sample and displacement bounds do the
-/// primary bounding in all builds.
-const BUILD_TIME_BUDGET: Duration = if cfg!(debug_assertions) {
-    Duration::from_secs(300)
-} else {
-    Duration::from_secs(60)
-};
+/// Far outer wall-clock backstop for a single [`build_crown`] call. The bound a build
+/// normally meets is the counted one below, so the crown never depends on how fast or
+/// busy the machine is. Library tooth 13 (debug build) takes 8 to 14 s on a desktop and
+/// took over 300 s on a loaded CI runner; this is 48 times that runner's figure.
+const BUILD_TIME_BACKSTOP: Duration = Duration::from_secs(4 * 3600);
 const MAX_UNFOLD_ITERS: usize = 4096;
 const MAX_THICKEN_ITERS: usize = 160;
 const MAX_THICKEN_STALLED_ITERS: usize = 16;
 const MAX_THICKEN_TINY_STEP_ITERS: usize = 4;
+/// Surface queries thickness correction may spend over both passes, as a multiple of the
+/// queries that sample the placed cap once. A multiple, because one sampling grows with the
+/// template's face count and area while the number of rounds does not.
+///
+/// Measured on the library-teeth test: 13 and 33 spend 2.34 M queries (27 samplings) on the
+/// deep seating that fails and 0.44 M (5) on the lifted one that fits; 16 spends 1.40 M (17).
+/// The most any crown test needs to succeed is 30 samplings (2.46 M).
+const MAX_THICKEN_WORK: u64 = 160;
+/// Queries any cap may spend, however few sample it once: a small cap's faces can grow many
+/// times over while it is corrected. The runaway test case samples once with 5188 queries and
+/// spends 7.64 M before it reaches [`MAX_TOTAL_THICKENING_MM`].
+const MIN_THICKEN_WORK_LIMIT: u64 = 12_000_000;
 /// Upper bound on barycentric subdivisions per triangle edge (0.1 mm spacing -> 12 mm edge).
 /// Prevents runaway vertex displacement from causing quadratic sample blow-up.
 const MAX_SAMPLES_PER_EDGE: usize = 120;
 /// Maximum cumulative vertex displacement during thickness correction (mm).
 const MAX_TOTAL_THICKENING_MM: f64 = 8.0;
 
-#[derive(Clone, Copy, Debug)]
+const THICKNESS_STAGE: &str = "thickness correction";
+
+/// Time since a build started. Tests replace the wall clock with one that advances a fixed
+/// step at every reading, which is how a slower machine looks to the build.
+#[derive(Debug)]
+enum BuildClock {
+    Wall(Instant),
+    #[cfg(test)]
+    Stepped {
+        step: Duration,
+        readings: std::sync::atomic::AtomicU32,
+    },
+}
+
+impl BuildClock {
+    fn elapsed(&self) -> Duration {
+        match self {
+            Self::Wall(started) => started.elapsed(),
+            #[cfg(test)]
+            Self::Stepped { step, readings } => {
+                *step * (readings.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 struct BuildBudget {
-    deadline: Instant,
+    clock: BuildClock,
+    time_limit: Duration,
     max_unfold_iters: usize,
     max_thicken_iters: usize,
+    max_thicken_work: u64,
+    min_thicken_work_limit: u64,
     max_stalled_iters: usize,
     max_tiny_step_iters: usize,
     max_samples_per_edge: usize,
@@ -145,14 +182,17 @@ struct BuildBudget {
 
 impl BuildBudget {
     fn default_now() -> Self {
-        Self::with_duration(BUILD_TIME_BUDGET)
+        Self::with_duration(BUILD_TIME_BACKSTOP)
     }
 
-    fn with_duration(duration: Duration) -> Self {
+    fn with_duration(time_limit: Duration) -> Self {
         Self {
-            deadline: Instant::now() + duration,
+            clock: BuildClock::Wall(Instant::now()),
+            time_limit,
             max_unfold_iters: MAX_UNFOLD_ITERS,
             max_thicken_iters: MAX_THICKEN_ITERS,
+            max_thicken_work: MAX_THICKEN_WORK,
+            min_thicken_work_limit: MIN_THICKEN_WORK_LIMIT,
             max_stalled_iters: MAX_THICKEN_STALLED_ITERS,
             max_tiny_step_iters: MAX_THICKEN_TINY_STEP_ITERS,
             max_samples_per_edge: MAX_SAMPLES_PER_EDGE,
@@ -160,8 +200,36 @@ impl BuildBudget {
         }
     }
 
-    fn expired(&self) -> bool {
-        Instant::now() >= self.deadline
+    fn check_time(&self, stage: &'static str) -> Result<(), DesignError> {
+        if self.clock.elapsed() >= self.time_limit {
+            return Err(DesignError::CrownBuildBudget {
+                stage,
+                limit: CrownBuildLimit::Time,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Surface queries spent by thickness correction. Counted before each round from the mesh
+/// alone, so the count is the same on every machine.
+struct ThickenWork {
+    done: u64,
+    allowed: u64,
+}
+
+impl ThickenWork {
+    fn spend(&mut self, queries: u64) -> Result<(), DesignError> {
+        self.done += queries;
+        if self.done > self.allowed {
+            return Err(DesignError::CrownBuildBudget {
+                stage: THICKNESS_STAGE,
+                limit: CrownBuildLimit::Work {
+                    allowed: self.allowed,
+                },
+            });
+        }
+        Ok(())
     }
 }
 
@@ -963,11 +1031,7 @@ fn offset_margin_with_budget(
     };
     let mut kept: Vec<usize> = (0..n).collect();
     let (offset2d, offset_scale) = loop {
-        if budget.expired() {
-            return Err(DesignError::CrownBuildBudget {
-                stage: "margin offset",
-            });
-        }
+        budget.check_time("margin offset")?;
         let m = kept.len();
         if m < 3 {
             return Err(reject());
@@ -1608,11 +1672,7 @@ fn unfold_band(
         }
     }
     for _ in 0..budget.max_unfold_iters {
-        if budget.expired() {
-            return Err(DesignError::CrownBuildBudget {
-                stage: "cervical unfolding",
-            });
-        }
+        budget.check_time("cervical unfolding")?;
         let mut max_step = 0.0_f64;
         for &f in &free_faces {
             let normal = reference[f];
@@ -1761,12 +1821,25 @@ fn check_faces(mesh: &TriMesh, reference: &[DVec3], polar: Polar) -> Result<(), 
     Ok(())
 }
 
+fn longest_edge(p: [DVec3; 3]) -> f64 {
+    (0..3)
+        .map(|i| p[i].distance(p[(i + 1) % 3]))
+        .fold(0.0, f64::max)
+}
+
+fn edge_divisions(p: [DVec3; 3]) -> usize {
+    (longest_edge(p) / 0.1).ceil().max(3.0) as usize
+}
+
+/// Number of [`face_samples`], for a face of at most `max_divisions` per edge.
+fn face_sample_count(p: [DVec3; 3], max_divisions: usize) -> u64 {
+    let n = edge_divisions(p).min(max_divisions) as u64;
+    4 + (n + 1) * (n + 2) / 2
+}
+
 /// Triangular grid with at most 0.1 mm between adjacent samples.
 fn face_samples(p: [DVec3; 3]) -> impl Iterator<Item = [f64; 3]> {
-    let edge = (0..3)
-        .map(|i| p[i].distance(p[(i + 1) % 3]))
-        .fold(0.0, f64::max);
-    let n = (edge / 0.1).ceil().max(3.0) as usize;
+    let n = edge_divisions(p);
     [
         [0.5, 0.5, 0.0],
         [0.0, 0.5, 0.5],
@@ -1822,15 +1895,19 @@ fn thicken_with_budget(
     let initial = outer.positions.clone();
     let mut result = Err(DesignError::CrownIntersection);
     // Normal directions help thin blades; radial rays remain the robust
-    // alternative on concave/scalloped caps. Keep the full time backstop for
-    // both passes and never fall through to the radial pass after a timeout,
-    // so slower machines cannot pick a different pass's geometry.
+    // alternative on concave/scalloped caps. The passes share one work limit, and
+    // a build that ran out of work or time never falls through to the radial pass.
+    let once: u64 = (0..outer.triangles.len())
+        .map(|f| face_sample_count(outer.triangle(f), budget.max_samples_per_edge))
+        .sum();
+    let mut work = ThickenWork {
+        done: 0,
+        allowed: budget
+            .min_thicken_work_limit
+            .max(budget.max_thicken_work * once),
+    };
     for radial_only in [false, true] {
-        if budget.expired() {
-            return Err(DesignError::CrownBuildBudget {
-                stage: "thickness correction",
-            });
-        }
+        budget.check_time(THICKNESS_STAGE)?;
         outer.positions.clone_from(&initial);
         result = thicken_pass(
             outer,
@@ -1841,8 +1918,16 @@ fn thicken_with_budget(
             (polar, reference, radial_only),
             params,
             budget,
+            &mut work,
         );
-        if result.is_ok() || budget.expired() {
+        if matches!(
+            result,
+            Ok(_)
+                | Err(DesignError::CrownBuildBudget {
+                    limit: CrownBuildLimit::Work { .. } | CrownBuildLimit::Time,
+                    ..
+                })
+        ) {
             break;
         }
     }
@@ -1859,6 +1944,7 @@ fn thicken_pass(
     geometry: (Polar, &[DVec3], bool),
     params: &CrownParams,
     budget: &BuildBudget,
+    work: &mut ThickenWork,
 ) -> Result<CrownReport, DesignError> {
     let (polar, reference, radial_only) = geometry;
     let start_positions = outer.positions.clone();
@@ -1897,11 +1983,20 @@ fn thicken_pass(
     let mut stalled_iters = 0usize;
     let mut tiny_step_iters = 0usize;
     for _ in 0..budget.max_thicken_iters {
-        if budget.expired() {
-            return Err(DesignError::CrownBuildBudget {
-                stage: "thickness correction",
-            });
+        budget.check_time(THICKNESS_STAGE)?;
+        let mut queries = vertex_queries.iter().filter(|q| q.is_none()).count() as u64;
+        for f in (0..outer.triangles.len()).filter(|&f| active[f]) {
+            let p = outer.triangle(f);
+            let edge = longest_edge(p);
+            if !edge.is_finite() || (edge / 0.1).ceil() > budget.max_samples_per_edge as f64 {
+                return Err(DesignError::CrownBuildBudget {
+                    stage: THICKNESS_STAGE,
+                    limit: CrownBuildLimit::FaceSize,
+                });
+            }
+            queries += face_sample_count(p, budget.max_samples_per_edge);
         }
+        work.spend(queries)?;
         let normals = outer.vertex_normals();
         vertex_queries
             .par_iter_mut()
@@ -1924,20 +2019,8 @@ fn thicken_pass(
                 if !active[f] {
                     return Ok(([0.0; 3], cached[f].0, cached[f].1));
                 }
-                if budget.expired() {
-                    return Err(DesignError::CrownBuildBudget {
-                        stage: "thickness correction",
-                    });
-                }
+                budget.check_time(THICKNESS_STAGE)?;
                 let p = tri.map(|v| outer.positions[v as usize]);
-                let edge = (0..3)
-                    .map(|i| p[i].distance(p[(i + 1) % 3]))
-                    .fold(0.0, f64::max);
-                if !edge.is_finite() || (edge / 0.1).ceil() > budget.max_samples_per_edge as f64 {
-                    return Err(DesignError::CrownBuildBudget {
-                        stage: "thickness correction",
-                    });
-                }
                 let n = tri.map(|v| normals[v as usize]);
                 let mut moves = [0.0_f64; 3];
                 let mut deficit: f64 = 0.0;
@@ -2035,7 +2118,10 @@ fn thicken_pass(
         } else {
             stalled_iters += 1;
             if stalled_iters >= budget.max_stalled_iters {
-                return Err(DesignError::CrownThickness { deficit: worst });
+                return Err(DesignError::CrownThickness {
+                    deficit: worst,
+                    reason: "no more progress",
+                });
             }
         }
         let mut moves = vec![0.0_f64; outer.positions.len()];
@@ -2060,17 +2146,16 @@ fn thicken_pass(
             })
             .collect();
         if smooth.iter().all(|d| *d < 1e-10) {
-            break;
+            return Err(DesignError::CrownThickness {
+                deficit: worst,
+                reason: "no vertex can move",
+            });
         }
         let previous = outer.positions.clone();
         let mut steps = smooth;
         let mut accepted = false;
         for _ in 0..32 {
-            if budget.expired() {
-                return Err(DesignError::CrownBuildBudget {
-                    stage: "thickness correction",
-                });
-            }
+            budget.check_time(THICKNESS_STAGE)?;
             for i in 0..previous.len() {
                 outer.positions[i] = if steps[i] == 0.0 {
                     previous[i] // Retain even signed-zero bits outside the correction support.
@@ -2110,20 +2195,27 @@ fn thicken_pass(
             .fold(0.0_f64, f64::max);
         if !max_total.is_finite() || max_total > budget.max_total_thickening {
             return Err(DesignError::CrownBuildBudget {
-                stage: "thickness correction",
+                stage: THICKNESS_STAGE,
+                limit: CrownBuildLimit::Displacement,
             });
         }
         let max_applied_step = steps.iter().copied().fold(0.0_f64, f64::max);
         if max_applied_step < 1e-6 {
             tiny_step_iters += 1;
             if tiny_step_iters >= budget.max_tiny_step_iters {
-                return Err(DesignError::CrownThickness { deficit: worst });
+                return Err(DesignError::CrownThickness {
+                    deficit: worst,
+                    reason: "steps too small",
+                });
             }
         } else {
             tiny_step_iters = 0;
         }
     }
-    Err(DesignError::CrownThickness { deficit: worst })
+    Err(DesignError::CrownThickness {
+        deficit: worst,
+        reason: "round limit",
+    })
 }
 
 /// Exact edge/triangle crossing tests in both directions supplement the point
@@ -3543,11 +3635,108 @@ mod tests {
         assert!(offset_margin(&cw_square, polar, 0.08).is_err());
     }
 
+    fn unlimited_work() -> ThickenWork {
+        ThickenWork {
+            done: 0,
+            allowed: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn face_sample_count_matches_the_samples() {
+        for edge in [0.0, 0.05, 0.3, 0.31, 2.47] {
+            let p = [DVec3::ZERO, DVec3::X * edge, DVec3::Y * edge];
+            assert_eq!(
+                face_sample_count(p, MAX_SAMPLES_PER_EDGE),
+                face_samples(p).count() as u64
+            );
+        }
+    }
+
+    #[test]
+    fn slow_machine_builds_the_same_crown() {
+        // Library tooth 13 ran past 300 s on a loaded CI runner. Stretch this build to ten
+        // times that by advancing the clock at every reading; the crown must not notice.
+        const TEN_TIMES_SLOW_CI: Duration = Duration::from_secs(3000);
+        let (inner, template, cervical, placement) = thicken_guard_case();
+        let params = CrownParams::default();
+        let build = |step: Duration| {
+            let budget = BuildBudget {
+                clock: BuildClock::Stepped {
+                    step,
+                    readings: 0.into(),
+                },
+                ..BuildBudget::default_now()
+            };
+            let crown =
+                build_crown_with_budget(&inner, &template, &cervical, placement, &params, &budget);
+            let BuildClock::Stepped { readings, .. } = budget.clock else {
+                unreachable!()
+            };
+            (crown, readings.into_inner())
+        };
+        let (fast, readings) = build(Duration::ZERO);
+        let fast = fast.unwrap();
+        assert!(fast.report.max_thickening > 0.0, "nothing was corrected");
+        assert!(readings > 100, "only {readings} clock readings");
+
+        let (slow, slow_readings) = build(TEN_TIMES_SLOW_CI / readings);
+        let slow = slow.expect("a slow machine must not change the outcome");
+        assert_eq!(slow_readings, readings);
+        assert_eq!(slow.mesh.triangles, fast.mesh.triangles);
+        let bits = |c: &Crown| -> Vec<_> {
+            c.mesh
+                .positions
+                .iter()
+                .map(|p| p.to_array().map(f64::to_bits))
+                .collect()
+        };
+        assert_eq!(bits(&slow), bits(&fast));
+    }
+
+    #[test]
+    fn thickness_work_limit_stops_a_runaway_without_the_clock() {
+        // The runaway of `runaway_thickness_correction_returns_within_bound` with every other
+        // bound lifted: the counted work alone ends it, at the same count each time.
+        let (inner, template, cervical, placement) = thicken_guard_case();
+        let runaway = CrownParams {
+            margin_thickness: 0.08,
+            min_wall: 25.0,
+            min_occlusal: 25.0,
+            thickness_ramp: 1.0,
+        };
+        let budget = BuildBudget {
+            time_limit: Duration::MAX,
+            max_total_thickening: f64::INFINITY,
+            max_samples_per_edge: 100_000,
+            max_stalled_iters: usize::MAX,
+            max_thicken_work: 20,
+            min_thicken_work_limit: 0,
+            ..BuildBudget::default_now()
+        };
+        let run = || {
+            build_crown_with_budget(&inner, &template, &cervical, placement, &runaway, &budget)
+                .unwrap_err()
+        };
+        let err = run();
+        assert!(
+            matches!(
+                err,
+                DesignError::CrownBuildBudget {
+                    stage: THICKNESS_STAGE,
+                    limit: CrownBuildLimit::Work { .. }
+                }
+            ),
+            "expected the work limit, got {err:?}"
+        );
+        assert_eq!(run(), err);
+    }
+
     #[test]
     fn build_crown_respects_time_and_sample_budgets() {
         const {
             assert!(
-                BUILD_TIME_BUDGET.as_secs() >= 60,
+                BUILD_TIME_BACKSTOP.as_secs() >= 3600,
                 "wall-clock backstop must stay well above normal builds"
             );
         }
@@ -3561,8 +3750,14 @@ mod tests {
             build_crown_with_budget(&inner, &template, &cervical, placement, &params, &expired)
                 .unwrap_err();
         assert!(
-            matches!(err, DesignError::CrownBuildBudget { .. }),
-            "expected CrownBuildBudget, got {err:?}"
+            matches!(
+                err,
+                DesignError::CrownBuildBudget {
+                    limit: CrownBuildLimit::Time,
+                    ..
+                }
+            ),
+            "expected the time limit, got {err:?}"
         );
 
         let tight_samples = BuildBudget {
@@ -3581,7 +3776,8 @@ mod tests {
         assert_eq!(
             err,
             DesignError::CrownBuildBudget {
-                stage: "thickness correction"
+                stage: THICKNESS_STAGE,
+                limit: CrownBuildLimit::FaceSize,
             }
         );
 
@@ -3619,7 +3815,8 @@ mod tests {
         assert_eq!(
             err,
             DesignError::CrownBuildBudget {
-                stage: "thickness correction"
+                stage: THICKNESS_STAGE,
+                limit: CrownBuildLimit::Time,
             }
         );
         assert_eq!(cap.positions, before);
@@ -3769,7 +3966,7 @@ mod tests {
         let stall_bound = MAX_THICKEN_STALLED_ITERS as f64 * 0.3 + 1e-9;
 
         let (err, max_disp) = fixture.run(&unreachable_margin, &BuildBudget::default_now());
-        let DesignError::CrownThickness { deficit } = err else {
+        let DesignError::CrownThickness { deficit, .. } = err else {
             panic!("expected CrownThickness from the stall guard, got {err:?}");
         };
         assert!(
@@ -3793,6 +3990,7 @@ mod tests {
             (fixture.polar, &fixture.reference, false),
             &unreachable_margin,
             &BuildBudget::default_now(),
+            &mut unlimited_work(),
         )
         .unwrap_err();
         assert!(
@@ -3827,9 +4025,10 @@ mod tests {
             (fixture.polar, &fixture.reference, false),
             &unreachable_wall,
             &BuildBudget::default_now(),
+            &mut unlimited_work(),
         )
         .unwrap_err();
-        let DesignError::CrownThickness { deficit } = err else {
+        let DesignError::CrownThickness { deficit, .. } = err else {
             panic!("expected CrownThickness from the tiny-step guard, got {err:?}");
         };
         assert!(deficit > 20.0, "deficit should stay unreachable: {deficit}");
@@ -3866,7 +4065,8 @@ mod tests {
         assert_eq!(
             err,
             DesignError::CrownBuildBudget {
-                stage: "thickness correction"
+                stage: THICKNESS_STAGE,
+                limit: CrownBuildLimit::Displacement,
             }
         );
 
@@ -3887,7 +4087,8 @@ mod tests {
         assert_eq!(
             err,
             DesignError::CrownBuildBudget {
-                stage: "thickness correction"
+                stage: THICKNESS_STAGE,
+                limit: CrownBuildLimit::Displacement,
             }
         );
 
@@ -3978,7 +4179,8 @@ mod tests {
         assert_eq!(
             err,
             DesignError::CrownBuildBudget {
-                stage: "cervical unfolding"
+                stage: "cervical unfolding",
+                limit: CrownBuildLimit::Time,
             }
         );
     }
