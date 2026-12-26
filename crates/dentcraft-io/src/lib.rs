@@ -46,8 +46,34 @@ impl Format {
     }
 }
 
+/// A mesh read from a file, with the count of faces the import dropped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Imported {
+    pub mesh: TriMesh,
+    /// Triangles that repeated a vertex index, after welding (STL) or fan triangulation (PLY,
+    /// OBJ): they collapse onto an edge or a point and carry no surface. Their vertices stay.
+    pub collapsed_dropped: usize,
+}
+
+/// Drops the triangles that repeat a vertex index, so every reader hands on the same faces.
+fn drop_collapsed(mut mesh: TriMesh) -> Imported {
+    let before = mesh.triangles.len();
+    mesh.triangles
+        .retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+    let collapsed_dropped = before - mesh.triangles.len();
+    Imported {
+        mesh,
+        collapsed_dropped,
+    }
+}
+
 /// Reads a mesh, choosing the format from the file extension.
 pub fn load_mesh(path: &Path) -> Result<TriMesh, IoError> {
+    import_mesh(path).map(|imported| imported.mesh)
+}
+
+/// Like [`load_mesh`], and also reports how many collapsed faces the import dropped.
+pub fn import_mesh(path: &Path) -> Result<Imported, IoError> {
     let format =
         Format::from_path(path).ok_or_else(|| IoError::Unsupported { path: path.into() })?;
     let bytes = std::fs::read(path).map_err(|source| IoError::Io {
@@ -59,10 +85,11 @@ pub fn load_mesh(path: &Path) -> Result<TriMesh, IoError> {
         message,
     };
     match format {
-        Format::Stl => read_stl(&bytes),
-        Format::Ply => read_ply(&bytes),
-        Format::Obj => read_obj(&bytes),
+        Format::Stl => stl::parse(&bytes),
+        Format::Ply => ply::parse(&bytes),
+        Format::Obj => obj::parse(&bytes),
     }
+    .map(drop_collapsed)
     .map_err(malformed)
 }
 
@@ -119,6 +146,35 @@ mod tests {
         }
         let err = save_mesh(&dir.join("t.txt"), &mesh).unwrap_err();
         assert!(err.to_string().contains("expected .stl, .ply or .obj"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn import_counts_the_collapsed_faces_it_drops() {
+        let dir = std::env::temp_dir().join(format!("dentcraft-io-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nf 1 1 2\nf 1 2 2 3\n";
+        let ply = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\n\
+            property float y\nproperty float z\nelement face 2\n\
+            property list uchar int vertex_indices\nend_header\n\
+            0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n3 2 2 2\n";
+        let stl = "solid t\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\n\
+            outer loop\nvertex 0 0 0\nvertex 0 0 0\nvertex 1 0 0\nendloop\nendsolid t\n";
+        for (name, text, kept, dropped) in [
+            ("c.obj", obj, 2, 2),
+            ("c.ply", ply, 1, 1),
+            ("c.stl", stl, 1, 1),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            let imported = import_mesh(&path).unwrap();
+            assert_eq!(
+                (imported.mesh.triangle_count(), imported.collapsed_dropped),
+                (kept, dropped),
+                "{name}"
+            );
+            assert_eq!(load_mesh(&path).unwrap(), imported.mesh, "{name}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

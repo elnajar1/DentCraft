@@ -1371,6 +1371,7 @@ mod tests {
                 mesh: (*empty_mesh).clone(),
                 bvh: Bvh::build(&empty_mesh),
                 render: Arc::new(MeshData::from_mesh(&empty_mesh)),
+                collapsed_dropped: 0,
             })),
         }];
         step.update(StepFrame {
