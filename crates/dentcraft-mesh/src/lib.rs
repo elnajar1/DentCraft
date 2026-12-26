@@ -5,6 +5,7 @@
 mod adjacency;
 mod boolean;
 mod bvh;
+mod csg;
 mod curvature;
 mod decimate;
 mod fill;
@@ -21,6 +22,7 @@ mod topology;
 pub use adjacency::VertexAdjacency;
 pub use boolean::{BooleanError, boolean_union, boolean_union_many};
 pub use bvh::{Bvh, ClosestPoint, RayHit};
+pub use csg::{CsgError, CsgOp};
 pub use curvature::PrincipalCurvature;
 pub use decimate::{DecimateError, DecimateOptions, DecimateReport, decimate};
 pub use fill::{FillReport, fill_holes};

@@ -45,15 +45,18 @@ pub enum BridgeUnitMesh {
     /// An abutment crown or coping whose exact margin vertices stay locked.
     Abutment(Arc<Crown>),
     /// A closed pontic body (no preparation margin).
-    Pontic(Arc<TriMesh>),
+    Pontic(Arc<Crown>),
 }
 
 impl BridgeUnitMesh {
-    fn triangle_count(&self) -> usize {
+    fn crown(&self) -> &Arc<Crown> {
         match self {
-            Self::Abutment(c) => c.mesh.triangle_count(),
-            Self::Pontic(m) => m.triangle_count(),
+            Self::Abutment(c) | Self::Pontic(c) => c,
         }
+    }
+
+    fn triangle_count(&self) -> usize {
+        self.crown().mesh.triangle_count()
     }
 
     fn min_thickness(&self) -> Option<f64> {
@@ -106,7 +109,7 @@ pub fn plan(units: &[Unit], crown: impl Fn(Fdi) -> Option<Arc<Crown>>) -> Vec<Pl
 pub fn plan_targets(
     case: &Case,
     crown: impl Fn(Fdi) -> Option<Arc<Crown>>,
-    pontic: impl Fn(Fdi) -> Option<Arc<TriMesh>>,
+    pontic: impl Fn(Fdi) -> Option<Arc<Crown>>,
     connector: impl Fn(Connector) -> Option<Arc<TriMesh>>,
 ) -> Vec<ExportTarget> {
     let by_tooth: BTreeMap<Fdi, PlanItem> = plan(&case.units, &crown)
@@ -189,7 +192,7 @@ fn format_connector(c: Connector) -> String {
 fn bridge_fallback_note(
     missing_pontics: &[Fdi],
     missing_connectors: &[Connector],
-    has_built_abutment: bool,
+    has_built_unit: bool,
 ) -> String {
     let mut parts = Vec::new();
     if !missing_pontics.is_empty() {
@@ -221,8 +224,8 @@ fn bridge_fallback_note(
         (false, true) => "connector design",
         (false, false) => "bridge design",
     };
-    let tail = if has_built_abutment {
-        format!("Merged bridge needs {needs}; exporting abutments as individual crowns.")
+    let tail = if has_built_unit {
+        format!("Merged bridge needs {needs}; exporting each built unit as its own STL.")
     } else {
         format!("Merged bridge needs {needs}.")
     };
@@ -487,11 +490,10 @@ impl ExportStep {
                     let missing_pontics = missing_bridge_pontics(units);
                     let missing_connectors = missing_bridge_connectors(teeth, connectors);
                     if !missing_pontics.is_empty() || !missing_connectors.is_empty() {
-                        // Until pontic and connector geometry exist, fall back to per-crown
-                        // export for every built abutment rather than blocking or merging without
-                        // connectors.
+                        // Until pontic and connector geometry exist, fall back to one file for
+                        // every built unit rather than blocking or merging without connectors.
                         for unit in units {
-                            if let Some(BridgeUnitMesh::Abutment(crown)) = unit.mesh.clone() {
+                            if let Some(crown) = unit.mesh.as_ref().map(|m| m.crown().clone()) {
                                 let path = dir.join(file_name(case_name, unit.tooth, unit.kind));
                                 jobs.push(ExportJob::Single {
                                     key: ExportKey::Single(unit.tooth),
@@ -576,7 +578,7 @@ impl ExportStep {
                         let pontics: Vec<&TriMesh> = units
                             .iter()
                             .filter_map(|u| match u {
-                                BridgeUnitMesh::Pontic(m) => Some(m.as_ref()),
+                                BridgeUnitMesh::Pontic(c) => Some(&c.mesh),
                                 BridgeUnitMesh::Abutment(_) => None,
                             })
                             .collect();
@@ -690,9 +692,7 @@ impl ExportStep {
                         teeth.len()
                     );
                     if !missing_pontics.is_empty() || !missing_connectors.is_empty() {
-                        let has_built_abutment = units
-                            .iter()
-                            .any(|u| matches!(u.mesh, Some(BridgeUnitMesh::Abutment(_))));
+                        let has_built_unit = units.iter().any(|u| u.mesh.is_some());
                         rows.push(ExportRow {
                             label: bridge_label,
                             tooth: teeth[0],
@@ -702,16 +702,17 @@ impl ExportStep {
                             missing: Some(bridge_fallback_note(
                                 &missing_pontics,
                                 &missing_connectors,
-                                has_built_abutment,
+                                has_built_unit,
                             )),
                         });
-                        for unit in units.iter().filter(|u| u.kind.has_preparation()) {
-                            let crown = match &unit.mesh {
-                                Some(BridgeUnitMesh::Abutment(c)) => {
-                                    Some((c.mesh.triangle_count(), c.report.min_thickness))
-                                }
-                                _ => None,
-                            };
+                        for unit in units
+                            .iter()
+                            .filter(|u| u.kind.has_preparation() || u.mesh.is_some())
+                        {
+                            let crown = unit.mesh.as_ref().map(|m| {
+                                let c = m.crown();
+                                (c.mesh.triangle_count(), c.report.min_thickness)
+                            });
                             rows.push(ExportRow {
                                 label: format!("{} {}", unit.tooth, unit.kind.label()),
                                 tooth: unit.tooth,
@@ -956,6 +957,18 @@ mod tests {
         }
     }
 
+    fn pontic_body(mesh: TriMesh) -> Crown {
+        Crown {
+            mesh,
+            margin_vertices: Vec::new(),
+            report: dentcraft_design::CrownReport {
+                min_thickness: 0.0,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        }
+    }
+
     fn run_export_step(
         step: &mut ExportStep,
         dir: PathBuf,
@@ -1052,6 +1065,43 @@ mod tests {
     }
 
     #[test]
+    fn a_shaped_pontic_without_connectors_exports_as_its_own_stl() {
+        let mut case = Case::new("shaped");
+        case.set_unit(t(14), RestorationKind::Crown);
+        case.set_unit(t(15), RestorationKind::Pontic);
+        case.set_unit(t(16), RestorationKind::Crown);
+        let abutment = Arc::new(simple_crown_at(-6.0));
+        let pontic = Arc::new(pontic_body(TriMesh::uv_sphere(2.0, 12, 6)));
+        let targets = plan_targets(
+            &case,
+            |tooth| (tooth == t(14)).then(|| abutment.clone()),
+            |tooth| (tooth == t(15)).then(|| pontic.clone()),
+            |_| None,
+        );
+
+        let mut step = ExportStep::new(None);
+        let card = step.card(&targets, |_| Some(5));
+        let row = card.rows.iter().find(|r| r.tooth == t(15)).unwrap();
+        assert_eq!(row.crown.unwrap().0, pontic.mesh.triangle_count());
+
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-bridge-shaped-pontic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run_export_step(&mut step, dir.clone(), "Shaped", &targets);
+        let written = step.written_for(t(15), &pontic).map(|w| w.path.clone());
+        assert_eq!(
+            written,
+            Some(dir.join(file_name("Shaped", t(15), RestorationKind::Pontic)))
+        );
+        assert!(written.unwrap().exists());
+        assert_eq!(step.summary().unwrap().files, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn splinted_crowns_without_connector_show_missing_connector_and_fall_back_to_crowns() {
         let mut case = Case::new("splint");
         case.set_unit(t(15), RestorationKind::Crown);
@@ -1119,7 +1169,7 @@ mod tests {
         for p in &mut pontic.positions {
             *p += DVec3::new(0.0, 0.0, 4.0);
         }
-        let pontic = Arc::new(pontic);
+        let pontic = Arc::new(pontic_body(pontic));
         let k1 = Arc::new(connector_bar(-4.6, -1.4, 4.0, 1.0, 0.8));
         let k2 = Arc::new(connector_bar(1.4, 4.6, 4.0, 1.0, 0.8));
 
