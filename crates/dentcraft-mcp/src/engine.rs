@@ -695,7 +695,7 @@ impl Engine {
                             mesial_contact_mm: None,
                             distal_contact_mm: None,
                             moved_area_mm2: 0.0,
-                            thickness_ok: true,
+                            thickness_ok: crown_params.keep_min_thickness,
                         });
                     }
                 }

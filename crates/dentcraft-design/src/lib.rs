@@ -42,8 +42,9 @@ pub use error::DesignError;
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
 pub use transform::{
-    CrownDragMode, CrownTransform, DragView, drag_rotation_rad, drag_scale_factor, drag_transform,
-    enforce_minimum_thickness, ray_plane_intersection, view_plane_move, view_plane_nudge,
+    CrownDragMode, CrownTransform, DragView, RotationDrag, drag_rotation_rad, drag_scale_factor,
+    drag_transform, enforce_minimum_thickness, ray_plane_intersection, view_plane_move,
+    view_plane_nudge,
 };
 
 pub mod margin;

@@ -19,7 +19,7 @@ use dentcraft_case::{
 };
 use dentcraft_design::{
     Crown, CrownDragMode, CrownParams as BuildParams, CrownPlacement, CrownReport, CrownTransform,
-    DesignError, DragView, InnerSurface, auto_placement, build_crown, drag_transform,
+    DesignError, DragView, InnerSurface, RotationDrag, auto_placement, build_crown, drag_transform,
     ray_plane_intersection, view_plane_nudge,
 };
 use dentcraft_mesh::Bvh;
@@ -602,10 +602,22 @@ enum DragRequest {
 struct ActiveDrag {
     mode: CrownDragMode,
     start_hit: DVec3,
+    rotation: Option<RotationDrag>,
     start_anatomy: AnatomyDesign,
     start_frame: CrownFrame,
     preview_base: Option<(Arc<Crown>, usize)>,
     label: Option<(DVec3, String)>,
+}
+
+fn drag_view(frame: &CrownFrame, ctx: &DragContext) -> DragView {
+    DragView {
+        pivot: frame.pivot,
+        axes: [frame.mesial, frame.facial, frame.occlusal],
+        view_right: ctx.view_right,
+        view_up: ctx.view_up,
+        view_forward: ctx.view_forward,
+        reference_radius: frame.radius,
+    }
 }
 
 #[derive(Default)]
@@ -673,10 +685,15 @@ impl Tool for AnatomyTool {
             return;
         };
         let mode = CrownDragMode::from_modifiers(ctx.ctrl, ctx.shift);
+        let view = drag_view(&start_frame, ctx);
+        let rotation = (mode == CrownDragMode::Rotate)
+            .then(|| RotationDrag::start(start_hit, &view))
+            .flatten();
         let preview_base = s.pick.as_ref().map(|(c, _, n)| (c.clone(), *n));
         s.active_drag = Some(ActiveDrag {
             mode,
             start_hit,
+            rotation,
             start_anatomy: s.anatomy,
             start_frame,
             preview_base,
@@ -713,27 +730,37 @@ impl Tool for AnatomyTool {
             let w0 = f0.mesial * m0 + f0.facial * fa0 + f0.occlusal * o0;
             let w1 = m_new * m1 + fa_new * fa1 + f0.occlusal * o1;
             active.start_frame = f0.rotated_by(delta_rad, w1 - w0);
-            active.start_hit = curr_hit;
+            let reanchor_hit = ray_plane_intersection(
+                ctx.ray.0,
+                ctx.ray.1,
+                active.start_frame.pivot,
+                ctx.view_forward,
+            )
+            .unwrap_or(curr_hit);
+            active.start_hit = reanchor_hit;
             active.start_anatomy = current_anatomy;
             active.mode = new_mode;
+            let reanchor_view = drag_view(&active.start_frame, ctx);
+            active.rotation = (new_mode == CrownDragMode::Rotate)
+                .then(|| RotationDrag::start(reanchor_hit, &reanchor_view))
+                .flatten();
             active.preview_base = pick_base;
             active.label = None;
             return;
         }
-        let view = DragView {
-            pivot: active.start_frame.pivot,
-            axes: [
-                active.start_frame.mesial,
-                active.start_frame.facial,
-                active.start_frame.occlusal,
-            ],
-            view_right: ctx.view_right,
-            view_up: ctx.view_up,
-            view_forward: ctx.view_forward,
-            reference_radius: active.start_frame.radius,
-        };
-        let Ok(delta_transform) = drag_transform(active.mode, active.start_hit, curr_hit, &view)
-        else {
+        let view = drag_view(&active.start_frame, ctx);
+        let Ok(delta_transform) = (match active.mode {
+            CrownDragMode::Rotate => {
+                let Some(rot) = active.rotation.as_mut() else {
+                    return;
+                };
+                let Some(angle) = rot.update(curr_hit, &view) else {
+                    return;
+                };
+                CrownTransform::rotate(angle)
+            }
+            mode => drag_transform(mode, active.start_hit, curr_hit, &view),
+        }) else {
             return;
         };
         let next = apply_transform_to_anatomy(
@@ -1707,6 +1734,93 @@ mod tests {
         assert_eq!(dir.buccolingual, 1.0);
         assert_eq!(dir.height, 1.0);
         assert_eq!(history.undo_label(), Some("Scale crown along direction"));
+    }
+
+    #[test]
+    fn ctrl_drag_rotation_past_180_degrees_does_not_flip_crown() {
+        let tooth = t(36);
+        let mut case = Case::new("rot-unwrap");
+        let mut history = History::default();
+        let mut step = AnatomyStep::new(None, LibrarySource::default());
+        let mut tool = step.tool();
+
+        let sphere = dentcraft_mesh::TriMesh::uv_sphere(4.0, 16, 8);
+        let bvh = Arc::new(Bvh::build(&sphere));
+        let crown = Arc::new(Crown {
+            mesh: sphere,
+            margin_vertices: vec![],
+            report: CrownReport {
+                min_thickness: 0.6,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+        let frame = CrownFrame {
+            pivot: DVec3::ZERO,
+            mesial: DVec3::X,
+            facial: DVec3::Y,
+            occlusal: DVec3::Z,
+            radius: 4.0,
+            rotation_deg: 0.0,
+        };
+        {
+            let mut s = step.shared.borrow_mut();
+            s.pick = Some((crown, bvh, 0));
+            s.frame = Some(frame);
+        }
+
+        let ray_at_deg = |deg: f64| {
+            let (s, c) = deg.to_radians().sin_cos();
+            DragContext {
+                ray: (DVec3::new(4.0 * c, 4.0 * s, 30.0), -DVec3::Z),
+                view_right: DVec3::X,
+                view_up: DVec3::Y,
+                view_forward: -DVec3::Z,
+                ctrl: true,
+                shift: false,
+            }
+        };
+        let pump = |step: &mut AnatomyStep, case: &mut Case, history: &mut History| {
+            step.update(StepFrame {
+                case,
+                history,
+                tooth: Some(tooth),
+                surface: None,
+            });
+            step.shared.borrow_mut().frame = Some(frame);
+        };
+
+        // Sweep CCW from 0° past 180° to 260°: crown reaches +90° and stays there.
+        tool.surface_drag_start(&ray_at_deg(0.0));
+        for deg in [45.0, 90.0, 135.0, 170.0, 190.0, 210.0, 260.0] {
+            tool.surface_drag(&ray_at_deg(deg));
+            pump(&mut step, &mut case, &mut history);
+            let expected = deg.min(90.0);
+            let actual = case.design.teeth[&tooth].anatomy.rotation_deg;
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "CCW sweep at {deg}°: expected {expected}°, got {actual}°"
+            );
+        }
+        tool.surface_drag_end();
+        pump(&mut step, &mut case, &mut history);
+
+        // Reset and sweep CW past -180° to -240°: crown reaches -90° and stays there.
+        case.design.teeth.clear();
+        pump(&mut step, &mut case, &mut history);
+        tool.surface_drag_start(&ray_at_deg(0.0));
+        for deg in [-45.0, -90.0, -150.0, -190.0, -240.0] {
+            tool.surface_drag(&ray_at_deg(deg));
+            pump(&mut step, &mut case, &mut history);
+            let expected = deg.max(-90.0);
+            let actual = case.design.teeth[&tooth].anatomy.rotation_deg;
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "CW sweep at {deg}°: expected {expected}°, got {actual}°"
+            );
+        }
+        tool.surface_drag_end();
+        pump(&mut step, &mut case, &mut history);
     }
 
     #[test]

@@ -197,6 +197,10 @@ pub struct ThicknessParameters {
     pub thickness_ramp_mm: f64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Crown anatomy shape and placement adjustments.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AnatomyParameters {
@@ -208,6 +212,9 @@ pub struct AnatomyParameters {
     pub rotation_deg: f64,
     /// Offset along `[mesial, facial, occlusal]` in millimetres.
     pub offset_mm: [f64; 3],
+    /// Whether minimum material thickness enforcement was enabled for this tooth.
+    #[serde(default = "default_true")]
+    pub keep_min_thickness: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<String>,
 }
@@ -635,6 +642,7 @@ fn unit_parameters(
         wear: an.wear,
         rotation_deg: an.rotation_deg,
         offset_mm: an.offset,
+        keep_min_thickness: an.keep_min_thickness,
         library,
     };
 
@@ -1375,6 +1383,15 @@ fn render_unit_html(out: &mut String, unit: &UnitReport) {
             fmt_vec3(p.anatomy.offset_mm, 2)
         ),
     );
+    kv_row(
+        out,
+        "Keep minimum thickness",
+        if p.anatomy.keep_min_thickness {
+            "<span class=\"mono\">On</span>"
+        } else {
+            "<span class=\"badge status-warn\">Off</span>"
+        },
+    );
     if let Some(lib) = &p.anatomy.library {
         kv_row(out, "Tooth library", &escape_html(lib));
     }
@@ -1697,6 +1714,7 @@ mod tests {
         assert_eq!(u14.parameters.anatomy.cusp_height_scale, 0.85);
         assert_eq!(u14.parameters.anatomy.rotation_deg, 4.5);
         assert_eq!(u14.parameters.anatomy.offset_mm, [0.1, -0.2, 0.3]);
+        assert!(u14.parameters.anatomy.keep_min_thickness);
         assert_eq!(
             u14.parameters.anatomy.library.as_deref(),
             Some("DentCraft parametric")
@@ -1715,8 +1733,57 @@ mod tests {
         assert_eq!(u16.parameters.inner_surface.transition_width_mm, 0.5);
         assert_eq!(u16.parameters.contacts.proximal_contact_mm, -0.02);
         assert_eq!(u16.parameters.contacts.occlusal_clearance_mm, 0.0);
+        assert!(u16.parameters.anatomy.keep_min_thickness);
         assert_eq!(u16.mesh, None);
         assert_eq!(u16.quality_checks, None);
+    }
+
+    #[test]
+    fn keep_min_thickness_off_is_recorded_in_json_and_html_and_defaults_true_on_legacy_json() {
+        let mut case = sample_case();
+        case.design
+            .teeth
+            .entry(t(14))
+            .or_default()
+            .anatomy
+            .keep_min_thickness = false;
+        let report = DesignReport::from_case(
+            &case,
+            &ReportOptions {
+                generated_at: Some("2026-12-25T13:00:00Z".into()),
+                ..Default::default()
+            },
+        );
+        let u14 = report.units.iter().find(|u| u.tooth == t(14)).unwrap();
+        assert!(!u14.parameters.anatomy.keep_min_thickness);
+        let json = report.to_json();
+        assert!(json.contains("\"keep_min_thickness\": false"), "{json}");
+        let parsed = DesignReport::from_json(&json).unwrap();
+        assert_eq!(parsed, report);
+
+        let html = report.to_html();
+        assert!(html.contains("Keep minimum thickness"), "{html}");
+        assert!(html.contains(">Off<"), "{html}");
+
+        // Legacy report.json without `keep_min_thickness` deserializes with `true`.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for unit in value["units"].as_array_mut().unwrap() {
+            assert!(
+                unit["parameters"]["anatomy"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("keep_min_thickness")
+                    .is_some()
+            );
+        }
+        let legacy = serde_json::to_string(&value).unwrap();
+        let parsed_legacy = DesignReport::from_json(&legacy).unwrap();
+        let legacy_u14 = parsed_legacy
+            .units
+            .iter()
+            .find(|u| u.tooth == t(14))
+            .unwrap();
+        assert!(legacy_u14.parameters.anatomy.keep_min_thickness);
     }
 
     #[test]

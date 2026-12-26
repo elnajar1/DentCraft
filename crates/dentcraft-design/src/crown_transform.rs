@@ -285,6 +285,9 @@ pub fn view_plane_move(
 /// away from the crown centre, uses the signed angular sweep around the pivot;
 /// from side views or clicks near the centre, uses horizontal drag along
 /// `view.view_right` so rotation stays smooth and singularity-free.
+///
+/// For multi-frame interactive drags that may sweep past ±180°, use
+/// [`RotationDrag`] to accumulate unwrapped frame-to-frame increments.
 pub fn drag_rotation_rad(start_hit: DVec3, curr_hit: DVec3, view: &DragView) -> Option<f64> {
     if !start_hit.is_finite()
         || !curr_hit.is_finite()
@@ -311,6 +314,86 @@ pub fn drag_rotation_rad(start_hit: DVec3, curr_hit: DVec3, view: &DragView) -> 
     let sign = if up.dot(axis) < -1e-6 { -1.0 } else { 1.0 };
     let rad_per_mm = 1.0 / view.reference_radius.max(3.0);
     Some(sign * delta.dot(right) * rad_per_mm)
+}
+
+/// Unwrapped frame-to-frame rotation tracker for a viewport Ctrl+drag around
+/// the insertion axis (`view.axes[2]`).
+///
+/// Chooses once at [`RotationDrag::start`] between angular sweep around the
+/// pivot (occlusal-like views starting away from the pivot) and horizontal drag
+/// along `view.view_right` (side views or clicks near the pivot), then
+/// accumulates each frame's signed increment so sweeping past ±180° stays
+/// continuous and never wraps or flips sign.
+#[derive(Clone, Copy, Debug)]
+pub struct RotationDrag {
+    angular: bool,
+    last_hit: DVec3,
+    angle_rad: f64,
+}
+
+impl RotationDrag {
+    /// Starts tracking a rotation drag at `start_hit` on the view plane.
+    pub fn start(start_hit: DVec3, view: &DragView) -> Option<Self> {
+        if !start_hit.is_finite() || !view.pivot.is_finite() || !view.reference_radius.is_finite() {
+            return None;
+        }
+        let axis = view.axes[2].try_normalize()?;
+        view.view_right.try_normalize()?;
+        view.view_up.try_normalize()?;
+        let forward = view.view_forward.try_normalize()?;
+
+        let s = start_hit - view.pivot;
+        let lever_s = s - axis * s.dot(axis);
+        let angular = forward.dot(axis).abs() > 0.5 && lever_s.length() > 1.0;
+        Some(Self {
+            angular,
+            last_hit: start_hit,
+            angle_rad: 0.0,
+        })
+    }
+
+    /// Advances the drag to `curr_hit` on the view plane and returns the total
+    /// unwrapped rotation angle in radians since [`Self::start`].
+    pub fn update(&mut self, curr_hit: DVec3, view: &DragView) -> Option<f64> {
+        if !curr_hit.is_finite() || !view.pivot.is_finite() || !view.reference_radius.is_finite() {
+            return None;
+        }
+        let axis = view.axes[2].try_normalize()?;
+        let right = view.view_right.try_normalize()?;
+        let up = view.view_up.try_normalize()?;
+
+        if self.angular {
+            let prev = self.last_hit - view.pivot;
+            let curr = curr_hit - view.pivot;
+            let lever_prev = prev - axis * prev.dot(axis);
+            let lever_curr = curr - axis * curr.dot(axis);
+            // Ignore samples right on the pivot so the lever direction stays defined.
+            if lever_prev.length() > 1e-6 && lever_curr.length() > 1e-6 {
+                let sin = lever_prev.cross(lever_curr).dot(axis);
+                let cos = lever_prev.dot(lever_curr);
+                let step = sin.atan2(cos);
+                if step.is_finite() {
+                    self.angle_rad += step;
+                    self.last_hit = curr_hit;
+                }
+            }
+        } else {
+            let delta = curr_hit - self.last_hit;
+            let sign = if up.dot(axis) < -1e-6 { -1.0 } else { 1.0 };
+            let rad_per_mm = 1.0 / view.reference_radius.max(3.0);
+            let step = sign * delta.dot(right) * rad_per_mm;
+            if step.is_finite() {
+                self.angle_rad += step;
+                self.last_hit = curr_hit;
+            }
+        }
+        Some(self.angle_rad)
+    }
+
+    /// Total accumulated rotation angle in radians since [`Self::start`].
+    pub fn angle_rad(&self) -> f64 {
+        self.angle_rad
+    }
 }
 
 /// Positive scale factor induced by dragging from `start_hit` to `curr_hit` on
@@ -810,6 +893,83 @@ mod tests {
         assert!(ray_plane_intersection(DVec3::ZERO, DVec3::Z, -DVec3::Z, DVec3::Z).is_none());
         assert!(view_plane_nudge(DVec3::ZERO, DVec3::Y, 1.0, 0.0, 0.05).is_none());
         assert!(view_plane_nudge(DVec3::X, DVec3::Y, 1.0, 0.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn rotation_drag_accumulates_unwrapped_past_180_degrees() {
+        let view = DragView {
+            pivot: DVec3::ZERO,
+            axes: [DVec3::X, DVec3::Y, DVec3::Z],
+            view_right: DVec3::X,
+            view_up: DVec3::Y,
+            view_forward: -DVec3::Z,
+            reference_radius: 4.0,
+        };
+        let pt = |deg: f64| {
+            let (s, c) = deg.to_radians().sin_cos();
+            DVec3::new(4.0 * c, 4.0 * s, 0.0)
+        };
+
+        // Counter-clockwise sweep past +180° and +360° stays monotonically positive.
+        let mut ccw = RotationDrag::start(pt(0.0), &view).unwrap();
+        assert_eq!(ccw.angle_rad(), 0.0);
+        for deg in [
+            45.0, 90.0, 135.0, 170.0, 190.0, 225.0, 270.0, 315.0, 360.0, 405.0,
+        ] {
+            let got = ccw.update(pt(deg), &view).unwrap();
+            assert!(
+                (got - deg.to_radians()).abs() < 1e-9,
+                "at {deg}° expected {} rad, got {got} rad",
+                deg.to_radians()
+            );
+        }
+        // Reversing back through 180° unwinds smoothly.
+        for deg in [360.0, 270.0, 190.0, 170.0, 90.0, 30.0] {
+            let got = ccw.update(pt(deg), &view).unwrap();
+            assert!(
+                (got - deg.to_radians()).abs() < 1e-9,
+                "unwinding to {deg}° expected {} rad, got {got} rad",
+                deg.to_radians()
+            );
+        }
+
+        // Passing right through the pivot mid-drag preserves the accumulated angle and mode.
+        let before_pivot = ccw.angle_rad();
+        assert!((ccw.update(DVec3::ZERO, &view).unwrap() - before_pivot).abs() < 1e-12);
+        let after_pivot = ccw.update(pt(60.0), &view).unwrap();
+        assert!((after_pivot - 60.0_f64.to_radians()).abs() < 1e-9);
+
+        // Clockwise sweep past -180° stays negative and never wraps positive.
+        let mut cw = RotationDrag::start(pt(0.0), &view).unwrap();
+        for deg in [-45.0, -90.0, -150.0, -190.0, -250.0] {
+            let got = cw.update(pt(deg), &view).unwrap();
+            assert!(
+                (got - deg.to_radians()).abs() < 1e-9,
+                "at {deg}° expected {} rad, got {got} rad",
+                deg.to_radians()
+            );
+        }
+
+        // Side view uses horizontal linear accumulation.
+        let facial = DragView {
+            view_right: DVec3::X,
+            view_up: DVec3::Z,
+            view_forward: -DVec3::Y,
+            ..view
+        };
+        let mut side = RotationDrag::start(DVec3::ZERO, &facial).unwrap();
+        let a1 = side.update(DVec3::new(2.0, 0.0, 0.0), &facial).unwrap();
+        let a2 = side.update(DVec3::new(5.0, 0.0, 0.0), &facial).unwrap();
+        assert!(a1 > 0.0 && (a2 - 5.0 / 4.0).abs() < 1e-9);
+
+        // Degenerate inputs are rejected cleanly.
+        assert!(RotationDrag::start(DVec3::NAN, &view).is_none());
+        let bad_view = DragView {
+            axes: [DVec3::X, DVec3::Y, DVec3::ZERO],
+            ..view
+        };
+        assert!(RotationDrag::start(pt(0.0), &bad_view).is_none());
+        assert!(ccw.update(DVec3::NAN, &view).is_none());
     }
 
     #[test]

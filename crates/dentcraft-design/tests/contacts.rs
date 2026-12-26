@@ -437,7 +437,10 @@ fn thin_crown_without_keep_min_thickness_adapts_to_neighbours_and_antagonist() {
         report.min_occlusal_distance.unwrap() >= -0.001,
         "{report:?}"
     );
-    assert!(report.thickness_ok);
+    assert!(
+        !report.thickness_ok,
+        "thin crown below material minimum must report thickness_ok == false"
+    );
     assert!(report.moved_area > 0.0);
     assert_eq!(
         &thin.mesh.positions[..inner.mesh.positions.len()],

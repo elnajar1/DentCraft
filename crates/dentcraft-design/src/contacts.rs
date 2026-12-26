@@ -53,11 +53,13 @@ pub struct AdaptReport {
     pub min_occlusal_distance: Option<f64>,
     /// Original area (mm²) of outer triangles incident to moved vertices.
     pub moved_area: f64,
-    /// False if a thickness constraint (or inner-surface clearance when
-    /// `keep_min_thickness` is `false`) left an unmet contact. When
-    /// `keep_min_thickness` is `true`, the returned mesh respects the crown
-    /// builder's 1 µm thickness tolerance. Inspect the distances for residual
-    /// contact error, including unreachable/max_move cases.
+    /// True only when the adapted crown satisfies the material minimum
+    /// thickness (within the 1 µm tolerance) and no thickness or clearance
+    /// constraint left an unmet contact. False if the crown is below the
+    /// material minimum (possible when `keep_min_thickness` is `false`) or if
+    /// a thickness/clearance constraint blocked reaching a contact. Inspect
+    /// the distances for residual contact error, including unreachable or
+    /// `max_move` cases.
     pub thickness_ok: bool,
 }
 
@@ -548,7 +550,6 @@ pub fn adapt_to_neighbours(
         .collect();
 
     let mut thickness_ok = true;
-    let mut minimum = initial.0;
     for _ in 0..8 {
         let mut progress = 0.0_f64;
         for scan in scans.iter_mut().flatten() {
@@ -576,7 +577,6 @@ pub fn adapt_to_neighbours(
             let mut lo = 0.0;
             let mut hi = 1.0;
             let mut alpha = 1.0;
-            let mut accepted_min = minimum;
             // First try the whole field; bisect only when a safety constraint binds.
             for _ in 0..13 {
                 for v in 0..previous.len() {
@@ -599,7 +599,6 @@ pub fn adapt_to_neighbours(
                 };
                 if valid_faces && thickness_safe {
                     lo = alpha;
-                    accepted_min = measured.0;
                     if alpha == 1.0 {
                         break;
                     }
@@ -619,7 +618,6 @@ pub fn adapt_to_neighbours(
                 };
                 progress = progress.max(previous[v].distance(outer.positions[v]));
             }
-            minimum = accepted_min;
         }
         if progress < 0.0001 {
             break;
@@ -643,6 +641,10 @@ pub fn adapt_to_neighbours(
         })
     }) {
         thickness_ok = true;
+    }
+    let (minimum, final_deficit) = thickness.measure(&outer);
+    if final_deficit > 0.001 {
+        thickness_ok = false;
     }
     let moved_area = original
         .triangles
