@@ -12,7 +12,7 @@ use dentcraft_case::{
     ReportOptions, RestorationKind, Unit, UnitReportExtras, mesh_quality_checks,
     unit_export_file_name,
 };
-use dentcraft_io::{IoError, load_mesh, save_mesh};
+use dentcraft_io::{IoError, import_mesh, load_mesh, save_mesh};
 use dentcraft_mesh::{Bvh, TriMesh};
 use dentcraft_workflow::plan;
 use serde::Serialize;
@@ -122,9 +122,11 @@ struct Info {
     components: usize,
     boundary_loops: usize,
     non_manifold_edges: usize,
+    /// Faces the import dropped because they repeat a vertex index.
+    collapsed_faces_dropped: usize,
 }
 
-fn info(mesh: &TriMesh) -> Info {
+fn info(mesh: &TriMesh, collapsed_faces_dropped: usize) -> Info {
     let bounds = mesh.bounds();
     let closed = mesh.is_closed();
     Info {
@@ -139,6 +141,7 @@ fn info(mesh: &TriMesh) -> Info {
         components: mesh.connected_components().len(),
         boundary_loops: mesh.boundary_loops().len(),
         non_manifold_edges: mesh.non_manifold_edge_count(),
+        collapsed_faces_dropped,
     }
 }
 
@@ -163,6 +166,12 @@ fn info_text(i: &Info) -> String {
     rows.push(("components", i.components.to_string()));
     rows.push(("boundary loops", i.boundary_loops.to_string()));
     rows.push(("non-manifold edges", i.non_manifold_edges.to_string()));
+    if i.collapsed_faces_dropped > 0 {
+        rows.push((
+            "dropped faces",
+            format!("{} collapsed (repeated corner)", i.collapsed_faces_dropped),
+        ));
+    }
     rows.iter()
         .map(|(label, value)| format!("{label:<20}{value}\n"))
         .collect()
@@ -411,7 +420,8 @@ fn generate_report(
 fn run(command: Command) -> Result<String, String> {
     match command {
         Command::Info { mesh, json } => {
-            let info = info(&load_mesh(&mesh).map_err(|e| e.to_string())?);
+            let imported = import_mesh(&mesh).map_err(|e| e.to_string())?;
+            let info = info(&imported.mesh, imported.collapsed_dropped);
             if json {
                 let text = serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?;
                 Ok(text + "\n")
@@ -507,13 +517,43 @@ mod tests {
 
     #[test]
     fn info_reports_closed_volume() {
-        let text = info_text(&info(&tetrahedron()));
+        let text = info_text(&info(&tetrahedron(), 0));
         assert!(text.contains("closed              yes"), "{text}");
         assert!(text.contains("volume (mm3)        0.167"), "{text}");
         let open = TriMesh::new(tetrahedron().positions, vec![[0, 2, 1]]);
-        let text = info_text(&info(&open));
+        let text = info_text(&info(&open, 0));
         assert!(text.contains("closed              no"));
         assert!(!text.contains("volume"));
+        assert!(!text.contains("dropped faces"));
+    }
+
+    #[test]
+    fn info_reports_collapsed_faces_dropped_on_import() {
+        let dir = std::env::temp_dir().join(format!("dentcraft-cli-info-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("collapsed.obj");
+        std::fs::write(
+            &path,
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 1 2\nf 1 2 2 4\n",
+        )
+        .unwrap();
+        let text = run(Command::Info {
+            mesh: path.clone(),
+            json: false,
+        })
+        .unwrap();
+        assert!(text.contains("triangles           2\n"), "{text}");
+        assert!(
+            text.contains("dropped faces       2 collapsed (repeated corner)\n"),
+            "{text}"
+        );
+        let json = run(Command::Info {
+            mesh: path,
+            json: true,
+        })
+        .unwrap();
+        assert!(json.contains("\"collapsed_faces_dropped\": 2"), "{json}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
