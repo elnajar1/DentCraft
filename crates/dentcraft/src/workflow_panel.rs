@@ -1590,6 +1590,9 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
                         if let Some(report) = &row.quality {
                             quality_checks_list(ui, &report.checks, p);
                         }
+                        if let Some(reason) = &row.unchecked {
+                            ui.label(RichText::new(reason).size(SIZE_SMALL).color(p.danger));
+                        }
                     }
                     None => {
                         if let Some(index) = row.anatomy_step

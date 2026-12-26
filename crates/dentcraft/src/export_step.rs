@@ -8,7 +8,8 @@ use std::sync::mpsc::{Receiver, channel};
 
 use dentcraft_case::{Fdi, Material, RestorationKind, Unit};
 use dentcraft_design::{
-    Crown, InnerSurface, QualityInput, QualityReport, check_restoration, crown_margin_points,
+    CheckStatus, Crown, InnerSurface, QualityInput, QualityReport, check_restoration,
+    crown_margin_points,
 };
 use dentcraft_mesh::{DecimateOptions, decimate};
 use eframe::egui;
@@ -33,6 +34,53 @@ pub struct PlanItem {
     pub inner: Option<Arc<InnerSurface>>,
     /// The case's margin line for this tooth, when available for margin-fit checks.
     pub case_margin: Option<Vec<DVec3>>,
+}
+
+impl PlanItem {
+    /// The inner surface, unless it is missing or empty.
+    fn usable_inner(&self) -> Option<&InnerSurface> {
+        self.inner.as_deref().filter(|s| !s.mesh.is_empty())
+    }
+}
+
+/// Why a unit with a crown is not exported as it is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Problem {
+    /// Its quality report has failures; some of them may block.
+    Failed(QualityReport),
+    /// It has no quality report of its current crown, for this reason: never exported.
+    Unchecked(String),
+}
+
+/// A unit whose export needs the user's confirmation, or is refused.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportIssue {
+    pub tooth: Fdi,
+    pub kind: RestorationKind,
+    pub problem: Problem,
+}
+
+impl ExportIssue {
+    /// The unit must not be exported, whatever the user answers.
+    pub fn is_blocked(&self) -> bool {
+        match &self.problem {
+            Problem::Failed(report) => report.is_blocked(),
+            Problem::Unchecked(_) => true,
+        }
+    }
+
+    /// One line per failure, for the user.
+    pub fn lines(&self) -> Vec<String> {
+        match &self.problem {
+            Problem::Failed(report) => report
+                .checks
+                .iter()
+                .filter(|c| c.status >= CheckStatus::Fail)
+                .map(|c| format!("{}: {}", c.kind.label(), c.detail))
+                .collect(),
+            Problem::Unchecked(reason) => vec![reason.clone()],
+        }
+    }
 }
 
 /// Every unit of the case along the arch, with its crown when one is built and current.
@@ -62,15 +110,22 @@ pub fn plan_with_context(
         .collect()
 }
 
-/// Runs pre-export quality checks for a single planned unit, returning `None` when it has no crown.
+/// Shown for a crown whose inner surface is not available.
+const MISSING_INNER: &str = "The inner surface is missing, so the wall thickness cannot be checked \
+                             and the crown cannot be exported. Open the Inner surface step for this \
+                             tooth to rebuild it, then export again.";
+
+/// Runs pre-export quality checks for a single planned unit. `None` when it has no crown, or no
+/// inner surface: without one the thickness floor of the material cannot block the export.
 pub fn check_item(item: &PlanItem, material: &Material) -> Option<QualityReport> {
     let crown = item.crown.as_ref()?;
+    let inner = item.usable_inner()?;
     let crown_margin = crown_margin_points(crown);
     let input = QualityInput {
         min_thickness_mm: material.min_wall_thickness,
         min_thickness_floor_mm: material.min_thickness_floor(),
         min_connector_area_mm2: material.min_connector_area,
-        inner_surface: item.inner.as_deref().map(|s| &s.mesh),
+        inner_surface: Some(&inner.mesh),
         restoration_margin: (!crown_margin.is_empty()).then_some(crown_margin.as_slice()),
         case_margin: item.case_margin.as_deref(),
         ..QualityInput::default()
@@ -168,10 +223,8 @@ enum Message {
     Finished,
 }
 
-enum CheckMessage {
-    Done(u64, BTreeMap<Fdi, QualityReport>),
-    Finished(u64),
-}
+/// The quality check of one generation: its reports, or why there are none.
+struct CheckMessage(u64, Result<BTreeMap<Fdi, QualityReport>, String>);
 
 struct SnapshotItem {
     tooth: Fdi,
@@ -182,6 +235,7 @@ struct SnapshotItem {
 
 struct CheckedSnapshot {
     min_wall_bits: u64,
+    floor_bits: Option<u64>,
     min_connector_bits: u64,
     items: Vec<SnapshotItem>,
 }
@@ -190,6 +244,7 @@ impl CheckedSnapshot {
     fn from_plan(items: &[PlanItem], material: &Material) -> Self {
         Self {
             min_wall_bits: material.min_wall_thickness.to_bits(),
+            floor_bits: material.min_thickness_floor().map(f64::to_bits),
             min_connector_bits: material.min_connector_area.to_bits(),
             items: items
                 .iter()
@@ -208,6 +263,7 @@ impl CheckedSnapshot {
 
     fn matches(&self, items: &[PlanItem], material: &Material) -> bool {
         if self.min_wall_bits != material.min_wall_thickness.to_bits()
+            || self.floor_bits != material.min_thickness_floor().map(f64::to_bits)
             || self.min_connector_bits != material.min_connector_area.to_bits()
         {
             return false;
@@ -266,6 +322,8 @@ pub struct ExportRow {
     pub crown: Option<(usize, f64)>,
     /// Pre-export quality check report for this tooth's crown, once computed.
     pub quality: Option<QualityReport>,
+    /// Why this tooth's crown has no quality report, once the check is over.
+    pub unchecked: Option<String>,
     /// Outcome of the last export of this tooth: triangles and bytes written, or the error.
     pub result: Option<Result<(usize, u64), String>>,
     /// Index of the Anatomy step when it works on this tooth.
@@ -299,6 +357,10 @@ pub struct ExportStep {
     check_gen: u64,
     checked_snapshot: Option<CheckedSnapshot>,
     reports: BTreeMap<Fdi, QualityReport>,
+    /// Why the last check gave no reports.
+    check_error: Option<String>,
+    /// The check the worker runs: [`check_items_sync`], replaced in tests.
+    check: fn(&[PlanItem], &Material) -> BTreeMap<Fdi, QualityReport>,
     repaint: Option<egui::Context>,
 }
 
@@ -315,6 +377,8 @@ impl ExportStep {
             check_gen: 0,
             checked_snapshot: None,
             reports: BTreeMap::new(),
+            check_error: None,
+            check: check_items_sync,
             repaint,
         }
     }
@@ -345,6 +409,7 @@ impl ExportStep {
         }
         let snapshot = CheckedSnapshot::from_plan(items, material);
         self.reports.clear();
+        self.check_error = None;
         self.check_gen = self.check_gen.wrapping_add(1);
         let generation = self.check_gen;
         if snapshot.items.is_empty() {
@@ -362,60 +427,128 @@ impl ExportStep {
         let (tx, rx) = channel();
         self.check_rx = Some(rx);
         let repaint = self.repaint.clone();
-        let done = tx.clone();
-        let poke = move || {
-            if let Some(ctx) = &repaint {
-                ctx.request_repaint();
-            }
-        };
-        let work = move || {
-            let reports = check_items_sync(&items_owned, &material_owned);
-            let _ = tx.send(CheckMessage::Done(generation, reports));
-        };
-        crate::crash::spawn_worker("quality-check", work, move |_| {
-            let _ = done.send(CheckMessage::Finished(generation));
-            poke();
-        });
+        let check = self.check;
+        crate::crash::spawn_worker(
+            "quality-check",
+            move || check(&items_owned, &material_owned),
+            move |result| {
+                let _ = tx.send(CheckMessage(generation, result));
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
+            },
+        );
     }
 
-    /// Ensures quality reports are up to date right now (used right before export).
+    /// Ensures quality reports are up to date right now (used right before export): waits for the
+    /// worker, and repeats a check that failed.
     pub fn ensure_checked_sync(
         &mut self,
         items: &[PlanItem],
         material: &Material,
     ) -> &BTreeMap<Fdi, QualityReport> {
-        let current = self
-            .checked_snapshot
-            .as_ref()
-            .is_some_and(|s| s.matches(items, material))
-            && self.check_rx.is_none();
-        if !current {
-            self.reports = check_items_sync(items, material);
-            self.checked_snapshot = Some(CheckedSnapshot::from_plan(items, material));
-            self.check_rx = None;
-            self.check_gen = self.check_gen.wrapping_add(1);
+        if self.check_error.is_some() {
+            self.checked_snapshot = None;
+        }
+        self.ensure_checked(items, material);
+        if let Some(rx) = self.check_rx.take()
+            && let Ok(message) = rx.recv()
+        {
+            self.take_check(message);
         }
         &self.reports
     }
 
-    /// Every ready item in `items` whose quality report contains at least one failure.
-    pub fn failing_teeth(&self, items: &[PlanItem]) -> Vec<(Fdi, RestorationKind, QualityReport)> {
+    fn take_check(&mut self, CheckMessage(generation, result): CheckMessage) {
+        if generation != self.check_gen {
+            return;
+        }
+        match result {
+            Ok(reports) => self.reports = reports,
+            Err(e) => self.check_error = Some(e),
+        }
+    }
+
+    /// What keeps `item` from being exported as it is, by the reports at hand.
+    fn problem(&self, item: &PlanItem) -> Option<Problem> {
+        item.crown.as_ref()?;
+        if item.usable_inner().is_none() {
+            return Some(Problem::Unchecked(MISSING_INNER.to_owned()));
+        }
+        match self.reports.get(&item.tooth) {
+            Some(report) => report
+                .has_failures()
+                .then(|| Problem::Failed(report.clone())),
+            None => {
+                let mut text =
+                    "The quality check did not finish, so the crown cannot be exported. \
+                                Export again to repeat the check."
+                        .to_owned();
+                if let Some(e) = &self.check_error {
+                    text.push(' ');
+                    text.push_str(e);
+                }
+                Some(Problem::Unchecked(text))
+            }
+        }
+    }
+
+    /// Every ready item in `items` that failed a quality check or has no report of its current
+    /// crown, margin, inner surface and material.
+    pub fn issues(&self, items: &[PlanItem], material: &Material) -> Vec<ExportIssue> {
+        let current = !self.checking()
+            && self
+                .checked_snapshot
+                .as_ref()
+                .is_some_and(|s| s.matches(items, material));
         items
             .iter()
             .filter(|i| i.crown.is_some())
             .filter_map(|i| {
-                let report = self.reports.get(&i.tooth)?;
-                report
-                    .has_failures()
-                    .then(|| (i.tooth, i.kind, report.clone()))
+                let problem = if current {
+                    self.problem(i)?
+                } else {
+                    Problem::Unchecked(
+                        "The crown has not been checked since its last change, so it cannot be \
+                         exported. Export again to check it."
+                            .to_owned(),
+                    )
+                };
+                Some(ExportIssue {
+                    tooth: i.tooth,
+                    kind: i.kind,
+                    problem,
+                })
             })
             .collect()
     }
 
-    /// Writes every ready crown of `items` into `dir` on a worker.
-    pub fn start(&mut self, dir: PathBuf, case_name: &str, items: &[PlanItem]) {
+    /// Writes every ready crown of `items` into `dir` on a worker. Refused, with nothing written,
+    /// while any of them is blocked or has no current quality report.
+    pub fn start(
+        &mut self,
+        dir: PathBuf,
+        case_name: &str,
+        items: &[PlanItem],
+        material: &Material,
+    ) -> Result<(), String> {
         if self.busy() {
-            return;
+            return Err(
+                "An export is already running. Wait for it to finish, then export again."
+                    .to_owned(),
+            );
+        }
+        let refused: Vec<String> = self
+            .issues(items, material)
+            .iter()
+            .filter(|issue| issue.is_blocked())
+            .map(|issue| {
+                let (tooth, kind) = (issue.tooth, issue.kind.label());
+                format!("{tooth} {kind}: {}", issue.lines().join(" "))
+            })
+            .collect();
+        if !refused.is_empty() {
+            return Err(format!("Nothing was exported. {}", refused.join(" ")));
         }
         let jobs: Vec<(Fdi, PathBuf, Arc<Crown>)> = items
             .iter()
@@ -460,26 +593,14 @@ impl ExportStep {
             let _ = done.send(Message::Finished);
             poke_done();
         });
+        Ok(())
     }
 
     /// Takes the workers' messages; call once a frame. `true` on the frame the export finishes.
     pub fn update(&mut self) -> bool {
-        if let Some(rx) = &self.check_rx {
-            let mut check_done = false;
-            while let Ok(message) = rx.try_recv() {
-                match message {
-                    CheckMessage::Done(generation, reports) if generation == self.check_gen => {
-                        self.reports = reports;
-                    }
-                    CheckMessage::Finished(generation) if generation == self.check_gen => {
-                        check_done = true;
-                    }
-                    _ => {}
-                }
-            }
-            if check_done {
-                self.check_rx = None;
-            }
+        if let Some(message) = self.check_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.check_rx = None;
+            self.take_check(message);
         }
         let Some(rx) = &self.rx else {
             return false;
@@ -545,6 +666,7 @@ impl ExportStep {
                     .get(&i.tooth)
                     .is_some_and(QualityReport::has_failures)
         });
+        let checked = self.checked_snapshot.is_some() && !self.checking();
         let blocked = items.iter().any(|i| {
             i.crown.is_some()
                 && self
@@ -566,6 +688,10 @@ impl ExportStep {
                         .crown
                         .as_ref()
                         .and_then(|_| self.reports.get(&i.tooth).cloned()),
+                    unchecked: match self.problem(i) {
+                        Some(Problem::Unchecked(reason)) if checked => Some(reason),
+                        _ => None,
+                    },
                     result: self.results.get(&i.tooth).map(|r| {
                         r.as_ref()
                             .map(|(w, _)| (w.triangles, w.bytes))
@@ -582,6 +708,42 @@ impl ExportStep {
             summary: self.summary.as_ref().map(Summary::line),
             folder: self.summary.as_ref().map(|s| s.dir.clone()),
         }
+    }
+}
+
+/// A crown ready to export, for the tests of the export's users.
+#[cfg(test)]
+pub(crate) fn ready_item_for_test(tooth: Fdi) -> PlanItem {
+    use dentcraft_design::{
+        CrownParams, InnerSurfaceParams, StumpParams, auto_placement, build_crown, inner_surface,
+        prepared_stump, synthetic::crown_template,
+    };
+    let die = prepared_stump(&StumpParams {
+        segments: 96,
+        ..Default::default()
+    })
+    .unwrap();
+    let params = InnerSurfaceParams {
+        grid_step: 0.1,
+        ..Default::default()
+    };
+    let inner = inner_surface(&die.mesh, &die.region, &die.margin, die.axis, &params).unwrap();
+    let (template, cervical) = crown_template(4.0, 5.5, 48, 12).unwrap();
+    let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+    let crown = build_crown(
+        &inner,
+        &template,
+        &cervical,
+        placement,
+        &CrownParams::default(),
+    )
+    .unwrap();
+    PlanItem {
+        tooth,
+        kind: RestorationKind::Crown,
+        crown: Some(Arc::new(crown)),
+        inner: Some(Arc::new(inner)),
+        case_margin: Some(die.margin),
     }
 }
 
@@ -810,7 +972,7 @@ mod tests {
         step.ensure_checked_sync(&items, &Material::zirconia());
         let card = step.card(&items, |_| None);
         assert!(!card.has_failures);
-        assert!(step.failing_teeth(&items).is_empty());
+        assert!(step.issues(&items, &Material::zirconia()).is_empty());
         let report = card.rows[0].quality.as_ref().unwrap();
         assert_eq!(report.status(), CheckStatus::Pass, "{report:?}");
 
@@ -826,11 +988,127 @@ mod tests {
         step.ensure_checked_sync(&broken_items, &Material::zirconia());
         let card = step.card(&broken_items, |_| None);
         assert!(card.has_failures);
-        assert_eq!(step.failing_teeth(&broken_items).len(), 1);
+        let issues = step.issues(&broken_items, &Material::zirconia());
+        assert_eq!(issues.len(), 1);
+        assert!(!issues[0].is_blocked(), "an open mesh can be overridden");
         let report = card.rows[0].quality.as_ref().unwrap();
         assert_eq!(
             report.check(CheckKind::Watertight).unwrap().status,
             CheckStatus::Fail
         );
+    }
+
+    /// A folder for one test's files, empty at the start.
+    fn out_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("dentcraft-export-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Asks for the export of `items`, which must be refused with nothing written.
+    fn refused(
+        name: &str,
+        step: &mut ExportStep,
+        items: &[PlanItem],
+        material: &Material,
+    ) -> String {
+        let dir = out_dir(name);
+        let started = step.start(dir.clone(), "Refused", items, material);
+        while step.busy() {
+            step.update();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let files = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, 0, "no file is written");
+        started.unwrap_err()
+    }
+
+    #[test]
+    fn a_panicking_quality_check_blocks_the_export_until_it_succeeds() {
+        let items = [ready_item_for_test(t(36))];
+        let material = Material::zirconia();
+        let mut step = ExportStep::new(None);
+        step.check = |_, _| panic!("injected panic in the quality check");
+
+        // The background check fails while the step is open.
+        step.ensure_checked(&items, &material);
+        while step.checking() {
+            step.update();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let error = refused("panic", &mut step, &items, &material);
+        assert!(
+            error.contains("36 Crown: The quality check did not finish"),
+            "{error}"
+        );
+        assert!(error.contains(crate::crash::PANIC_MESSAGE), "{error}");
+        let card = step.card(&items, |_| None);
+        let shown = card.rows[0].unchecked.as_deref().unwrap();
+        assert!(shown.contains(crate::crash::PANIC_MESSAGE), "{shown}");
+
+        // Export repeats the check: a second panic does not take the app down, nor export.
+        step.ensure_checked_sync(&items, &material);
+        let issues = step.issues(&items, &material);
+        assert!(issues.len() == 1 && issues[0].is_blocked(), "{issues:?}");
+        refused("panic-again", &mut step, &items, &material);
+
+        step.check = check_items_sync;
+        step.ensure_checked_sync(&items, &material);
+        assert!(step.issues(&items, &material).is_empty());
+        assert_eq!(step.card(&items, |_| None).rows[0].unchecked, None);
+    }
+
+    #[test]
+    fn a_crown_without_an_inner_surface_is_blocked() {
+        // Well under lithium disilicate's 1.0 mm floor.
+        let item = ready_item_for_test(t(36));
+        let material = Material::lithium_disilicate();
+        let mut step = ExportStep::new(None);
+        let items = [item.clone()];
+        step.ensure_checked_sync(&items, &material);
+        let error = refused("floor", &mut step, &items, &material);
+        assert!(error.contains("export is not allowed"), "{error}");
+
+        let mut empty = InnerSurface::clone(item.inner.as_ref().unwrap());
+        empty.mesh = dentcraft_mesh::TriMesh::default();
+        for inner in [None, Some(Arc::new(empty))] {
+            let items = [PlanItem {
+                inner,
+                ..item.clone()
+            }];
+            step.ensure_checked_sync(&items, &material);
+            let error = refused("inner", &mut step, &items, &material);
+            assert!(error.contains("The inner surface is missing"), "{error}");
+            assert!(error.contains("rebuild it"), "{error}");
+            let card = step.card(&items, |_| None);
+            assert_eq!(card.rows[0].quality, None);
+            assert_eq!(card.rows[0].unchecked.as_deref(), Some(MISSING_INNER));
+        }
+    }
+
+    #[test]
+    fn a_report_of_other_inputs_does_not_allow_an_export() {
+        let item = ready_item_for_test(t(36));
+        let items = [item.clone()];
+        // Same limits as zirconia's, but no floor to block on.
+        let zirconia = Material::zirconia();
+        let unnamed = Material {
+            name: "Custom".to_owned(),
+            ..zirconia.clone()
+        };
+        let mut step = ExportStep::new(None);
+        refused("never", &mut step, &items, &unnamed);
+        step.ensure_checked_sync(&items, &unnamed);
+        assert!(step.issues(&items, &unnamed).is_empty());
+        let error = refused("material", &mut step, &items, &zirconia);
+        assert!(error.contains("not been checked since"), "{error}");
+        let rebuilt = [PlanItem {
+            crown: item.crown.map(|c| Arc::new(Crown::clone(&c))),
+            ..item
+        }];
+        refused("crown", &mut step, &rebuilt, &unnamed);
     }
 }
