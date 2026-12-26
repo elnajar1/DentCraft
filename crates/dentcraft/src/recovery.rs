@@ -250,7 +250,9 @@ pub fn write(path: &Path, case: &Case) -> Result<(), String> {
 }
 
 pub fn read(path: &Path) -> Result<Case, String> {
-    crate::document::load(path).map_err(|e| e.to_string())
+    crate::document::load(path)
+        .map(|(case, _)| case)
+        .map_err(|e| e.to_string())
 }
 
 pub fn remove(path: &Path) {

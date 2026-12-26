@@ -8,8 +8,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, error::ErrorKind};
 use dentcraft_anatomy::{split_setup, write_library};
 use dentcraft_case::{
-    Case, Connector, DesignReport, Fdi, MeshStats, QualityCheck, QualityReport, QualityStatus,
-    ReportOptions, RestorationKind, Unit, UnitReportExtras, mesh_quality_checks,
+    Case, CaseRepair, Connector, DesignReport, Fdi, MeshStats, QualityCheck, QualityReport,
+    QualityStatus, ReportOptions, RestorationKind, Unit, UnitReportExtras, mesh_quality_checks,
     unit_export_file_name,
 };
 use dentcraft_io::{IoError, load_mesh, save_mesh};
@@ -297,7 +297,7 @@ fn generate_report(
     export_dir: Option<PathBuf>,
     patient: Option<String>,
 ) -> Result<String, String> {
-    let case = Case::load(case_path).map_err(|e| e.to_string())?;
+    let (case, repairs) = Case::load_with_repairs(case_path).map_err(|e| e.to_string())?;
     let case_dir = case_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -321,6 +321,9 @@ fn generate_report(
 
     let mut unit_extras = BTreeMap::new();
     let mut notes = Vec::new();
+    if let Some(note) = CaseRepair::note(&repairs) {
+        notes.push(format!("note: {note}\n"));
+    }
     for unit in &case.units {
         if let Some(mesh_path) = find_unit_mesh(
             &search_dirs,
@@ -584,6 +587,37 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn report_opens_a_damaged_case_file_and_notes_the_repairs() {
+        let dir =
+            std::env::temp_dir().join(format!("dentcraft-cli-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let case_path = dir.join("damaged.dentcraft");
+        std::fs::write(
+            &case_path,
+            r#"{"format":"dentcraft-case","version":2,"case":{"name":"damaged",
+    "units":[{"tooth":36,"kind":"crown"},{"tooth":36,"kind":"inlay"},{"tooth":37,"kind":"crown"}],
+    "connectors":[{"a":36,"b":38}],
+    "design":{"teeth":{"36":{"margin":[[0,0,0],[1,0,0]],"insertion_axis":[0,0,0]}}}}}"#,
+        )
+        .unwrap();
+        let output = run(Command::Report {
+            case: case_path,
+            out: None,
+            export_dir: None,
+            patient: None,
+        })
+        .unwrap();
+        assert!(output.contains("note: Opened with 4 fixes: "), "{output}");
+        assert!(output.contains("report.json"), "{output}");
+        let report =
+            DesignReport::from_json(&std::fs::read_to_string(dir.join("report.json")).unwrap())
+                .unwrap();
+        assert_eq!(report.units.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

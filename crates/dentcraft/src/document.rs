@@ -3,7 +3,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use dentcraft_case::{Case, CaseFileError};
+use dentcraft_case::{Case, CaseFileError, CaseRepair};
 
 /// File extension of DentCraft cases.
 pub const EXTENSION: &str = "dentcraft";
@@ -149,8 +149,9 @@ pub fn save(case: &Case, path: &Path) -> Result<(), CaseFileError> {
     for_disk(case, path).save(path)
 }
 
-pub fn load(path: &Path) -> Result<Case, CaseFileError> {
-    Case::load(path).map(|case| from_disk(case, path))
+/// Opens a case file, repaired if it was damaged, with the list of repairs for the user.
+pub fn load(path: &Path) -> Result<(Case, Vec<CaseRepair>), CaseFileError> {
+    Case::load_with_repairs(path).map(|(case, repairs)| (from_disk(case, path), repairs))
 }
 
 #[cfg(test)]
@@ -211,7 +212,7 @@ mod tests {
         assert_eq!(on_disk.scans[0].file, PathBuf::from("scans/upper.ply"));
         assert_eq!(on_disk.scans[1].file, outside);
 
-        let loaded = load(&case_file).unwrap();
+        let (loaded, _) = load(&case_file).unwrap();
         assert_eq!(loaded.scans[0].file, inside);
         assert_eq!(loaded.scans[1].file, outside);
         assert_eq!(loaded, case);
@@ -226,10 +227,32 @@ mod tests {
             file: PathBuf::from("upper.ply"),
         }]);
         case.save(&case_file).unwrap();
-        let loaded = load(&case_file).unwrap();
+        let (loaded, _) = load(&case_file).unwrap();
         assert_eq!(loaded.scans[0].file, tmp.0.join("upper.ply"));
         case.scans[0].file = tmp.0.join("upper.ply");
         assert_eq!(loaded, case);
+    }
+
+    #[test]
+    fn a_damaged_case_file_opens_repaired_with_a_note() {
+        let tmp = TempDir::new("damaged");
+        let case_file = tmp.0.join("damaged.dentcraft");
+        std::fs::write(
+            &case_file,
+            r#"{"format":"dentcraft-case","version":2,"case":{"name":"damaged",
+    "units":[{"tooth":36,"kind":"crown"},{"tooth":36,"kind":"inlay"},{"tooth":37,"kind":"crown"}],
+    "connectors":[{"a":36,"b":38}],
+    "design":{"teeth":{"36":{"margin":[[0,0,0],[1,0,0]],"insertion_axis":[0,0,0]}}}}}"#,
+        )
+        .unwrap();
+        let (case, repairs) = load(&case_file).unwrap();
+        assert_eq!(case.units.len(), 2);
+        assert!(case.connectors.is_empty());
+        let tooth = &case.design.teeth[&Fdi::new(36).unwrap()];
+        assert_eq!((tooth.margin.as_ref(), tooth.insertion_axis), (None, None));
+        let note = CaseRepair::note(&repairs).unwrap();
+        assert!(note.starts_with("Opened with 4 fixes: "), "{note}");
+        assert!(note.contains("tooth 36"), "{note}");
     }
 
     #[test]
