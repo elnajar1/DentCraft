@@ -24,7 +24,7 @@ use dentcraft_render::{DrawItem, MeshData, MeshId};
 use eframe::egui;
 use glam::DVec3;
 
-use crate::anatomy_step::{self, LibrarySource};
+use crate::anatomy_step::{self, AnatomyStep, LibrarySource};
 use crate::history::{EditGroup, History};
 use crate::inner_step::describe;
 use crate::margin_step::arch_scan;
@@ -255,6 +255,48 @@ pub fn crop_gingiva_patch(
     (!triangles.is_empty()).then(|| TriMesh::new(positions, triangles))
 }
 
+/// `(tooth, centroid)` of units connected to (or adjacent to) `tooth` that already have a built
+/// anatomy crown or traced margin, ordered by [`Fdi::arch_index`].
+pub fn neighbour_anchors(case: &Case, anatomy: &AnatomyStep, tooth: Fdi) -> Vec<(Fdi, DVec3)> {
+    let mut neighbours: Vec<Fdi> = case
+        .connectors
+        .iter()
+        .filter_map(|c| {
+            if c.a == tooth {
+                Some(c.b)
+            } else if c.b == tooth {
+                Some(c.a)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if neighbours.is_empty() {
+        neighbours = case
+            .units
+            .iter()
+            .filter(|u| u.tooth != tooth && u.tooth.is_adjacent(tooth))
+            .map(|u| u.tooth)
+            .collect();
+    }
+    neighbours.sort_by_key(|t| t.arch_index());
+    neighbours
+        .into_iter()
+        .filter_map(|n| {
+            if let Some(b) = anatomy.crown(case, n).and_then(|c| c.mesh.bounds()) {
+                return Some((n, b.center()));
+            }
+            let margin = case.design.teeth.get(&n)?.margin.as_ref()?;
+            (!margin.is_empty()).then(|| {
+                (
+                    n,
+                    margin.iter().copied().sum::<DVec3>() / margin.len() as f64,
+                )
+            })
+        })
+        .collect()
+}
+
 /// Places an anatomical crown template in the edentulous gap over `jaw` when no Anatomy-step
 /// pontic mesh exists yet. Returns `(placed_mesh, facial_direction)`.
 pub fn place_pontic_template(
@@ -264,15 +306,20 @@ pub fn place_pontic_template(
     jaw: &TriMesh,
     occlusal: DVec3,
     forward: Option<DVec3>,
-    neighbours: &[DVec3],
+    neighbours: &[(Fdi, DVec3)],
 ) -> (TriMesh, DVec3) {
     let w = occlusal.try_normalize().unwrap_or(DVec3::Z);
     let hint_from_frame = forward.and_then(|f| anatomy_step::template_x_hint(tooth, w, f));
     let span_hint = if neighbours.len() >= 2 {
-        let d = neighbours[1] - neighbours[0];
-        // `neighbours` are ordered by `Fdi::arch_index` (patient right to left). In the upper
-        // arch that matches template +X (mesial in Q1, distal in Q2); in the lower arch (Q3 and
-        // Q4) the occlusal axis points the opposite way, so template +X is the reverse span.
+        let (t0, p0) = neighbours[0];
+        let (t1, p1) = neighbours[1];
+        let mut d = p1 - p0;
+        if t1.arch_index() < t0.arch_index() {
+            d = -d;
+        }
+        // `d` runs in increasing `Fdi::arch_index` (patient right to left). In the upper arch
+        // that matches template +X (mesial in Q1, distal in Q2); in the lower arch (Q3 and Q4)
+        // the occlusal axis points the opposite way, so template +X is the reverse span.
         let d = if tooth.arch() == Arch::Lower { -d } else { d };
         (d - w * d.dot(w)).try_normalize()
     } else {
@@ -287,9 +334,17 @@ pub fn place_pontic_template(
         x = if sh.dot(fh) < 0.0 { -sh } else { sh };
     }
     let anchor = if neighbours.len() >= 2 {
-        (neighbours[0] + neighbours[1]) * 0.5
-    } else if let Some(&only) = neighbours.first() {
-        only + x * 8.0
+        (neighbours[0].1 + neighbours[1].1) * 0.5
+    } else if let Some(&(neighbour, only)) = neighbours.first() {
+        // Direction along the span of increasing `arch_index` (patient right to left):
+        // matches template +X in the upper arch and -X in the lower arch.
+        let arch_dir = if tooth.arch() == Arch::Lower { -x } else { x };
+        let sign = if tooth.arch_index() < neighbour.arch_index() {
+            -1.0
+        } else {
+            1.0
+        };
+        only + arch_dir * (sign * 8.0)
     } else {
         jaw.bounds().map_or(DVec3::ZERO, |b| b.center())
     };
@@ -339,8 +394,8 @@ struct Stamp {
     anatomy: AnatomyDesign,
     jaw_frame: Option<JawFrame>,
     jaw: MeshId,
-    /// Centroids of neighbouring abutments used to locate the edentulous gap.
-    neighbours: Vec<[i64; 3]>,
+    /// Neighbouring abutments (tooth + quantized centroid) used to locate the edentulous gap.
+    neighbours: Vec<(Fdi, [i64; 3])>,
     has_anatomy_crown: bool,
 }
 
@@ -375,7 +430,7 @@ struct Job {
     jaw: Arc<TriMesh>,
     occlusal: Option<DVec3>,
     forward: Option<DVec3>,
-    neighbours: Vec<DVec3>,
+    neighbours: Vec<(Fdi, DVec3)>,
     source: LibrarySource,
 }
 
@@ -487,8 +542,8 @@ pub struct StepFrame<'a> {
     pub jaw: Option<(MeshId, Arc<TriMesh>)>,
     /// Occlusal direction at this tooth, when known from the jaw frame.
     pub occlusal: Option<DVec3>,
-    /// Centroids of neighbouring abutment crowns or margins, for locating the gap.
-    pub neighbours: Vec<DVec3>,
+    /// `(tooth, centroid)` of neighbouring abutment crowns or margins, for locating the gap.
+    pub neighbours: Vec<(Fdi, DVec3)>,
     /// Tooth library source shared with the Anatomy step.
     pub library: LibrarySource,
 }
@@ -585,14 +640,15 @@ impl PonticStep {
         case: &Case,
         objects: &[SceneObject],
         tooth: Fdi,
-        neighbours: &[DVec3],
+        neighbours: &[(Fdi, DVec3)],
     ) -> Option<Arc<Crown>> {
         let jaw = arch_scan(objects, tooth)?;
         let (stamp, crown, _) = self.built.get(&tooth)?;
         let stored = case.design.teeth.get(&tooth);
         let pontic_base = stored.map(|t| t.pontic_base).unwrap_or_default();
         let anatomy = stored.map(|t| t.anatomy).unwrap_or_default();
-        let quantized: Vec<[i64; 3]> = neighbours.iter().copied().map(quantize).collect();
+        let quantized: Vec<(Fdi, [i64; 3])> =
+            neighbours.iter().map(|&(t, p)| (t, quantize(p))).collect();
         (stamp.jaw == jaw
             && stamp.pontic_base == pontic_base
             && stamp.anatomy == anatomy
@@ -601,20 +657,52 @@ impl PonticStep {
             .then(|| crown.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_built_for_test(
+        &mut self,
+        case: &Case,
+        objects: &[SceneObject],
+        tooth: Fdi,
+        neighbours: &[(Fdi, DVec3)],
+        crown: Arc<Crown>,
+    ) {
+        let jaw = arch_scan(objects, tooth).expect("test scene must have a jaw scan for tooth");
+        let stored = case.design.teeth.get(&tooth);
+        let stamp = Stamp {
+            pontic_base: stored.map(|t| t.pontic_base).unwrap_or_default(),
+            anatomy: stored.map(|t| t.anatomy).unwrap_or_default(),
+            jaw_frame: case.design.jaw_frame,
+            jaw,
+            neighbours: neighbours.iter().map(|&(t, p)| (t, quantize(p))).collect(),
+            has_anatomy_crown: false,
+        };
+        let report = PonticBaseReport {
+            min_distance: 0.0,
+            max_contact_distance: 0.0,
+            mean_contact_distance: 0.0,
+            target_clearance: 0.0,
+            max_shortfall: 0.0,
+            clamped_vertices: 0,
+            base_triangles: 0,
+        };
+        self.built.insert(tooth, (stamp, crown, report));
+    }
+
     /// What the Pontic base step panel shows for `tooth`.
     pub fn card(
         &self,
         case: &Case,
         objects: &[SceneObject],
         tooth: Fdi,
-        neighbours: &[DVec3],
+        neighbours: &[(Fdi, DVec3)],
     ) -> PonticBaseCard {
         let stored = case.design.teeth.get(&tooth);
         let design = stored.map(|t| t.pontic_base).unwrap_or_default();
         let anatomy = stored.map(|t| t.anatomy).unwrap_or_default();
         let has_jaw_scan = arch_scan(objects, tooth).is_some();
         let current = self.wanted.as_ref().is_some_and(|k| k.tooth == tooth);
-        let quantized: Vec<[i64; 3]> = neighbours.iter().copied().map(quantize).collect();
+        let quantized: Vec<(Fdi, [i64; 3])> =
+            neighbours.iter().map(|&(t, p)| (t, quantize(p))).collect();
         let report = self.built.get(&tooth).and_then(|(stamp, _, r)| {
             (stamp.pontic_base == design
                 && stamp.anatomy == anatomy
@@ -670,7 +758,11 @@ impl PonticStep {
                     anatomy: stored.map(|t| t.anatomy).unwrap_or_default(),
                     jaw_frame: f.case.design.jaw_frame,
                     jaw: *jaw_id,
-                    neighbours: f.neighbours.iter().copied().map(quantize).collect(),
+                    neighbours: f
+                        .neighbours
+                        .iter()
+                        .map(|&(t, p)| (t, quantize(p)))
+                        .collect(),
                     has_anatomy_crown: f.base_crown.is_some(),
                 },
                 base_crown: f.base_crown.clone(),
@@ -807,7 +899,10 @@ mod tests {
         let jaw = ridge_mesh();
         let tooth = t(15);
         let template = crown(tooth, &ShapeParams::default());
-        let neighbours = [DVec3::new(-8.0, 0.0, 2.0), DVec3::new(8.0, 0.0, 2.0)];
+        let neighbours = [
+            (t(16), DVec3::new(-8.0, 0.0, 2.0)),
+            (t(14), DVec3::new(8.0, 0.0, 2.0)),
+        ];
         let (placed, facial) = place_pontic_template(
             &template,
             tooth,
@@ -943,7 +1038,10 @@ mod tests {
 
         // Quadrant 4 (lower right): 45 between 46 (arch_index 2, distal) and 44 (arch_index 4, mesial).
         // Facial (buccal) points toward patient right (+X).
-        let q4_neighbours = [DVec3::new(15.0, -8.0, 2.0), DVec3::new(15.0, 8.0, 2.0)];
+        let q4_neighbours = [
+            (t(46), DVec3::new(15.0, -8.0, 2.0)),
+            (t(44), DVec3::new(15.0, 8.0, 2.0)),
+        ];
         let tpl45 = crown(t(45), &ShapeParams::default());
         let (placed45, facial45_no_frame) = place_pontic_template(
             &tpl45,
@@ -1004,7 +1102,10 @@ mod tests {
 
         // Quadrant 3 (lower left): 35 between 34 (arch_index 11, mesial) and 36 (arch_index 13, distal).
         // Facial (buccal) points toward patient left (-X).
-        let q3_neighbours = [DVec3::new(-15.0, 8.0, 2.0), DVec3::new(-15.0, -8.0, 2.0)];
+        let q3_neighbours = [
+            (t(34), DVec3::new(-15.0, 8.0, 2.0)),
+            (t(36), DVec3::new(-15.0, -8.0, 2.0)),
+        ];
         let tpl35 = crown(t(35), &ShapeParams::default());
         let (_, facial35_no_frame) = place_pontic_template(
             &tpl35,
@@ -1064,8 +1165,14 @@ mod tests {
         case.set_unit(pontic, RestorationKind::Pontic);
         case.set_unit(t(16), RestorationKind::Crown);
 
-        let old_neighbours = vec![DVec3::new(-8.0, 0.0, 2.0), DVec3::new(8.0, 0.0, 2.0)];
-        let moved_neighbours = vec![DVec3::new(-6.0, 0.0, 2.0), DVec3::new(8.0, 0.0, 2.0)];
+        let old_neighbours = vec![
+            (t(16), DVec3::new(-8.0, 0.0, 2.0)),
+            (t(14), DVec3::new(8.0, 0.0, 2.0)),
+        ];
+        let moved_neighbours = vec![
+            (t(16), DVec3::new(-6.0, 0.0, 2.0)),
+            (t(14), DVec3::new(8.0, 0.0, 2.0)),
+        ];
 
         // Use a lightweight box crown so the worker completes rapidly even under heavy debug
         // test parallelism while still exercising the full StepFrame/Stamp/worker pipeline.
@@ -1144,5 +1251,110 @@ mod tests {
                 .is_none(),
             "moving an abutment anchor must invalidate the cached pontic report"
         );
+    }
+
+    #[test]
+    fn place_pontic_template_single_neighbour_offsets_away_from_neighbour_in_odd_and_even_quadrants()
+     {
+        // Patient frame: +Z superior (up), +Y anterior (forward), +X patient right.
+        let flat_jaw = TriMesh::new(
+            vec![
+                DVec3::new(-40.0, -40.0, 0.0),
+                DVec3::new(40.0, -40.0, 0.0),
+                DVec3::new(40.0, 40.0, 0.0),
+                DVec3::new(-40.0, 40.0, 0.0),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+
+        // Two-pontic bridge layout in every quadrant:
+        // x4 (mesial abutment, y = +8) - x5 (pontic, y = 0) - x6 (pontic, y = -8) - x7 (distal abutment, y = -16).
+        // Each pontic has only one abutment neighbour (on either the mesial or distal side).
+        let cases = [
+            // Quadrant 1 (odd, upper right, occlusal = -Z)
+            (
+                15u8,
+                14u8,
+                -DVec3::Z,
+                DVec3::new(15.0, 8.0, -2.0),
+                DVec3::new(15.0, 0.0, 0.0),
+            ),
+            (
+                16u8,
+                17u8,
+                -DVec3::Z,
+                DVec3::new(15.0, -16.0, -2.0),
+                DVec3::new(15.0, -8.0, 0.0),
+            ),
+            // Quadrant 2 (even, upper left, occlusal = -Z)
+            (
+                25u8,
+                24u8,
+                -DVec3::Z,
+                DVec3::new(-15.0, 8.0, -2.0),
+                DVec3::new(-15.0, 0.0, 0.0),
+            ),
+            (
+                26u8,
+                27u8,
+                -DVec3::Z,
+                DVec3::new(-15.0, -16.0, -2.0),
+                DVec3::new(-15.0, -8.0, 0.0),
+            ),
+            // Quadrant 3 (odd, lower left, occlusal = +Z)
+            (
+                35u8,
+                34u8,
+                DVec3::Z,
+                DVec3::new(-15.0, 8.0, 2.0),
+                DVec3::new(-15.0, 0.0, 0.0),
+            ),
+            (
+                36u8,
+                37u8,
+                DVec3::Z,
+                DVec3::new(-15.0, -16.0, 2.0),
+                DVec3::new(-15.0, -8.0, 0.0),
+            ),
+            // Quadrant 4 (even, lower right, occlusal = +Z)
+            (
+                45u8,
+                44u8,
+                DVec3::Z,
+                DVec3::new(15.0, 8.0, 2.0),
+                DVec3::new(15.0, 0.0, 0.0),
+            ),
+            (
+                46u8,
+                47u8,
+                DVec3::Z,
+                DVec3::new(15.0, -16.0, 2.0),
+                DVec3::new(15.0, -8.0, 0.0),
+            ),
+        ];
+
+        for (pontic_code, neighbour_code, occlusal, neighbour_pos, expected_gap) in cases {
+            let pontic = t(pontic_code);
+            let neighbour = t(neighbour_code);
+            let tpl = crown(pontic, &ShapeParams::default());
+            let (placed, _) = place_pontic_template(
+                &tpl,
+                pontic,
+                &AnatomyDesign::default(),
+                &flat_jaw,
+                occlusal,
+                Some(DVec3::Y),
+                &[(neighbour, neighbour_pos)],
+            );
+            let center = placed.bounds().expect("placed pontic bounds").center();
+            assert!(
+                (center.x - expected_gap.x).abs() < 1.0 && (center.y - expected_gap.y).abs() < 1.0,
+                "pontic {pontic_code} from single neighbour {neighbour_code} landed at ({:.2}, {:.2}), expected near ({:.2}, {:.2})",
+                center.x,
+                center.y,
+                expected_gap.x,
+                expected_gap.y,
+            );
+        }
     }
 }

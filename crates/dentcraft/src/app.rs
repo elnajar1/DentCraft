@@ -1208,15 +1208,13 @@ impl DentCraftApp {
     /// Every unit of the case with its current crown.
     fn export_plan(&self) -> Vec<PlanItem> {
         export_step::plan(&self.case.units, |tooth| {
-            let base = self.anatomy.crown(&self.case, tooth).or_else(|| {
-                let neighbours = self.pontic_neighbour_anchors(tooth);
-                self.pontic
-                    .crown(&self.case, &self.objects, tooth, &neighbours)
-            })?;
-            Some(
-                self.contacts
-                    .adapted(&self.case, &self.objects, tooth, &base)
-                    .unwrap_or(base),
+            resolve_unit_crown(
+                &self.case,
+                &self.objects,
+                &self.anatomy,
+                &self.pontic,
+                &self.contacts,
+                tooth,
             )
         })
     }
@@ -1572,6 +1570,7 @@ impl DentCraftApp {
                 doc_path: self.doc.path(),
                 objects: &self.objects,
                 anatomy: &self.anatomy,
+                pontic: &self.pontic,
                 contacts: &self.contacts,
                 export: &self.export,
             },
@@ -3106,13 +3105,13 @@ impl DentCraftApp {
             .current()
             .is_some_and(|s| s.id == StepId::Connectors)
         {
-            self.connectors.update(&self.case, |tooth| {
-                let base = self.anatomy.crown(&self.case, tooth)?;
-                Some(
-                    self.contacts
-                        .adapted(&self.case, &self.objects, tooth, &base)
-                        .unwrap_or(base),
-                )
+            let case = &self.case;
+            let objects = &self.objects;
+            let anatomy = &self.anatomy;
+            let pontic = &self.pontic;
+            let contacts = &self.contacts;
+            self.connectors.update(case, |tooth| {
+                resolve_unit_crown(case, objects, anatomy, pontic, contacts, tooth)
             });
         }
         self.pending_finish_step();
@@ -3488,48 +3487,10 @@ impl DentCraftApp {
         self.step_failures.extend(found);
     }
 
-    /// Centroids of units connected to (or adjacent to) `tooth` that already have a crown or
-    /// traced margin, used to locate the edentulous gap under a pontic.
-    fn pontic_neighbour_anchors(&self, tooth: Fdi) -> Vec<DVec3> {
-        let mut neighbours: Vec<Fdi> = self
-            .case
-            .connectors
-            .iter()
-            .filter_map(|c| {
-                if c.a == tooth {
-                    Some(c.b)
-                } else if c.b == tooth {
-                    Some(c.a)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if neighbours.is_empty() {
-            neighbours = self
-                .case
-                .units
-                .iter()
-                .filter(|u| u.tooth != tooth && u.tooth.is_adjacent(tooth))
-                .map(|u| u.tooth)
-                .collect();
-        }
-        neighbours.sort_by_key(|t| t.arch_index());
-        neighbours
-            .into_iter()
-            .filter_map(|n| {
-                if let Some(b) = self
-                    .anatomy
-                    .crown(&self.case, n)
-                    .and_then(|c| c.mesh.bounds())
-                {
-                    return Some(b.center());
-                }
-                let margin = self.case.design.teeth.get(&n)?.margin.as_ref()?;
-                (!margin.is_empty())
-                    .then(|| margin.iter().copied().sum::<DVec3>() / margin.len() as f64)
-            })
-            .collect()
+    /// `(tooth, centroid)` of units connected to (or adjacent to) `tooth` that already have a
+    /// crown or traced margin, used to locate the edentulous gap under a pontic.
+    fn pontic_neighbour_anchors(&self, tooth: Fdi) -> Vec<(Fdi, DVec3)> {
+        pontic_step::neighbour_anchors(&self.case, &self.anatomy, tooth)
     }
 
     /// The current tooth's contacts report as one log line, for screenshot runs.
@@ -3542,6 +3503,27 @@ impl DentCraftApp {
         card.report
             .map(|r| format!("tooth {tooth}: {}", contacts_step::report_line(&r)))
     }
+}
+
+/// Current crown or shaped pontic mesh for `tooth` (with contact adaptation when present),
+/// shared by export and connector cross-section checks.
+fn resolve_unit_crown(
+    case: &Case,
+    objects: &[SceneObject],
+    anatomy: &AnatomyStep,
+    pontic: &PonticStep,
+    contacts: &ContactsStep,
+    tooth: Fdi,
+) -> Option<Arc<dentcraft_design::Crown>> {
+    let base = anatomy.crown(case, tooth).or_else(|| {
+        let neighbours = pontic_step::neighbour_anchors(case, anatomy, tooth);
+        pontic.crown(case, objects, tooth, &neighbours)
+    })?;
+    Some(
+        contacts
+            .adapted(case, objects, tooth, &base)
+            .unwrap_or(base),
+    )
 }
 
 /// The `(step, error)` pairs of one tooth's step cards as `step on tooth: message` lines, each
@@ -3886,5 +3868,151 @@ mod tests {
     fn bundled_logo_decodes() {
         let logo = logo_image().expect("logo decodes");
         assert_eq!(logo.dimensions(), (512, 512));
+    }
+
+    #[test]
+    fn connectors_step_uses_pontic_crown_fallback() {
+        use dentcraft_case::RestorationKind;
+        use dentcraft_design::{ConnectorStatus, Crown, CrownReport};
+        use dentcraft_mesh::{Bvh, TriMesh};
+        use dentcraft_render::MeshData;
+
+        use crate::connectors_step::ConnectorRowState;
+        use crate::loader::Loaded;
+        use crate::objects::STONE;
+
+        fn box_mesh(min: DVec3, max: DVec3) -> TriMesh {
+            let positions = (0..8)
+                .map(|i| {
+                    DVec3::new(
+                        if i & 1 == 0 { min.x } else { max.x },
+                        if (i >> 1) & 1 == 0 { min.y } else { max.y },
+                        if (i >> 2) & 1 == 0 { min.z } else { max.z },
+                    )
+                })
+                .collect();
+            let quads = [
+                [0, 2, 3, 1],
+                [4, 5, 7, 6],
+                [0, 1, 5, 4],
+                [2, 6, 7, 3],
+                [0, 4, 6, 2],
+                [1, 3, 7, 5],
+            ];
+            let triangles = quads
+                .iter()
+                .flat_map(|[a, b, c, d]| [[*a, *b, *c], [*a, *c, *d]])
+                .collect();
+            TriMesh::new(positions, triangles)
+        }
+
+        let jaw = TriMesh::new(
+            vec![
+                DVec3::new(-20.0, -20.0, 0.0),
+                DVec3::new(20.0, -20.0, 0.0),
+                DVec3::new(20.0, 20.0, 0.0),
+                DVec3::new(-20.0, 20.0, 0.0),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let objects = vec![SceneObject {
+            id: MeshId(1),
+            name: "upper".to_owned(),
+            path: PathBuf::from("upper.stl"),
+            role: ScanRole::Upper,
+            color: STONE,
+            visible: true,
+            opacity: 1.0,
+            auto_hidden: false,
+            state: ObjectState::Ready(Box::new(Loaded {
+                bvh: Bvh::build(&jaw),
+                render: Arc::new(MeshData::from_mesh(&jaw)),
+                mesh: jaw,
+            })),
+        }];
+
+        let t14 = Fdi::new(14).unwrap();
+        let t15 = Fdi::new(15).unwrap();
+        let t16 = Fdi::new(16).unwrap();
+        let mut case = Case::new("bridge-14-15-16");
+        case.set_unit(t14, RestorationKind::Crown);
+        case.set_unit(t15, RestorationKind::Pontic);
+        case.set_unit(t16, RestorationKind::Crown);
+
+        let report = CrownReport {
+            min_thickness: 0.6,
+            thickened_area: 0.0,
+            max_thickening: 0.0,
+        };
+        let crown_14 = Arc::new(Crown {
+            mesh: box_mesh(DVec3::new(-9.0, -3.0, -3.0), DVec3::new(-3.0, 3.0, 3.0)),
+            margin_vertices: Vec::new(),
+            report,
+        });
+        let pontic_15 = Arc::new(Crown {
+            mesh: box_mesh(DVec3::new(-4.0, -3.0, -3.0), DVec3::new(4.0, 3.0, 3.0)),
+            margin_vertices: Vec::new(),
+            report: CrownReport {
+                min_thickness: 0.0,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+        let crown_16 = Arc::new(Crown {
+            mesh: box_mesh(DVec3::new(3.0, -3.0, -3.0), DVec3::new(9.0, 3.0, 3.0)),
+            margin_vertices: Vec::new(),
+            report,
+        });
+
+        let mut anatomy = AnatomyStep::new(None, LibrarySource::default());
+        anatomy.set_built_for_test(&case, t14, crown_14, false);
+        anatomy.set_built_for_test(&case, t16, crown_16, false);
+        let mut pontic = PonticStep::new(None);
+        let contacts = ContactsStep::new(None);
+        let mut connectors = ConnectorsStep::new(None);
+
+        // Before the pontic base is built, both connectors report unavailable pontic geometry.
+        connectors.update(&case, |tooth| {
+            resolve_unit_crown(&case, &objects, &anatomy, &pontic, &contacts, tooth)
+        });
+        let before = connectors.card(&case);
+        assert_eq!(before.rows.len(), 2);
+        assert!(
+            before
+                .rows
+                .iter()
+                .all(|r| r.state == ConnectorRowState::Unavailable)
+        );
+
+        // Once the pontic base is built, ConnectorsStep resolves the pontic crown and measures
+        // both bridge connectors.
+        let neighbours = pontic_step::neighbour_anchors(&case, &anatomy, t15);
+        pontic.set_built_for_test(&case, &objects, t15, &neighbours, pontic_15);
+        for _ in 0..1_000 {
+            connectors.update(&case, |tooth| {
+                resolve_unit_crown(&case, &objects, &anatomy, &pontic, &contacts, tooth)
+            });
+            if !connectors.busy() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let after = connectors.card(&case);
+        assert_eq!(after.error, None);
+        assert_eq!(after.rows.len(), 2);
+        for row in &after.rows {
+            assert_eq!(
+                row.state,
+                ConnectorRowState::Measured(ConnectorStatus::Ok),
+                "connector {}-{} was not measured via pontic fallback: {:?}",
+                row.connector.a,
+                row.connector.b,
+                row.note
+            );
+            assert!(
+                row.area_mm2
+                    .is_some_and(|a| a >= case.material.min_connector_area)
+            );
+        }
     }
 }

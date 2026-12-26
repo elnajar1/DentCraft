@@ -17,6 +17,7 @@ use crate::anatomy_step::AnatomyStep;
 use crate::contacts_step::{ContactParam, ContactReport, ContactsStep};
 use crate::export_step::{ExportStep, Written};
 use crate::objects::SceneObject;
+use crate::pontic_step::{self, PonticStep};
 
 /// Live session references needed to assemble a [`DesignReport`] from the app.
 pub struct AppReportInput<'a> {
@@ -24,6 +25,7 @@ pub struct AppReportInput<'a> {
     pub doc_path: Option<&'a Path>,
     pub objects: &'a [SceneObject],
     pub anatomy: &'a AnatomyStep,
+    pub pontic: &'a PonticStep,
     pub contacts: &'a ContactsStep,
     pub export: &'a ExportStep,
 }
@@ -239,7 +241,14 @@ pub fn build_app_report(input: &AppReportInput<'_>, target_dir: &Path) -> Design
         let contact_targets = design.map(|t| t.contacts).unwrap_or_default();
         let library = Some(input.anatomy.library_label_for(input.case, tooth));
 
-        let base: Option<Arc<Crown>> = input.anatomy.crown(input.case, tooth);
+        let anatomy_crown: Option<Arc<Crown>> = input.anatomy.crown(input.case, tooth);
+        let from_anatomy = anatomy_crown.is_some();
+        let base: Option<Arc<Crown>> = anatomy_crown.or_else(|| {
+            let neighbours = pontic_step::neighbour_anchors(input.case, input.anatomy, tooth);
+            input
+                .pontic
+                .crown(input.case, input.objects, tooth, &neighbours)
+        });
         let adapted: Option<Arc<Crown>> = base
             .as_ref()
             .and_then(|b| input.contacts.adapted(input.case, input.objects, tooth, b));
@@ -249,7 +258,7 @@ pub fn build_app_report(input: &AppReportInput<'_>, target_dir: &Path) -> Design
         let live_crown = adapted.or(base);
 
         let extras = if let Some(crown) = live_crown {
-            let crown_report = Some(crown.report);
+            let crown_report = from_anatomy.then_some(crown.report);
             let exported = exported_mesh_for(input.export.written_for(tooth, &crown), target_dir);
             if let Some((mesh, file, bytes)) = exported {
                 unit_extras_from_live(LiveUnitInput {
@@ -471,6 +480,7 @@ mod tests {
 
         let mut anatomy = AnatomyStep::new(None, LibrarySource::default());
         anatomy.set_built_for_test(&case, tooth, crown_v1.clone(), false);
+        let pontic = PonticStep::new(None);
         let contacts = ContactsStep::new(None);
         let mut export = ExportStep::new(None);
         export.simplify = true;
@@ -497,6 +507,7 @@ mod tests {
                 doc_path: None,
                 objects: &[],
                 anatomy: &anatomy,
+                pontic: &pontic,
                 contacts: &contacts,
                 export: &export,
             },
@@ -521,6 +532,7 @@ mod tests {
                 doc_path: None,
                 objects: &[],
                 anatomy: &anatomy,
+                pontic: &pontic,
                 contacts: &contacts,
                 export: &export,
             },
@@ -540,6 +552,7 @@ mod tests {
                 doc_path: None,
                 objects: &[],
                 anatomy: &anatomy,
+                pontic: &pontic,
                 contacts: &contacts,
                 export: &export,
             },
@@ -602,6 +615,7 @@ mod tests {
         let lib_name = dir.file_name().unwrap().to_string_lossy().into_owned();
         let source = LibrarySource::load(Some(&dir));
         let mut anatomy = AnatomyStep::new(None, source);
+        let pontic = PonticStep::new(None);
         let contacts = ContactsStep::new(None);
         let export = ExportStep::new(None);
 
@@ -617,6 +631,7 @@ mod tests {
                 doc_path: None,
                 objects: &[],
                 anatomy: &anatomy,
+                pontic: &pontic,
                 contacts: &contacts,
                 export: &export,
             },
@@ -642,6 +657,7 @@ mod tests {
                 doc_path: None,
                 objects: &[],
                 anatomy: &anatomy,
+                pontic: &pontic,
                 contacts: &contacts,
                 export: &export,
             },
@@ -656,6 +672,199 @@ mod tests {
             u36_fb.parameters.anatomy.library.as_deref(),
             Some(PARAMETRIC_LIBRARY_LABEL)
         );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn report_includes_pontic_mesh_and_exported_file() {
+        use std::path::PathBuf;
+
+        use dentcraft_case::ScanRole;
+        use dentcraft_render::{MeshData, MeshId};
+
+        use crate::anatomy_step::LibrarySource;
+        use crate::export_step::PlanItem;
+        use crate::loader::Loaded;
+        use crate::objects::{ObjectState, STONE};
+
+        fn box_mesh(min: DVec3, max: DVec3) -> TriMesh {
+            let positions = (0..8)
+                .map(|i| {
+                    DVec3::new(
+                        if i & 1 == 0 { min.x } else { max.x },
+                        if (i >> 1) & 1 == 0 { min.y } else { max.y },
+                        if (i >> 2) & 1 == 0 { min.z } else { max.z },
+                    )
+                })
+                .collect();
+            let quads = [
+                [0, 2, 3, 1],
+                [4, 5, 7, 6],
+                [0, 1, 5, 4],
+                [2, 6, 7, 3],
+                [0, 4, 6, 2],
+                [1, 3, 7, 5],
+            ];
+            let triangles = quads
+                .iter()
+                .flat_map(|[a, b, c, d]| [[*a, *b, *c], [*a, *c, *d]])
+                .collect();
+            TriMesh::new(positions, triangles)
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-app-report-pontic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let jaw = TriMesh::new(
+            vec![
+                DVec3::new(-20.0, -20.0, 0.0),
+                DVec3::new(20.0, -20.0, 0.0),
+                DVec3::new(20.0, 20.0, 0.0),
+                DVec3::new(-20.0, 20.0, 0.0),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let objects = vec![SceneObject {
+            id: MeshId(1),
+            name: "upper".to_owned(),
+            path: PathBuf::from("upper.stl"),
+            role: ScanRole::Upper,
+            color: STONE,
+            visible: true,
+            opacity: 1.0,
+            auto_hidden: false,
+            state: ObjectState::Ready(Box::new(Loaded {
+                bvh: Bvh::build(&jaw),
+                render: Arc::new(MeshData::from_mesh(&jaw)),
+                mesh: jaw,
+            })),
+        }];
+
+        let t14 = Fdi::new(14).unwrap();
+        let t15 = Fdi::new(15).unwrap();
+        let t16 = Fdi::new(16).unwrap();
+        let mut case = Case::new("Bridge-15");
+        case.set_unit(t14, RestorationKind::Crown);
+        case.set_unit(t15, RestorationKind::Pontic);
+        case.set_unit(t16, RestorationKind::Crown);
+
+        let crown_14 = Arc::new(Crown {
+            mesh: box_mesh(DVec3::new(-9.0, -3.0, 1.0), DVec3::new(-3.0, 3.0, 7.0)),
+            margin_vertices: Vec::new(),
+            report: CrownReport {
+                min_thickness: 0.6,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+        let crown_16 = Arc::new(Crown {
+            mesh: box_mesh(DVec3::new(3.0, -3.0, 1.0), DVec3::new(9.0, 3.0, 7.0)),
+            margin_vertices: Vec::new(),
+            report: CrownReport {
+                min_thickness: 0.6,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+        let pontic_15 = Arc::new(Crown {
+            mesh: box_mesh(DVec3::new(-3.5, -3.0, 0.5), DVec3::new(3.5, 3.0, 7.0)),
+            margin_vertices: Vec::new(),
+            report: CrownReport {
+                min_thickness: 0.0,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+
+        let mut anatomy = AnatomyStep::new(None, LibrarySource::default());
+        anatomy.set_built_for_test(&case, t14, crown_14.clone(), false);
+        anatomy.set_built_for_test(&case, t16, crown_16.clone(), false);
+        let mut pontic = PonticStep::new(None);
+        let neighbours = pontic_step::neighbour_anchors(&case, &anatomy, t15);
+        pontic.set_built_for_test(&case, &objects, t15, &neighbours, pontic_15.clone());
+        let contacts = ContactsStep::new(None);
+
+        let mut export = ExportStep::new(None);
+        export.start(
+            dir.clone(),
+            &case.name,
+            &[
+                PlanItem {
+                    tooth: t14,
+                    kind: RestorationKind::Crown,
+                    crown: Some(crown_14),
+                },
+                PlanItem {
+                    tooth: t15,
+                    kind: RestorationKind::Pontic,
+                    crown: Some(pontic_15.clone()),
+                },
+                PlanItem {
+                    tooth: t16,
+                    kind: RestorationKind::Crown,
+                    crown: Some(crown_16),
+                },
+            ],
+        );
+        while export.busy() {
+            export.update();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let written = export.written_for(t15, &pontic_15).unwrap().clone();
+
+        let report = build_app_report(
+            &AppReportInput {
+                case: &case,
+                doc_path: None,
+                objects: &objects,
+                anatomy: &anatomy,
+                pontic: &pontic,
+                contacts: &contacts,
+                export: &export,
+            },
+            &dir,
+        );
+        let u15 = report.units.iter().find(|u| u.tooth == t15).unwrap();
+        let mesh = u15
+            .mesh
+            .as_ref()
+            .expect("pontic unit must include mesh stats");
+        assert_eq!(mesh.file.as_deref(), Some("Bridge-15_15_pontic.stl"));
+        assert_eq!(mesh.file_bytes, Some(written.bytes));
+        assert_eq!(mesh.triangles, written.triangles);
+        assert!(mesh.closed);
+        let checks = u15
+            .quality_checks
+            .as_ref()
+            .expect("pontic unit must include mesh quality checks");
+        assert_eq!(checks.status, QualityStatus::Pass);
+
+        // In another target folder (no exported STL there), the report still uses the live pontic.
+        let other_dir = dir.join("other");
+        let live_report = build_app_report(
+            &AppReportInput {
+                case: &case,
+                doc_path: None,
+                objects: &objects,
+                anatomy: &anatomy,
+                pontic: &pontic,
+                contacts: &contacts,
+                export: &export,
+            },
+            &other_dir,
+        );
+        let live_u15 = live_report.units.iter().find(|u| u.tooth == t15).unwrap();
+        let live_mesh = live_u15
+            .mesh
+            .as_ref()
+            .expect("pontic unit must include live mesh stats");
+        assert_eq!(live_mesh.file, None);
+        assert_eq!(live_mesh.triangles, pontic_15.mesh.triangle_count());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
