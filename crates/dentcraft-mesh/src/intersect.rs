@@ -14,6 +14,7 @@ impl Bvh {
             return Vec::new();
         }
         let mut pairs = Vec::new();
+        let mut contacts = Vec::new();
         for (i, &tri_i) in mesh.triangles.iter().enumerate() {
             if !valid_triangle(mesh, tri_i) {
                 continue;
@@ -29,12 +30,19 @@ impl Bvh {
             let query = triangle_bounds(pts_i);
             let i_u32 = i as u32;
             self.query_aabb(query, |j| {
-                if j > i_u32 && mesh_triangles_intersect(mesh, i_u32, j) {
+                if j <= i_u32 {
+                    return;
+                }
+                if mesh_triangles_intersect(mesh, i_u32, j) {
                     pairs.push((i_u32, j));
+                } else {
+                    push_edge_contacts(mesh, i_u32, j, &mut contacts);
                 }
             });
         }
+        push_edge_crossings(contacts, &mut pairs);
         pairs.sort_unstable();
+        pairs.dedup();
         pairs
     }
 }
@@ -48,7 +56,8 @@ impl TriMesh {
 }
 
 /// Tests whether two 3D triangles strictly intersect in their interiors (excluding mere boundary
-/// touching along an edge or vertex). Returns `false` for degenerate or non-finite triangles.
+/// touching along an edge or vertex, on either triangle's boundary). Returns `false` for degenerate
+/// or non-finite triangles.
 pub fn triangles_intersect(p1: [DVec3; 3], p2: [DVec3; 3]) -> bool {
     if !p1.iter().chain(&p2).all(|p| p.is_finite()) {
         return false;
@@ -151,33 +160,92 @@ fn mesh_triangles_intersect(mesh: &TriMesh, ti: u32, tj: u32) -> bool {
             let da2 = (a_other[1] - pv).dot(n2);
             let db1 = (b_other[0] - pv).dot(n1);
             let db2 = (b_other[1] - pv).dot(n1);
+            // A real crossing needs both triangles to straddle: one alone passes beside the other.
             let t1_straddles = (da1 > eps && da2 < -eps) || (da1 < -eps && da2 > eps);
             let t2_straddles = (db1 > eps && db2 < -eps) || (db1 < -eps && db2 > eps);
-            if !t1_straddles && !t2_straddles {
+            if !t1_straddles || !t2_straddles {
                 return false;
             }
-            let q1 = if t1_straddles {
-                a_other[0] + (a_other[1] - a_other[0]) * (da1 / (da1 - da2))
-            } else if da1.abs() <= eps {
-                a_other[0]
-            } else if da2.abs() <= eps {
-                a_other[1]
-            } else {
-                return false;
-            };
-            let q2 = if t2_straddles {
-                b_other[0] + (b_other[1] - b_other[0]) * (db1 / (db1 - db2))
-            } else if db1.abs() <= eps {
-                b_other[0]
-            } else if db2.abs() <= eps {
-                b_other[1]
-            } else {
-                return false;
-            };
+            let q1 = a_other[0] + (a_other[1] - a_other[0]) * (da1 / (da1 - da2));
+            let q2 = b_other[0] + (b_other[1] - b_other[0]) * (db1 / (db1 - db2));
             (q1 - pv).dot(q2 - pv) > eps * eps
         }
         _ => disjoint_triangles_intersect(p1, p2, n1, n2, eps),
     }
+}
+
+/// Edge `edge` of triangle `other` lies in the plane of `face` and runs through its interior, with
+/// the rest of `other` strictly on one side of that plane.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct EdgeContact {
+    face: u32,
+    edge: [u32; 2],
+    above: bool,
+    other: u32,
+}
+
+/// Records the edges of either triangle that lie in the other's interior. Such a pair alone only
+/// touches; whether the surface passes through depends on the edge's other triangles.
+fn push_edge_contacts(mesh: &TriMesh, ti: u32, tj: u32, contacts: &mut Vec<EdgeContact>) {
+    let pi = mesh.triangle(ti as usize);
+    let pj = mesh.triangle(tj as usize);
+    let Some((ni, nj, eps)) = triangle_planes(pi, pj) else {
+        return;
+    };
+    for (face, pf, nf, other, po) in [(ti, pi, ni, tj, pj), (tj, pj, nj, ti, pi)] {
+        let d = po.map(|p| (p - pf[0]).dot(nf));
+        for apex in 0..3 {
+            let (a, b) = ((apex + 1) % 3, (apex + 2) % 3);
+            if d[a].abs() <= eps
+                && d[b].abs() <= eps
+                && d[apex].abs() > eps
+                && in_plane_segment_enters(pf, nf, po[a], po[b], eps)
+            {
+                let tri = mesh.triangles[other as usize];
+                contacts.push(EdgeContact {
+                    face,
+                    edge: [tri[a].min(tri[b]), tri[a].max(tri[b])],
+                    above: d[apex] > 0.0,
+                    other,
+                });
+            }
+        }
+    }
+}
+
+/// Adds the pairs of every recorded edge whose triangles lie on both sides of the face: the mesh
+/// passes through the face exactly along that edge, so no single pair of triangles crosses.
+fn push_edge_crossings(mut contacts: Vec<EdgeContact>, pairs: &mut Vec<(u32, u32)>) {
+    contacts.sort_unstable();
+    for group in contacts.chunk_by(|a, b| (a.face, a.edge) == (b.face, b.edge)) {
+        if group[0].above != group[group.len() - 1].above {
+            pairs.extend(
+                group
+                    .iter()
+                    .map(|c| (c.face.min(c.other), c.face.max(c.other))),
+            );
+        }
+    }
+}
+
+/// Whether the segment `a`-`b`, lying in the plane of triangle `p` with unit normal `n`, runs
+/// through the triangle's interior rather than along or outside its boundary.
+fn in_plane_segment_enters(p: [DVec3; 3], n: DVec3, a: DVec3, b: DVec3, eps: f64) -> bool {
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for i in 0..3 {
+        let inward = n.cross(p[(i + 1) % 3] - p[i]).normalize();
+        let sa = (a - p[i]).dot(inward) - eps;
+        let sb = (b - p[i]).dot(inward) - eps;
+        if sa <= 0.0 && sb <= 0.0 {
+            return false;
+        }
+        if sa < 0.0 {
+            t0 = t0.max(sa / (sa - sb));
+        } else if sb < 0.0 {
+            t1 = t1.min(sa / (sa - sb));
+        }
+    }
+    (t1 - t0) * a.distance(b) > eps
 }
 
 fn other_two(tri: [u32; 3], shared: u32, positions: &[DVec3]) -> [DVec3; 2] {
@@ -211,45 +279,39 @@ fn disjoint_triangles_intersect(
     if dir.length() < 1e-10 {
         return coplanar_triangles_overlap_2d(p1, p2, n1, eps);
     }
-    // Non-coplanar triangles only intersect in an interior point if at least one strictly
-    // straddles the other's supporting plane.
+    // Non-coplanar triangles only cross if each strictly straddles the other's supporting plane.
+    // Where a mesh passes through a face exactly along an edge, `push_edge_crossings` reports it.
     let t1_straddles = da.iter().any(|&d| d > eps) && da.iter().any(|&d| d < -eps);
     let t2_straddles = db.iter().any(|&d| d > eps) && db.iter().any(|&d| d < -eps);
-    if !t1_straddles && !t2_straddles {
+    if !t1_straddles || !t2_straddles {
         return false;
     }
     let d_unit = dir.normalize();
-    let Some((lo1, hi1)) = plane_slice_interval(p1, da, d_unit, eps) else {
-        return false;
-    };
-    let Some((lo2, hi2)) = plane_slice_interval(p2, db, d_unit, eps) else {
-        return false;
-    };
+    let (lo1, hi1) = plane_slice_interval(p1, da, d_unit);
+    let (lo2, hi2) = plane_slice_interval(p2, db, d_unit);
     lo1.max(lo2) < hi1.min(hi2) - eps
 }
 
-fn plane_slice_interval(p: [DVec3; 3], d: [f64; 3], d_unit: DVec3, eps: f64) -> Option<(f64, f64)> {
+/// The interval along `d_unit` where triangle `p`, at signed distances `d` from a plane it
+/// straddles, meets that plane. Takes no tolerance: at a tiny angle a vertex close to the plane can
+/// be far from the line where the planes meet, and counting it would stretch the interval.
+fn plane_slice_interval(p: [DVec3; 3], d: [f64; 3], d_unit: DVec3) -> (f64, f64) {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
-    let mut any = false;
     for i in 0..3 {
         let j = (i + 1) % 3;
-        if d[i].abs() <= eps {
-            let s = p[i].dot(d_unit);
-            lo = lo.min(s);
-            hi = hi.max(s);
-            any = true;
-        }
-        if (d[i] > eps && d[j] < -eps) || (d[i] < -eps && d[j] > eps) {
-            let t = d[i] / (d[i] - d[j]);
-            let hit = p[i] + (p[j] - p[i]) * t;
-            let s = hit.dot(d_unit);
-            lo = lo.min(s);
-            hi = hi.max(s);
-            any = true;
-        }
+        let hit = if d[i] == 0.0 {
+            p[i]
+        } else if d[i] * d[j] < 0.0 {
+            p[i] + (p[j] - p[i]) * (d[i] / (d[i] - d[j]))
+        } else {
+            continue;
+        };
+        let s = hit.dot(d_unit);
+        lo = lo.min(s);
+        hi = hi.max(s);
     }
-    any.then_some((lo, hi))
+    (lo, hi)
 }
 
 /// Separating-axis test in 2D after projecting onto the plane perpendicular to `n`'s dominant
@@ -381,6 +443,187 @@ mod tests {
         // Push one top corner down through the bottom face.
         mesh.positions[7].z = -1.0;
         assert!(!mesh.self_intersecting_pairs().is_empty());
+    }
+
+    /// The mesh as given and turned so that no plane is grid-aligned.
+    fn both_poses(mesh: TriMesh) -> [TriMesh; 2] {
+        let turn = glam::DQuat::from_euler(glam::EulerRot::XYZ, 0.7, -0.4, 1.1);
+        let turned = mesh.positions.iter().map(|&p| turn * p).collect();
+        let turned = TriMesh::new(turned, mesh.triangles.clone());
+        [mesh, turned]
+    }
+
+    /// Points in two planes that meet along the x axis at 1e-5 rad: `flat` in z = 0, `tilted` in the
+    /// other.
+    fn sliver_mesh(flat: &[(f64, f64)], tilted: &[(f64, f64)], tris: [[u32; 3]; 2]) -> TriMesh {
+        let flat = flat.iter().map(|&(x, y)| DVec3::new(x, y, 0.0));
+        let tilted = tilted.iter().map(|&(x, y)| DVec3::new(x, y, y * 1e-5));
+        TriMesh::new(flat.chain(tilted).collect(), tris.to_vec())
+    }
+
+    #[test]
+    fn near_coplanar_slivers_that_do_not_cross_are_clean() {
+        let flat = [(0.24, -0.014), (1.36, 0.014), (1.36, -0.5)];
+        let disjoint = [[0, 1, 2], [3, 4, 5]];
+        // Seen from above no pair overlaps: they pass beside each other or share only vertex 0.
+        let cases = [
+            // Only the flat triangle straddles; an edge of the other is within eps of its plane.
+            (
+                "one straddles",
+                sliver_mesh(&flat, &[(0.0, 0.009), (1.0, 0.009), (0.5, 1.0)], disjoint),
+            ),
+            // Both straddle; a vertex within eps of the plane is far from the meeting line.
+            (
+                "both straddle",
+                sliver_mesh(&flat, &[(0.0, -0.014), (1.0, 0.009), (0.0, 0.6)], disjoint),
+            ),
+            (
+                "shared vertex",
+                sliver_mesh(
+                    &[(0.0, 0.0), (1.0, 0.012), (1.0, -0.5)],
+                    &[(0.7, 0.0095), (0.3, 0.6)],
+                    [[0, 1, 2], [0, 3, 4]],
+                ),
+            ),
+        ];
+        for (name, mesh) in cases {
+            for mesh in both_poses(mesh) {
+                assert_eq!(mesh.self_intersecting_pairs(), vec![], "{name}");
+            }
+        }
+    }
+
+    /// A height field cannot cross itself however thin its strips are, until a vertex is pushed
+    /// sideways past its neighbours.
+    #[test]
+    fn finely_stripped_steep_wall_is_clean_until_a_vertex_is_pushed_through() {
+        for (width, shear, amp) in [(1e-3, 0.5, 1e-6), (1e-2, 2.0, 1e-5), (1e-2, 10.0, 1e-5)] {
+            for mesh in both_poses(wall(60, width, shear, amp)) {
+                assert_eq!(mesh.self_intersecting_pairs(), vec![], "width {width}");
+            }
+        }
+        let mut pushed = wall(60, 1e-2, 2.0, 1e-5);
+        pushed.positions[30 * 3 + 1].x += 0.035;
+        for mesh in both_poses(pushed) {
+            assert!(!mesh.self_intersecting_pairs().is_empty());
+        }
+    }
+
+    /// A steep wall `y = f(x, z)` cut into `n` narrow strips 4 mm tall that lean by `shear`, with a
+    /// ripple of `amp` across the strips.
+    fn wall(n: u32, width: f64, shear: f64, amp: f64) -> TriMesh {
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        for i in 0..=n {
+            for k in 0..3 {
+                let z = f64::from(k) * 2.0;
+                let x = f64::from(i) * width + z * shear;
+                let ripple = amp * (0.1 * x / width + z).sin();
+                positions.push(DVec3::new(x, z * 0.1 + ripple, z));
+            }
+        }
+        for i in 0..n {
+            for k in 0..2 {
+                let a = i * 3 + k;
+                triangles.extend([[a, a + 3, a + 1], [a + 3, a + 4, a + 1]]);
+            }
+        }
+        TriMesh::new(positions, triangles)
+    }
+
+    const PLATE: [DVec3; 3] = [
+        DVec3::new(-5.0, -5.0, 0.0),
+        DVec3::new(5.0, -4.0, 0.0),
+        DVec3::new(0.0, 7.0, 0.0),
+    ];
+
+    /// `mesh` with the plate triangle added before and after its own triangles.
+    fn with_plate(mesh: &TriMesh) -> [TriMesh; 2] {
+        let n = mesh.positions.len() as u32;
+        let positions = [mesh.positions.as_slice(), &PLATE].concat();
+        let plate = [[n, n + 1, n + 2]];
+        [
+            TriMesh::new(
+                positions.clone(),
+                [&plate, mesh.triangles.as_slice()].concat(),
+            ),
+            TriMesh::new(positions, [mesh.triangles.as_slice(), &plate].concat()),
+        ]
+    }
+
+    fn plate_pairs(mesh: &TriMesh) -> Vec<usize> {
+        with_plate(mesh)
+            .into_iter()
+            .flat_map(both_poses)
+            .map(|m| m.self_intersecting_pairs().len())
+            .collect()
+    }
+
+    /// A vertex lies exactly on the plate and the surface passes through there: the two side
+    /// triangles of its fan cross the plate, the ones above and below only touch it.
+    #[test]
+    fn passing_through_a_face_at_a_vertex_is_detected() {
+        let fan = TriMesh::new(
+            vec![
+                DVec3::ZERO,
+                DVec3::new(1.0, 0.2, 1.0),
+                DVec3::new(-1.0, 0.1, 1.0),
+                DVec3::new(-1.0, -0.1, -1.0),
+                DVec3::new(1.0, -0.3, -1.0),
+            ],
+            vec![[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 1]],
+        );
+        assert_eq!(plate_pairs(&fan), [2; 4]);
+    }
+
+    /// A tube whose middle ring lies exactly on the plate: every triangle stays on one side, yet
+    /// the tube passes through along the ring's four edges.
+    #[test]
+    fn passing_through_a_face_along_edges_is_detected() {
+        let ring = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)];
+        let mut positions = Vec::new();
+        for z in [-1.0, 0.0, 1.0] {
+            positions.extend(ring.map(|(x, y)| DVec3::new(x, y, z)));
+        }
+        let mut triangles = Vec::new();
+        for level in [0, 4] {
+            for i in 0..4 {
+                let (a, b) = (level + i, level + (i + 1) % 4);
+                triangles.extend([[a, b, b + 4], [a, b + 4, a + 4]]);
+            }
+        }
+        let tube = TriMesh::new(positions, triangles);
+        assert_eq!(plate_pairs(&tube), [8; 4]);
+
+        // Its upper half alone rests on the plate without passing through.
+        let half = TriMesh::new(tube.positions.clone(), tube.triangles[8..].to_vec());
+        assert_eq!(plate_pairs(&half), [0; 4]);
+
+        // The crossing edge may start at a vertex of the plate itself.
+        let mut hinged = TriMesh::new(PLATE.to_vec(), vec![[0, 1, 2], [0, 3, 4], [3, 0, 5]]);
+        hinged.positions.extend([
+            DVec3::ZERO,
+            DVec3::new(-2.0, -2.5, 1.0),
+            DVec3::new(-2.0, -2.5, -1.0),
+        ]);
+        for mesh in both_poses(hinged) {
+            assert_eq!(mesh.self_intersecting_pairs(), vec![(0, 1), (0, 2)]);
+        }
+    }
+
+    /// An edge that touches the plate with both its triangles on the same side is not a crossing.
+    #[test]
+    fn a_crease_resting_on_a_face_is_clean() {
+        let crease = TriMesh::new(
+            vec![
+                DVec3::new(-1.0, 0.0, 0.0),
+                DVec3::new(1.0, 0.0, 0.0),
+                DVec3::new(0.0, 1.0, 1.0),
+                DVec3::new(0.0, -1.0, 1.0),
+            ],
+            vec![[0, 1, 2], [1, 0, 3]],
+        );
+        assert_eq!(plate_pairs(&crease), [0; 4]);
     }
 
     #[test]
