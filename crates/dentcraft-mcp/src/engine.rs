@@ -1455,9 +1455,12 @@ fn build_tooth_crown(
     };
 
     if let Some(lib) = library {
-        match lib.crown(tooth, &shape) {
-            Ok(Some(template)) => match fit_template(&ctx, &template, true, notes) {
-                Ok(c) => return Ok((c, "library")),
+        match lib.crown_with_repair(tooth, &shape) {
+            Ok(Some((template, repair))) => match fit_template(&ctx, &template, true, notes) {
+                Ok(c) => {
+                    notes.extend(repair.note());
+                    return Ok((c, "library"));
+                }
                 Err(e) => {
                     notes.push(format!(
                         "User library tooth {tooth} failed to fit ({e}); fell back to parametric library."
@@ -1796,5 +1799,109 @@ mod tests {
         let out_sq = margin_output(t36, "follow", &square, None);
         assert!((out_sq.perimeter_mm - 8.0).abs() < 1e-9);
         assert_eq!(out_sq.centroid_mm, [1.0, 1.0, 0.0]);
+    }
+
+    /// An open, ovoid molar-like dome (42 facial + 6 lingual cervical columns) with a lingual
+    /// overhang just above the cervical line that the library's radial repair has to smooth.
+    fn overhung_molar() -> dentcraft_mesh::TriMesh {
+        let (rows, facial, lingual) = (10, 42, 6);
+        let cols = facial + lingual;
+        let (rx, ry, height) = (4.6, 4.8, 7.5);
+        let angles: Vec<f64> =
+            (0..facial)
+                .map(|i| std::f64::consts::PI * i as f64 / facial as f64)
+                .chain((0..lingual).map(|i| {
+                    std::f64::consts::PI + std::f64::consts::PI * i as f64 / lingual as f64
+                }))
+                .collect();
+        let mut positions = Vec::new();
+        for r in 0..rows {
+            let phi = std::f64::consts::FRAC_PI_2 * r as f64 / rows as f64;
+            for &th in &angles {
+                let ovoid = 1.0 + 0.12 * th.sin();
+                positions.push(DVec3::new(
+                    rx * ovoid * phi.cos() * th.cos(),
+                    ry * phi.cos() * th.sin(),
+                    height * phi.sin(),
+                ));
+            }
+        }
+        for c in 44..=46 {
+            let base_z = positions[c].z;
+            positions[cols + c].z = base_z - 1.15;
+            positions[cols + c].y -= 0.2;
+        }
+        let top = positions.len() as u32;
+        positions.push(DVec3::new(0.0, 0.0, height));
+        let v = |r: usize, c: usize| (r * cols + c % cols) as u32;
+        let mut triangles = Vec::new();
+        for c in 0..cols {
+            for r in 0..rows - 1 {
+                triangles.push([v(r, c), v(r, c + 1), v(r + 1, c + 1)]);
+                triangles.push([v(r, c), v(r + 1, c + 1), v(r + 1, c)]);
+            }
+            triangles.push([v(rows - 1, c), v(rows - 1, c + 1), top]);
+        }
+        dentcraft_mesh::TriMesh::new(positions, triangles)
+    }
+
+    #[test]
+    fn library_crown_reports_how_far_the_radial_repair_moved_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-mcp-library-repair-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("molar16.stl"),
+            dentcraft_io::write_stl_binary(&overhung_molar()),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("library.json"),
+            r#"{ "teeth": [
+                { "file": "molar16.stl", "serves": [16], "occlusal": [0, 0, 1],
+                  "facial": [0, 1, 0], "cervical": [0, 4.8, 0] }
+            ] }"#,
+        )
+        .unwrap();
+        let lib = ToothLibrary::load(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let lib = lib.unwrap();
+
+        let die = dentcraft_design::prepared_stump(&dentcraft_design::StumpParams {
+            segments: 96,
+            ..Default::default()
+        })
+        .unwrap();
+        let inner = inner_surface(
+            &die.mesh,
+            &die.region,
+            &die.margin,
+            die.axis,
+            &InnerSurfaceParams {
+                grid_step: 0.1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut notes = Vec::new();
+        let (_, source) = build_tooth_crown(
+            Fdi::new(16).unwrap(),
+            &inner,
+            &AnatomyDesign::default(),
+            &BuildParams::default(),
+            Some(DVec3::Y),
+            Some(&lib),
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(source, "library", "fell back to parametric: {notes:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("smoothed locally") && n.contains("mm")),
+            "repair amount missing from notes: {notes:?}"
+        );
     }
 }
