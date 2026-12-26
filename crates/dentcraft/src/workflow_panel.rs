@@ -133,7 +133,8 @@ pub struct AnatomyCard {
     pub library: String,
     /// The tooth library could not be loaded.
     pub library_error: Option<String>,
-    /// The tooth's crown uses the parametric tooth although the library serves it, and why.
+    /// A note on the tooth's crown: a placement adjustment, the parametric fallback although the
+    /// library serves it (and why), or a cervical ledge reduced for a thin material.
     pub library_note: Option<String>,
     pub error: Option<String>,
 }
