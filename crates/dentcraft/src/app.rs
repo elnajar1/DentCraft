@@ -27,7 +27,7 @@ use crate::contacts_step::{self, CONTACTS, ContactsStep};
 use crate::crash;
 use crate::design_objects::{self, DesignObjects, DesignPart, PartGeometry, PartKind};
 use crate::document::{self, Document};
-use crate::export_step::{self, ExportStep, PlanItem};
+use crate::export_step::{self, ExportIssue, ExportStep, PlanItem, Problem};
 use crate::history::History;
 use crate::i18n::{self, Language, tr};
 use crate::inner_step::{self, INNER, InnerStep};
@@ -218,6 +218,9 @@ pub struct DentCraftApp {
     /// Undo and redo of the case's design.
     history: History,
     confirm_discard: Option<Discard>,
+    /// Units that failed the quality checks, waiting for the user to confirm exporting anyway, or
+    /// refused.
+    confirm_export: Option<Vec<ExportIssue>>,
     /// The close of the window, once it needs asking about or has been decided.
     closing: Option<Closing>,
     /// `--exit-after`: when to close the app cleanly, without asking.
@@ -358,6 +361,7 @@ impl DentCraftApp {
             doc: Document::untitled(&case),
             history: History::default(),
             confirm_discard: None,
+            confirm_export: None,
             closing: None,
             exit_after: start.exit_after.map(|after| Instant::now() + after),
             autosave: start
@@ -863,12 +867,7 @@ impl DentCraftApp {
                 return;
             }
             StepAction::ExportStl => {
-                if let Some(dir) = rfd::FileDialog::new()
-                    .set_title("Export crowns as STL")
-                    .pick_folder()
-                {
-                    self.export.start(dir, &self.case.name, &self.export_plan());
-                }
+                self.request_export(&[]);
                 return;
             }
             StepAction::OpenExportFolder => {
@@ -1159,16 +1158,48 @@ impl DentCraftApp {
         self.enter_step(Some(tooth));
     }
 
-    /// Every unit of the case with its current crown.
+    /// Every unit of the case with its current crown, inner surface and case margin.
     fn export_plan(&self) -> Vec<PlanItem> {
-        export_step::plan(&self.case.units, |tooth| {
-            let base = self.anatomy.crown(&self.case, tooth)?;
-            Some(
-                self.contacts
-                    .adapted(&self.case, &self.objects, tooth, &base)
-                    .unwrap_or(base),
-            )
-        })
+        export_step::plan_with_context(
+            &self.case.units,
+            |tooth| {
+                let base = self.anatomy.crown(&self.case, tooth)?;
+                Some(
+                    self.contacts
+                        .adapted(&self.case, &self.objects, tooth, &base)
+                        .unwrap_or(base),
+                )
+            },
+            |tooth| {
+                self.inner
+                    .built(&self.case.design, &self.case.material, tooth)
+            },
+            |tooth| {
+                self.case
+                    .design
+                    .teeth
+                    .get(&tooth)
+                    .and_then(|d| d.margin.clone())
+            },
+        )
+    }
+
+    /// Checks the crowns as they are now, then asks for the folder and starts the export. Issues
+    /// other than the `accepted` ones are shown to the user first.
+    fn request_export(&mut self, accepted: &[ExportIssue]) {
+        let plan = self.export_plan();
+        self.export.ensure_checked_sync(&plan, &self.case.material);
+        let issues = self.export.issues(&plan, &self.case.material);
+        if !issues.is_empty() && issues != accepted {
+            self.confirm_export = Some(issues);
+            return;
+        }
+        let dir = rfd::FileDialog::new()
+            .set_title("Export crowns as STL")
+            .pick_folder();
+        if let Err(e) = start_export(&mut self.export, &mut self.case, dir, &plan, &issues) {
+            self.fail(e);
+        }
     }
 
     /// `--step export`: once the Anatomy step has built (or failed to build) the crown, moves
@@ -1213,7 +1244,26 @@ impl DentCraftApp {
                 return;
             }
             let plan = self.export_plan();
-            self.export.start(dir, &self.case.name, &plan);
+            let reports = self.export.ensure_checked_sync(&plan, &self.case.material);
+            for (tooth, report) in reports {
+                eprintln!("dentcraft: quality {tooth}: {}", report.summary_line());
+                for check in &report.checks {
+                    if check.status != dentcraft_design::CheckStatus::Pass {
+                        eprintln!(
+                            "dentcraft: quality {tooth} [{}] {}: {}",
+                            check.status.label(),
+                            check.kind.label(),
+                            check.detail
+                        );
+                    }
+                }
+            }
+            if let Err(e) = self
+                .export
+                .start(dir, &self.case.name, &plan, &self.case.material)
+            {
+                self.fail(format!("--export: {e}"));
+            }
         }
     }
 
@@ -1302,6 +1352,7 @@ impl DentCraftApp {
         self.map_hover = None;
         self.connectors.reset();
         self.export.reset();
+        self.confirm_export = None;
         self.tooth = None;
         self.auto_design = None;
         self.case_setup = case.units.is_empty();
@@ -1592,6 +1643,102 @@ impl DentCraftApp {
                 None => {}
             },
             Some(false) => self.confirm_discard = None,
+            None => {}
+        }
+    }
+
+    fn confirm_export_modal(&mut self, ctx: &egui::Context) {
+        let Some(issues) = &self.confirm_export else {
+            return;
+        };
+        let blocked = issues.iter().any(ExportIssue::is_blocked);
+        let too_thin = issues
+            .iter()
+            .any(|i| i.is_blocked() && matches!(i.problem, Problem::Failed(_)));
+        let p = self.palette();
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("confirm_export_warnings"))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(RADIUS_LG))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                let (title, text) = if too_thin {
+                    (
+                        "Export blocked",
+                        "A restoration is thinner than the hard floor for its material. \
+                         Thicken it before exporting; this cannot be overridden.",
+                    )
+                } else if blocked {
+                    (
+                        "Export blocked",
+                        "A restoration has no finished quality check, so it cannot be exported. \
+                         Follow the note below, then export again; this cannot be overridden.",
+                    )
+                } else {
+                    (
+                        "Quality checks found issues",
+                        "One or more restorations failed pre-export quality checks. \
+                         Review the issues below or continue to export anyway.",
+                    )
+                };
+                ui.label(RichText::new(title).heading().color(p.text));
+                ui.label(RichText::new(text).color(p.text_dim));
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(p.danger.gamma_multiply(0.08))
+                    .stroke(Stroke::new(1.0, p.danger.gamma_multiply(0.45)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for issue in issues {
+                                    let (tooth, kind) = (issue.tooth, issue.kind.label());
+                                    ui.label(
+                                        RichText::new(format!("{tooth} {kind}"))
+                                            .size(SIZE_SMALL)
+                                            .strong()
+                                            .color(p.text),
+                                    );
+                                    for line in issue.lines() {
+                                        ui.label(
+                                            RichText::new(format!("  \u{2022} {line}"))
+                                                .size(SIZE_SMALL)
+                                                .color(p.danger),
+                                        );
+                                    }
+                                }
+                            });
+                    });
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !blocked && small_button(ui, "Export anyway\u{2026}", true, true).clicked() {
+                        choice = Some(true);
+                    }
+                    let cancel = if blocked { "Close" } else { "Cancel" };
+                    if small_button(ui, cancel, true, false).clicked() {
+                        choice = Some(false);
+                    }
+                });
+            });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(false);
+        }
+        match choice {
+            Some(true) if !blocked => {
+                let accepted = self.confirm_export.take().unwrap_or_default();
+                self.request_export(&accepted);
+            }
+            Some(_) => self.confirm_export = None,
             None => {}
         }
     }
@@ -3134,6 +3281,14 @@ impl DentCraftApp {
         }
         self.pending_finish_step();
         self.tick_auto_design();
+        if self
+            .session
+            .current()
+            .is_some_and(|s| s.id == StepId::Finish)
+        {
+            let plan = self.export_plan();
+            self.export.ensure_checked(&plan, &self.case.material);
+        }
         self.pending_export_run();
         if self.export.update()
             && let Some(s) = self.export.summary().cloned()
@@ -3388,6 +3543,7 @@ impl DentCraftApp {
             || self.connectors.busy()
             || self.pending_finish.is_some()
             || self.pending_export.is_some()
+            || self.export.checking()
             || self.export.busy()
             || self.viewport.camera.is_animating();
         // The settled frame logs the contacts report, so a screenshot run quotes it.
@@ -3721,6 +3877,7 @@ impl eframe::App for DentCraftApp {
         self.case_setup_modal(&ctx);
         self.about_modal(&ctx);
         self.confirm_discard_modal(&ctx);
+        self.confirm_export_modal(&ctx);
         self.confirm_close_modal(&ctx);
         self.recovery_modal(&ctx);
         self.autosave(&ctx);
@@ -3750,9 +3907,127 @@ impl eframe::App for DentCraftApp {
     }
 }
 
+/// Starts the export into the folder the user picked, and records in the case the `accepted`
+/// issues it goes ahead with. No folder (a cancelled picker) or a refused export records nothing.
+fn start_export(
+    export: &mut ExportStep,
+    case: &mut Case,
+    dir: Option<PathBuf>,
+    plan: &[PlanItem],
+    accepted: &[ExportIssue],
+) -> Result<(), String> {
+    let Some(dir) = dir else {
+        return Ok(());
+    };
+    export.start(dir, &case.name, plan, &case.material)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    // The case differs from the saved copy now, so it counts as changed.
+    case.quality_overrides
+        .extend(override_entries(accepted, now));
+    Ok(())
+}
+
+/// One record per failing check of each tooth, for the export the user accepted anyway.
+fn override_entries(issues: &[ExportIssue], now: u64) -> Vec<dentcraft_case::QualityOverride> {
+    let mut out = Vec::new();
+    for issue in issues {
+        let Problem::Failed(report) = &issue.problem else {
+            continue;
+        };
+        for check in &report.checks {
+            if check.status >= dentcraft_design::CheckStatus::Fail {
+                out.push(dentcraft_case::QualityOverride {
+                    tooth: issue.tooth,
+                    check: check.kind.key().to_owned(),
+                    measured: check.measured,
+                    message: check.detail.clone(),
+                    time_unix_s: now,
+                });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepting_an_override_records_each_failing_check() {
+        use dentcraft_design::{CheckKind, CheckStatus, QualityCheck, QualityReport};
+        let check = |kind, status, measured| QualityCheck {
+            kind,
+            status,
+            measured,
+            limit: 0.5,
+            unit: "mm".into(),
+            detail: format!("{measured}"),
+        };
+        let tooth = Fdi::new(14).unwrap();
+        let report = QualityReport {
+            checks: vec![
+                check(CheckKind::Watertight, CheckStatus::Pass, 0.0),
+                check(CheckKind::MinThickness, CheckStatus::Fail, 0.3),
+                check(CheckKind::MarginFit, CheckStatus::Warn, 0.04),
+            ],
+        };
+        let got = override_entries(
+            &[ExportIssue {
+                tooth,
+                kind: dentcraft_case::RestorationKind::Crown,
+                problem: Problem::Failed(report),
+            }],
+            7,
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].tooth, tooth);
+        assert_eq!(got[0].check, "min_thickness");
+        assert_eq!(got[0].measured, 0.3);
+        assert_eq!(got[0].message, "0.3");
+        assert_eq!(got[0].time_unix_s, 7);
+    }
+
+    #[test]
+    fn a_cancelled_export_picker_leaves_no_override_in_the_case() {
+        let tooth = Fdi::new(36).unwrap();
+        let mut item = export_step::ready_item_for_test(tooth);
+        // An open mesh: a failure the user may accept.
+        let mut open = item.crown.as_deref().unwrap().clone();
+        open.mesh.triangles.pop();
+        item.crown = Some(std::sync::Arc::new(open));
+        let plan = [item];
+        let mut case = Case::new("Override");
+        case.material = dentcraft_case::Material::zirconia();
+        let mut export = ExportStep::new(None);
+        export.ensure_checked_sync(&plan, &case.material);
+        let accepted = export.issues(&plan, &case.material);
+        assert!(!accepted.is_empty() && !accepted.iter().any(ExportIssue::is_blocked));
+
+        start_export(&mut export, &mut case, None, &plan, &accepted).unwrap();
+        assert!(!export.busy());
+        assert!(case.quality_overrides.is_empty(), "nothing was exported");
+
+        let dir =
+            std::env::temp_dir().join(format!("dentcraft-export-override-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let picked = Some(dir.clone());
+        start_export(&mut export, &mut case, picked, &plan, &accepted).unwrap();
+        let recorded = case.quality_overrides.len();
+        assert!(recorded > 0);
+        // Refused while the first one runs: no second record.
+        let picked = Some(dir.clone());
+        start_export(&mut export, &mut case, picked, &plan, &accepted).unwrap_err();
+        assert_eq!(case.quality_overrides.len(), recorded);
+        while export.busy() {
+            export.update();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(export.summary().unwrap().files, 1);
+    }
 
     #[test]
     fn step_errors_are_reported_once_each() {

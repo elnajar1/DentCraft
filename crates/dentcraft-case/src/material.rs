@@ -151,6 +151,20 @@ impl Material {
         sanitize_bounds(self.margin_seal_width_range, 0.0, 2.0, (0.0, 2.0))
     }
 
+    /// Hard minimum wall thickness in millimetres below which export is refused with no
+    /// override (owner decision 2026-12-20): 0.4 mm for every zirconia, 1.0 mm for lithium
+    /// disilicate, `None` for other materials. Matched by name, like the presets.
+    pub fn min_thickness_floor(&self) -> Option<f64> {
+        let name = self.name.trim().to_ascii_lowercase();
+        if name.starts_with("zirconia") {
+            Some(0.4)
+        } else if name.starts_with("lithium disilicate") {
+            Some(1.0)
+        } else {
+            None
+        }
+    }
+
     pub fn presets() -> Vec<Material> {
         vec![
             Self::zirconia(),
@@ -198,6 +212,18 @@ mod tests {
         }
         assert!((Material::zirconia().cement_gap - 0.05).abs() < 1e-12);
         assert!((Material::printed_resin().cement_gap - 0.08).abs() < 1e-12);
+        for zr in [
+            Material::zirconia(),
+            Material::zirconia_4y(),
+            Material::zirconia_5y(),
+        ] {
+            assert_eq!(zr.min_thickness_floor(), Some(0.4), "{}", zr.name);
+        }
+        assert_eq!(
+            Material::lithium_disilicate().min_thickness_floor(),
+            Some(1.0)
+        );
+        assert_eq!(Material::pmma().min_thickness_floor(), None);
         assert_eq!(Material::zirconia().tool_diameter, Some(1.2));
         assert_eq!(Material::printed_resin().tool_diameter, None);
     }

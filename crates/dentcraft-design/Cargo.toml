@@ -11,6 +11,7 @@ rust-version.workspace = true
 dentcraft-mesh.workspace = true
 glam = { version = "0.34.1", features = ["serde"] }
 rayon.workspace = true
+serde = { version = "1.0.229", features = ["derive"] }
 spade.workspace = true
 thiserror = "2.0.21"
 

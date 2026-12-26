@@ -451,16 +451,17 @@ mod tests {
     #[test]
     fn report_after_design_edit_uses_live_crown_not_stale_stl() {
         use crate::anatomy_step::LibrarySource;
-        use crate::export_step::PlanItem;
+        use crate::export_step::ready_item_for_test;
 
         let dir =
             std::env::temp_dir().join(format!("dentcraft-app-report-stale-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let (crown_v1, margin) = test_crown_and_margin();
-        let crown_v1 = Arc::new(crown_v1);
         let tooth = Fdi::new(36).unwrap();
+        let plan = [ready_item_for_test(tooth)];
+        let crown_v1 = plan[0].crown.clone().unwrap();
+        let margin = plan[0].case_margin.clone().unwrap();
         let mut case = Case::new("Edit-36");
         case.set_unit(tooth, RestorationKind::Crown);
         let d = case.design.teeth.entry(tooth).or_default();
@@ -472,15 +473,10 @@ mod tests {
         let contacts = ContactsStep::new(None);
         let mut export = ExportStep::new(None);
         export.simplify = true;
-        export.start(
-            dir.clone(),
-            &case.name,
-            &[PlanItem {
-                tooth,
-                kind: RestorationKind::Crown,
-                crown: Some(crown_v1.clone()),
-            }],
-        );
+        export.ensure_checked_sync(&plan, &case.material);
+        export
+            .start(dir.clone(), &case.name, &plan, &case.material)
+            .unwrap();
         while export.busy() {
             export.update();
             std::thread::sleep(std::time::Duration::from_millis(5));
