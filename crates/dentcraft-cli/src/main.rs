@@ -1,4 +1,6 @@
-//! Headless DentCraft: mesh info, mesh conversion, case plans and tooth library import.
+//! Headless DentCraft: mesh info, mesh conversion, case plans, ZIP export and tooth library import.
+
+mod export_zip;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -15,6 +17,7 @@ use dentcraft_case::{
 use dentcraft_io::{IoError, load_mesh, save_mesh};
 use dentcraft_mesh::{Bvh, TriMesh};
 use dentcraft_workflow::plan;
+use export_zip::{CliExportZipOptions, export_cases_zip};
 use serde::Serialize;
 
 const LONG_VERSION: &str = concat!(
@@ -65,6 +68,28 @@ enum Command {
     Library {
         #[command(subcommand)]
         command: LibraryCommand,
+    },
+    /// Export one or many ready cases (.dentcraft) into one ZIP with per-unit STLs and open JSON
+    /// sidecars.
+    ExportZip {
+        /// One or more ready .dentcraft case files.
+        #[arg(required = true, value_name = "CASE")]
+        cases: Vec<PathBuf>,
+        /// Output ZIP archive path.
+        #[arg(long, value_name = "FILE.zip")]
+        out: PathBuf,
+        /// Rotate each exported mesh so its insertion axis aligns with +Z (0, 0, 1) for CAM.
+        #[arg(long)]
+        axis_z: bool,
+        /// Optional tooth library folder (falls back to DENTCRAFT_TOOTH_LIBRARY, then parametric).
+        #[arg(long, value_name = "DIR")]
+        tooth_library: Option<PathBuf>,
+        /// Skip mesh simplification before writing STL files.
+        #[arg(long)]
+        no_simplify: bool,
+        /// Inner-surface grid spacing in mm, in (0, 0.1] (default 0.025).
+        #[arg(long, value_name = "MM")]
+        grid_step: Option<f64>,
     },
     /// Write report.json and self-contained report.html for a .dentcraft case.
     Report {
@@ -443,6 +468,42 @@ fn run(command: Command) -> Result<String, String> {
         Command::Library {
             command: LibraryCommand::FromSetup { setup, out },
         } => library_from_setup(&load_mesh(&setup).map_err(|e| e.to_string())?, &out),
+        Command::ExportZip {
+            cases,
+            out,
+            axis_z,
+            tooth_library,
+            no_simplify,
+            grid_step,
+        } => {
+            let report = export_cases_zip(
+                &cases,
+                &out,
+                &CliExportZipOptions {
+                    axis_z,
+                    simplify: !no_simplify,
+                    tooth_library,
+                    grid_step_mm: grid_step,
+                },
+            )?;
+            let mut text = format!(
+                "wrote {} ({} mesh{}, {} bytes)\n",
+                out.display(),
+                report.entries.len(),
+                if report.entries.len() == 1 { "" } else { "es" },
+                report.zip_bytes
+            );
+            for entry in &report.entries {
+                text.push_str(&format!(
+                    "  {} + {} ({} triangles)\n",
+                    entry.stl_path, entry.json_path, entry.triangles
+                ));
+            }
+            for warning in &report.warnings {
+                text.push_str(&format!("warning: {warning}\n"));
+            }
+            Ok(text)
+        }
         Command::Report {
             case,
             out,
@@ -563,6 +624,182 @@ mod tests {
     }
 
     #[test]
+    fn export_zip_cli_parses_single_and_multi_cases_with_axis_z() {
+        let cli = Cli::try_parse_from([
+            "dentcraft",
+            "export-zip",
+            "case_a.dentcraft",
+            "case_b.dentcraft",
+            "--out",
+            "batch.zip",
+            "--axis-z",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::ExportZip {
+                cases,
+                out,
+                axis_z,
+                no_simplify,
+                ..
+            } => {
+                assert_eq!(
+                    cases,
+                    vec![
+                        PathBuf::from("case_a.dentcraft"),
+                        PathBuf::from("case_b.dentcraft")
+                    ]
+                );
+                assert_eq!(out, PathBuf::from("batch.zip"));
+                assert!(axis_z);
+                assert!(!no_simplify);
+            }
+            _ => panic!("expected ExportZip subcommand"),
+        }
+        // Must require at least one case and --out.
+        assert!(Cli::try_parse_from(["dentcraft", "export-zip", "--out", "x.zip"]).is_err());
+        assert!(Cli::try_parse_from(["dentcraft", "export-zip", "a.dentcraft"]).is_err());
+    }
+
+    #[test]
+    fn export_zip_packages_multiple_cases_and_rotates_axis_to_plus_z() {
+        use dentcraft_case::{Material, Scan, ScanRole};
+        use dentcraft_design::{StumpParams, prepared_stump};
+        use dentcraft_io::{
+            DENTCRAFT_VERSION, ExportMetadata, read_stl, read_zip, rotation_to_plus_z,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("dentcraft-cli-export-zip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_case = |folder: &str, name: &str, tooth_code: u8, tilt_deg: f64, mat: Material| {
+            let sub = dir.join(folder);
+            std::fs::create_dir_all(&sub).unwrap();
+            let die = prepared_stump(&StumpParams {
+                segments: 96,
+                wall_steps: 8,
+                tilt_deg,
+                ..Default::default()
+            })
+            .unwrap();
+            let scan_path = sub.join("lower.stl");
+            save_mesh(&scan_path, &die.mesh).unwrap();
+
+            let tooth = Fdi::new(tooth_code).unwrap();
+            let mut case = Case::new(name);
+            case.material = mat;
+            case.set_unit(tooth, RestorationKind::Crown);
+            case.scans.push(Scan {
+                role: ScanRole::Lower,
+                file: PathBuf::from("lower.stl"),
+            });
+            let td = case.design.teeth.entry(tooth).or_default();
+            td.margin = Some(die.margin);
+            td.insertion_axis = Some(die.axis);
+            td.inner_surface.cement_gap = Some(0.06);
+            let case_path = sub.join("case.dentcraft");
+            case.save(&case_path).unwrap();
+            (case_path, die.axis)
+        };
+
+        let (case1, axis1) = make_case("c1", "Alpha Case", 36, 25.0, Material::zirconia());
+        let (case2, axis2) = make_case("c2", "Beta Case", 46, -18.0, Material::wax());
+        assert!(
+            axis1.distance(DVec3::Z) > 0.1,
+            "tilted case 1 axis should not be +Z"
+        );
+        assert!(
+            axis2.distance(DVec3::Z) > 0.1,
+            "tilted case 2 axis should not be +Z"
+        );
+
+        let zip_scan = dir.join("scan_coords.zip");
+        let zip_cam = dir.join("cam_z.zip");
+
+        run(Command::ExportZip {
+            cases: vec![case1.clone(), case2.clone()],
+            out: zip_scan.clone(),
+            axis_z: false,
+            tooth_library: None,
+            no_simplify: true,
+            grid_step: Some(0.1),
+        })
+        .unwrap();
+
+        run(Command::ExportZip {
+            cases: vec![case1, case2],
+            out: zip_cam.clone(),
+            axis_z: true,
+            tooth_library: None,
+            no_simplify: true,
+            grid_step: Some(0.1),
+        })
+        .unwrap();
+
+        let scan_entries = read_zip(&std::fs::read(&zip_scan).unwrap()).unwrap();
+        let cam_entries = read_zip(&std::fs::read(&zip_cam).unwrap()).unwrap();
+        let expected_names = vec![
+            "Alpha_Case/Alpha_Case_36_crown.stl",
+            "Alpha_Case/Alpha_Case_36_crown.json",
+            "Beta_Case/Beta_Case_46_crown.stl",
+            "Beta_Case/Beta_Case_46_crown.json",
+        ];
+        let scan_names: Vec<&str> = scan_entries.iter().map(|(n, _)| n.as_str()).collect();
+        let cam_names: Vec<&str> = cam_entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(scan_names, expected_names);
+        assert_eq!(cam_names, expected_names);
+
+        // Verify metadata and mesh rotation for both cases.
+        for (idx, expected_tooth, expected_axis, expected_mat) in [
+            (0usize, Fdi::new(36).unwrap(), axis1, Material::zirconia()),
+            (2usize, Fdi::new(46).unwrap(), axis2, Material::wax()),
+        ] {
+            let meta_scan: ExportMetadata =
+                serde_json::from_slice(&scan_entries[idx + 1].1).unwrap();
+            let meta_cam: ExportMetadata = serde_json::from_slice(&cam_entries[idx + 1].1).unwrap();
+
+            assert_eq!(meta_scan.dentcraft_version, DENTCRAFT_VERSION);
+            assert_eq!(meta_scan.tooth, Some(expected_tooth));
+            assert_eq!(meta_scan.kind, "crown");
+            assert_eq!(meta_scan.material, expected_mat);
+            assert!((meta_scan.parameters.cement_gap_mm - 0.06).abs() < 1e-12);
+            assert!(!meta_scan.axis_aligned_z);
+            assert!((DVec3::from_array(meta_scan.insertion_axis) - expected_axis).length() < 1e-9);
+
+            assert_eq!(meta_cam.dentcraft_version, DENTCRAFT_VERSION);
+            assert_eq!(meta_cam.tooth, Some(expected_tooth));
+            assert_eq!(meta_cam.kind, "crown");
+            assert_eq!(meta_cam.material, expected_mat);
+            assert!(meta_cam.axis_aligned_z);
+            assert_eq!(meta_cam.insertion_axis, [0.0, 0.0, 1.0]);
+            assert!(
+                (DVec3::from_array(meta_cam.scan_insertion_axis.unwrap()) - expected_axis).length()
+                    < 1e-9
+            );
+
+            let mesh_scan = read_stl(&scan_entries[idx].1).unwrap();
+            let mesh_cam = read_stl(&cam_entries[idx].1).unwrap();
+            assert!(mesh_scan.is_closed());
+            assert!(mesh_cam.is_closed());
+            assert_eq!(mesh_cam.triangle_count(), mesh_scan.triangle_count());
+            assert_eq!(mesh_cam.vertex_count(), mesh_scan.vertex_count());
+
+            let q = rotation_to_plus_z(expected_axis);
+            for (p_scan, p_cam) in mesh_scan.positions.iter().zip(&mesh_cam.positions) {
+                let expected = q * *p_scan;
+                assert!(
+                    p_cam.distance(expected) < 1e-3,
+                    "tooth {expected_tooth}: rotated vertex {p_cam:?} != expected {expected:?}"
+                );
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn report_is_a_subcommand() {
         let cli = Cli::try_parse_from([
             "dentcraft",
@@ -657,6 +894,85 @@ mod tests {
         assert!(html_text.contains("<style>"));
         assert!(!html_text.contains("http://"));
         assert!(!html_text.contains("https://"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_zip_warns_about_skipped_pontic_and_missing_crown_and_records_bridge() {
+        use dentcraft_case::{Material, Scan, ScanRole};
+        use dentcraft_design::{StumpParams, prepared_stump};
+        use dentcraft_io::{ExportMetadata, read_zip};
+
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-cli-export-bridge-warn-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let die = prepared_stump(&StumpParams {
+            segments: 96,
+            wall_steps: 8,
+            ..Default::default()
+        })
+        .unwrap();
+        let scan_path = dir.join("upper.stl");
+        save_mesh(&scan_path, &die.mesh).unwrap();
+
+        let t = |code| Fdi::new(code).unwrap();
+        let mut case = Case::new("Upper Bridge");
+        case.material = Material::zirconia();
+        case.set_unit(t(24), RestorationKind::Crown);
+        case.set_unit(t(25), RestorationKind::Pontic);
+        case.set_unit(t(26), RestorationKind::Crown);
+        case.set_unit(t(16), RestorationKind::Crown);
+        assert!(case.set_connected(t(24), t(25), true));
+        assert!(case.set_connected(t(25), t(26), true));
+        case.scans.push(Scan {
+            role: ScanRole::Upper,
+            file: PathBuf::from("upper.stl"),
+        });
+        for tooth in [t(24), t(26)] {
+            let td = case.design.teeth.entry(tooth).or_default();
+            td.margin = Some(die.margin.clone());
+            td.insertion_axis = Some(die.axis);
+        }
+        // Tooth 16 intentionally has no saved margin; tooth 25 is a pontic.
+        let case_path = dir.join("bridge.dentcraft");
+        case.save(&case_path).unwrap();
+
+        let zip_path = dir.join("bridge.zip");
+        let output = run(Command::ExportZip {
+            cases: vec![case_path],
+            out: zip_path.clone(),
+            axis_z: false,
+            tooth_library: None,
+            no_simplify: true,
+            grid_step: Some(0.1),
+        })
+        .unwrap();
+
+        assert!(output.contains("warning:"), "{output}");
+        assert!(output.contains("25 pontic"), "{output}");
+        assert!(output.contains("16 crown"), "{output}");
+
+        let entries = read_zip(&std::fs::read(&zip_path).unwrap()).unwrap();
+        let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Upper_Bridge_24_crown.stl",
+                "Upper_Bridge_24_crown.json",
+                "Upper_Bridge_26_crown.stl",
+                "Upper_Bridge_26_crown.json",
+            ]
+        );
+        for json_idx in [1usize, 3] {
+            let meta = ExportMetadata::from_json_bytes(&entries[json_idx].1).unwrap();
+            assert_eq!(meta.kind, "crown");
+            assert_eq!(meta.bridge, Some(vec![t(24), t(25), t(26)]));
+        }
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -377,6 +377,30 @@ impl Case {
 mod tests {
     use super::*;
 
+    /// A saved case must reload bit for bit: the saved-case ZIP export rebuilds crowns from the
+    /// reloaded margin, and one ULP of drift changes the rebuilt mesh.
+    #[test]
+    fn case_json_round_trips_every_f64_exactly() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 40.0
+        };
+        let margin: Vec<glam::DVec3> = (0..4000)
+            .map(|_| glam::DVec3::new(next(), next(), next()))
+            .collect();
+        let tooth = crate::Fdi::new(36).unwrap();
+        let mut case = Case::new("Round trip");
+        case.design.teeth.entry(tooth).or_default().margin = Some(margin.clone());
+        let text = case.to_json();
+        let back: CaseFile = serde_json::from_str(&text).unwrap();
+        let reloaded = back.case.design.teeth[&tooth].margin.clone().unwrap();
+        let drifted = margin.iter().zip(&reloaded).filter(|(a, b)| a != b).count();
+        assert_eq!(drifted, 0, "{drifted} margin points changed on reload");
+    }
+
     fn t(code: u8) -> Fdi {
         Fdi::new(code).unwrap()
     }
