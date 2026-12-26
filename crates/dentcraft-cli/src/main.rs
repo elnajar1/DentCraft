@@ -1,6 +1,7 @@
 //! Headless DentCraft: mesh info, mesh conversion, case plans and tooth library import.
 
 mod compare;
+mod crown_margin;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -91,7 +92,8 @@ enum Command {
         /// The reference crown, in the same units (mm).
         reference: PathBuf,
         /// Text file with the reference margin line, one "x y z" point per line (reference
-        /// frame). Without it, the open boundary of the reference is used.
+        /// frame). Without it, the open rim of the reference is used, or on a closed crown the
+        /// edge where its inner and outer surfaces meet.
         #[arg(long, value_name = "POINTS")]
         margin: Option<PathBuf>,
         /// Where to write the coloured deviation PLY.

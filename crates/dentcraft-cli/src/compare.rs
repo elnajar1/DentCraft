@@ -12,10 +12,15 @@ use dentcraft_mesh::{Bvh, TriMesh};
 use glam::{DMat3, DQuat, DVec3};
 use serde::Serialize;
 
+use crate::crown_margin::{MarginLine, margin_line};
+
 /// Share of the crown height (from the top) that counts as the occlusal region.
 const OCCLUSAL_FRACTION: f64 = 0.3;
 /// Share of the crown height (from the bottom) that counts as the margin region for ICP.
 const MARGIN_FRACTION: f64 = 0.15;
+/// Walls are measured from this distance (mm) to the margin line on: closer to it, a closed crown
+/// tapers to its cervical ledge (DentCraft reaches full thickness 1 mm from the margin).
+const MARGIN_BAND_MM: f64 = 1.0;
 /// Deviation (mm) that maps to full red in the coloured PLY.
 const COLOUR_SCALE_MM: f64 = 0.5;
 const MAX_ICP_POINTS: usize = 5000;
@@ -59,10 +64,16 @@ pub struct CompareReport {
     /// Mean is ours to reference; max is the larger of both directions (Hausdorff).
     pub surface: Stat,
     pub margin: Option<Stat>,
+    /// Why `margin` is missing.
+    pub margin_note: Option<String>,
     pub inner: Option<Stat>,
     pub occlusal: Option<Stat>,
+    /// Thinnest wall outside the margin band (`MARGIN_BAND_MM`).
     pub min_wall_thickness_ours_mm: Option<f64>,
     pub min_wall_thickness_reference_mm: Option<f64>,
+    /// Why the thickness is missing.
+    pub min_wall_thickness_ours_note: Option<String>,
+    pub min_wall_thickness_reference_note: Option<String>,
 }
 
 /// Per triangle: whether its normal points toward the inner origin (the cement-gap side).
@@ -236,23 +247,38 @@ pub fn align(ours: &TriMesh, reference: &TriMesh) -> Rigid {
 }
 
 /// Thinnest wall: from each inner-surface vertex (along its normal) and inner triangle centroid
-/// (along the face normal), the distance through the wall to the outside.
-fn min_wall_thickness(mesh: &TriMesh) -> Option<f64> {
+/// (along the face normal), the distance to the outer surface. Only the outer surface stops a
+/// ray: real inner surfaces have folds a few micrometres deep that are not walls. The band along
+/// `margin` is left out: there the rays would measure the cervical ledge.
+fn min_wall_thickness(mesh: &TriMesh, margin: &MarginLine) -> Option<f64> {
+    let inner = match &margin.inner {
+        Some(inner) => inner.clone(),
+        None => inner_triangles(mesh),
+    };
     let normals = mesh.vertex_normals();
-    let mut starts: Vec<(DVec3, DVec3)> = inner_vertices(mesh)
-        .into_iter()
-        .map(|i| (mesh.positions[i], -normals[i]))
-        .collect();
-    for (i, inner) in inner_triangles(mesh).into_iter().enumerate() {
-        if let (true, Some(n)) = (inner, mesh.triangle_cross(i).try_normalize()) {
+    let mut on_inner = vec![false; mesh.vertex_count()];
+    let mut starts: Vec<(DVec3, DVec3)> = Vec::new();
+    let mut outer = TriMesh::new(mesh.positions.clone(), Vec::new());
+    for (i, t) in mesh.triangles.iter().enumerate() {
+        if !inner[i] {
+            outer.triangles.push(*t);
+            continue;
+        }
+        for v in t {
+            on_inner[*v as usize] = true;
+        }
+        if let Some(n) = mesh.triangle_cross(i).try_normalize() {
             starts.push((centroid(mesh, i), -n));
         }
     }
-    let bvh = Bvh::build(mesh);
+    let vertices = (0..mesh.vertex_count()).filter(|&i| on_inner[i]);
+    starts.extend(vertices.map(|i| (mesh.positions[i], -normals[i])));
+    starts.retain(|(start, _)| margin.distance(*start) >= MARGIN_BAND_MM);
+    let bvh = Bvh::build(&outer);
     let mut best: Option<f64> = None;
     for (start, dir) in starts {
         let origin = start + dir * 1e-6;
-        if let Some(hit) = bvh.raycast(mesh, origin, dir) {
+        if let Some(hit) = bvh.raycast(&outer, origin, dir) {
             let t = hit.t * dir.length() + 1e-6;
             best = Some(best.map_or(t, |b: f64| b.min(t)));
         }
@@ -260,12 +286,18 @@ fn min_wall_thickness(mesh: &TriMesh) -> Option<f64> {
     best
 }
 
-fn boundary_points(mesh: &TriMesh) -> Vec<DVec3> {
-    mesh.boundary_loops()
-        .into_iter()
-        .flatten()
-        .map(|v| mesh.positions[v as usize])
-        .collect()
+/// `min_wall_thickness` of `mesh`, or why it cannot be measured.
+fn wall_or_note(
+    mesh: &TriMesh,
+    margin: &Result<MarginLine, &'static str>,
+) -> (Option<f64>, Option<String>) {
+    match margin {
+        Ok(line) => match min_wall_thickness(mesh, line) {
+            Some(t) => (Some(t), None),
+            None => (None, Some("no inner surface beyond the margin".into())),
+        },
+        Err(reason) => (None, Some(format!("margin not found: {reason}"))),
+    }
 }
 
 /// Parses "x y z" lines (spaces, commas or semicolons; `#` starts a comment).
@@ -346,12 +378,15 @@ pub fn compare(
     let mut surface = stat(to_ref.iter().copied()).unwrap_or_default();
     surface.max_mm = surface.max_mm.max(to_ours_max);
 
-    let ref_margin: Vec<DVec3> = match margin {
-        Some(points) => points.to_vec(),
-        None => boundary_points(reference),
+    let ref_line = margin_line(reference);
+    let (margin_points, margin_note) = match (margin, &ref_line) {
+        (Some([]), _) => (&[][..], Some("the margin file has no points".to_owned())),
+        (Some(points), _) => (points, None),
+        (None, Ok(line)) => (line.points.as_slice(), None),
+        (None, Err(reason)) => (&[][..], Some(format!("{reason}; pass --margin"))),
     };
     let margin_stat = stat(
-        ref_margin
+        margin_points
             .iter()
             .map(|p| distance_to(&our_bvh, &aligned, *p)),
     );
@@ -388,15 +423,20 @@ pub fn compare(
             .map(|i| to_ref[i]),
     );
 
+    let (ours_wall, ours_note) = wall_or_note(ours, &margin_line(ours));
+    let (reference_wall, reference_note) = wall_or_note(reference, &ref_line);
     let report = CompareReport {
         alignment_rotation_deg: transform.angle_degrees(),
         alignment_translation_mm: transform.translation.to_array(),
         surface,
         margin: margin_stat,
+        margin_note,
         inner: inner_stat,
         occlusal,
-        min_wall_thickness_ours_mm: min_wall_thickness(ours),
-        min_wall_thickness_reference_mm: min_wall_thickness(reference),
+        min_wall_thickness_ours_mm: ours_wall,
+        min_wall_thickness_reference_mm: reference_wall,
+        min_wall_thickness_ours_note: ours_note,
+        min_wall_thickness_reference_note: reference_note,
     };
     Ok((report, aligned))
 }
@@ -434,14 +474,20 @@ pub fn deviation_ply(aligned: &TriMesh, reference: &TriMesh) -> String {
     out
 }
 
-fn fmt_stat(s: &Option<Stat>) -> String {
-    s.map_or("n/a".into(), |s| {
-        format!("mean {:.3} mm, max {:.3} mm", s.mean_mm, s.max_mm)
-    })
+fn missing(note: &Option<String>) -> String {
+    note.as_ref()
+        .map_or("n/a".into(), |reason| format!("n/a ({reason})"))
 }
 
-fn fmt_mm(v: Option<f64>) -> String {
-    v.map_or("n/a".into(), |v| format!("{v:.3} mm"))
+fn fmt_stat(s: &Option<Stat>, note: &Option<String>) -> String {
+    s.map_or_else(
+        || missing(note),
+        |s| format!("mean {:.3} mm, max {:.3} mm", s.mean_mm, s.max_mm),
+    )
+}
+
+fn fmt_mm(v: Option<f64>, note: &Option<String>) -> String {
+    v.map_or_else(|| missing(note), |v| format!("{v:.3} mm"))
 }
 
 pub fn report_text(r: &CompareReport) -> String {
@@ -459,11 +505,17 @@ pub fn report_text(r: &CompareReport) -> String {
         t[2],
         r.surface.mean_mm,
         r.surface.max_mm,
-        fmt_stat(&r.margin),
-        fmt_stat(&r.inner),
-        fmt_stat(&r.occlusal),
-        fmt_mm(r.min_wall_thickness_ours_mm),
-        fmt_mm(r.min_wall_thickness_reference_mm),
+        fmt_stat(&r.margin, &r.margin_note),
+        fmt_stat(&r.inner, &None),
+        fmt_stat(&r.occlusal, &None),
+        fmt_mm(
+            r.min_wall_thickness_ours_mm,
+            &r.min_wall_thickness_ours_note
+        ),
+        fmt_mm(
+            r.min_wall_thickness_reference_mm,
+            &r.min_wall_thickness_reference_note
+        ),
     )
 }
 
@@ -501,6 +553,7 @@ pub fn run_compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crown_margin::fixture::{axial_wall_pair, closed_shell};
 
     /// A hollow, asymmetric shell: outer ellipsoid, inner ellipsoid (80%) with flipped
     /// triangles, cut open at the bottom (the margin) by dropping triangles below `z0`.
@@ -581,6 +634,11 @@ mod tests {
         out
     }
 
+    fn thinnest_wall(mesh: &TriMesh) -> f64 {
+        let mesh = prepared(mesh);
+        min_wall_thickness(&mesh, &margin_line(&mesh).unwrap()).unwrap()
+    }
+
     /// Every triangle with its own three corners, as an unwelded PLY or OBJ loads.
     fn unwelded(mesh: &TriMesh) -> TriMesh {
         let mut out = TriMesh::default();
@@ -592,7 +650,9 @@ mod tests {
         out
     }
 
-    /// `mesh` plus a zero-area (collinear) triangle and a triangle that repeats a vertex.
+    /// `mesh` (a `shell`) plus a zero-area (collinear) triangle, a triangle that repeats a vertex
+    /// and a zero-area sliver in the middle of the wall at the top. The sliver faces the inner
+    /// side, so if it counted, the wall there would measure half its thickness.
     fn with_degenerates(mesh: &TriMesh) -> TriMesh {
         let mut out = mesh.clone();
         let [a, b, _] = out.triangles[0];
@@ -601,6 +661,14 @@ mod tests {
             .push((out.positions[a as usize] + out.positions[b as usize]) / 2.0);
         out.triangles.push([a, b, mid]);
         out.triangles.push([a, a, b]);
+        let n = out.positions.len() as u32;
+        let wall = DVec3::new(0.4 * 2.7, 0.0, 2.7);
+        out.positions.extend([
+            wall - DVec3::X * 0.05,
+            wall + DVec3::X * 0.05,
+            wall - DVec3::Y * 1e-12,
+        ]);
+        out.triangles.push([n, n + 1, n + 2]);
         out
     }
 
@@ -655,8 +723,8 @@ mod tests {
             );
         }
         assert_eq!(
-            min_wall_thickness(&prepared(&with_degenerates(&reference))),
-            min_wall_thickness(&prepared(&reference))
+            thinnest_wall(&with_degenerates(&reference)),
+            thinnest_wall(&reference)
         );
     }
 
@@ -694,8 +762,60 @@ mod tests {
             })
             .unwrap();
         mesh.positions[outer] = c - n * 0.3;
-        let thin = min_wall_thickness(&prepared(&mesh)).unwrap();
+        let thin = thinnest_wall(&mesh);
         assert!((thin - 0.3).abs() < 0.02, "thickness {thin}");
+    }
+
+    #[test]
+    fn closed_crown_reports_the_thin_wall_and_not_the_ledge() {
+        let reference = closed_shell(0.08);
+        assert!(reference.is_closed() && reference.signed_volume() > 0.0);
+        let mut ours = reference.clone();
+        let (inner, outer) = axial_wall_pair();
+        let out = (ours.positions[outer] - ours.positions[inner]).normalize();
+        ours.positions[outer] = ours.positions[inner] + out * 0.3;
+        let (report, _) = compare(&ours, &reference, None).unwrap();
+        let (thin, full) = (
+            report.min_wall_thickness_ours_mm.unwrap(),
+            report.min_wall_thickness_reference_mm.unwrap(),
+        );
+        assert!((thin - 0.3).abs() < 0.02, "thickness {thin}");
+        assert!((0.7..0.82).contains(&full), "thickness {full}");
+    }
+
+    #[test]
+    fn a_fold_in_the_inner_surface_is_not_a_thin_wall() {
+        // One inner vertex slid past its neighbour, 2 micrometres off the surface.
+        let mut mesh = closed_shell(0.08);
+        let (inner, outer) = axial_wall_pair();
+        let into_cavity = (mesh.positions[inner] - mesh.positions[outer]).normalize();
+        mesh.positions[inner] += into_cavity * 0.002 + DVec3::new(0.2, 0.0, 1.0) * 0.3;
+        let thin = thinnest_wall(&mesh);
+        assert!((0.7..0.82).contains(&thin), "thickness {thin}");
+    }
+
+    #[test]
+    fn closed_crown_has_a_margin_line_without_a_margin_file() {
+        let reference = closed_shell(0.08);
+        let ours = moved(&reference, DVec3::ONE, 3.0, DVec3::new(0.3, -0.4, 0.0));
+        let (report, _) = compare(&ours, &reference, None).unwrap();
+        assert!(report.margin.unwrap().max_mm < 0.01, "{report:?}");
+        assert!(!report_text(&report).contains("n/a"), "{report:?}");
+    }
+
+    #[test]
+    fn a_solid_without_a_margin_prints_the_reason() {
+        let solid = TriMesh::uv_sphere(4.0, 24, 16);
+        let (report, _) = compare(&solid, &solid, None).unwrap();
+        assert!(report.margin.is_none() && report.min_wall_thickness_ours_mm.is_none());
+        let text = report_text(&report);
+        assert!(
+            text.contains("n/a (no inner surface found; pass --margin)"),
+            "{text}"
+        );
+        // A margin file replaces the search for the line.
+        let (report, _) = compare(&solid, &solid, Some(&[DVec3::X * 4.0])).unwrap();
+        assert!(report.margin.unwrap().max_mm < 1e-9);
     }
 
     #[test]
