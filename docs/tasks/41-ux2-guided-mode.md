@@ -10,4 +10,6 @@ In Guided mode the workflow panel (`workflow_panel.rs`):
 3. folds numeric parameters under a closed "More" section;
 4. gives every technical word a tooltip with one plain sentence (margin line, insertion axis, undercut, draft, cement gap, seal, antagonist, proximal contact, occlusal clearance).
 
+In both modes a step that has no tools yet is left out of the panel, its step count and Next/Back (today "Minimum thickness" is an empty step that says its tools arrive in 0.2, step 9 of 10). Saved cases that were on such a step open on the next step that works. Add a test.
+
 In both modes no label is cut off at 1200x760 (today "Proximal contact" and "Occlusal clearance" in the Contacts step are). Strings go through the localisation in English and Spanish. Tests: stage mapping for every step, one primary button per stage, the default for new and existing settings.
