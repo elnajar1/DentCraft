@@ -62,6 +62,71 @@ pub fn small_button(ui: &mut Ui, text: &str, enabled: bool, primary: bool) -> Re
     }
 }
 
+/// Like [`small_button`], with a leading icon.
+pub fn small_icon_button(
+    ui: &mut Ui,
+    icon: Icon,
+    text: &str,
+    enabled: bool,
+    primary: bool,
+) -> Response {
+    let p = palette(ui);
+    let galley = WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
+    );
+    let icon_side = 12.0;
+    let gap = 6.0;
+    let content_w = icon_side + gap + galley.size().x;
+    let size = vec2((content_w + 20.0).max(56.0), 24.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    if ui.is_rect_visible(rect) {
+        let (mut fill, ink) = button_colors(&p, &response, enabled, primary);
+        if fill == Color32::TRANSPARENT {
+            fill = p.panel_header;
+        }
+        let border = if primary && enabled {
+            p.accent
+        } else {
+            p.border
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(RADIUS_SM),
+            fill,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let start_x = rect.center().x - content_w * 0.5;
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(start_x + icon_side * 0.5, rect.center().y),
+            Vec2::splat(icon_side),
+        );
+        paint_icon(painter, icon, icon_rect, ink);
+        painter.galley(
+            Pos2::new(
+                start_x + icon_side + gap,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            ink,
+        );
+    }
+    if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Eye,

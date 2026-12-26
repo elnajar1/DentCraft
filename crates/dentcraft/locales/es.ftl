@@ -47,12 +47,17 @@ section-step = Paso
 ## Case setup
 
 case-setup-title = Configuración del caso
-case-setup-intro = Elija los dientes y sus restauraciones, el material y el rol de cada escaneo.
+case-setup-intro = Elija los dientes, añada los escaneos y seleccione un material.
 case-setup-start = Iniciar diseño
-case-setup-start-tip = Ir al diseño
+case-setup-start-tip = Cerrar la configuración del caso e ir al primer paso pendiente
 case-setup-close = Cerrar
 case-setup-close-tip = Cerrar la configuración del caso; la barra de herramientas la vuelve a abrir
+case-setup-missing-teeth = Elija un diente
+case-setup-missing-jaw-scan = Añada el escaneo de la arcada preparada
+case-setup-loading-scans = Cargando escaneos…
 case-name-hint = Nombre del caso
+recent-cases-title = Casos recientes
+recent-cases-not-found = no encontrado
 teeth-units =
     { $count ->
         [one] { $count } unidad
@@ -115,9 +120,13 @@ material-cement-gap = Espacio para cemento
 material-min-occlusal = Grosor oclusal mín.
 material-min-wall = Grosor axial mín.
 material-min-connector = Sección mín. de conector
+material-more = Más
 
 ## Scans
 
+scans-add = Añadir escaneos…
+scans-drop-hint = O arrastre archivos STL, PLY u OBJ a la ventana.
+scans-drop-release = Suelte para importar
 scans-import-tip = Importar escaneos…
 scans-empty = Aún no hay escaneos. Importe o arrastre archivos STL, PLY u OBJ.
 scan-colour = Color
