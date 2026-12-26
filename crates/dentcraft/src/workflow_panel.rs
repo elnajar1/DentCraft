@@ -91,6 +91,8 @@ pub enum StepAction {
     NudgeAnatomy(usize, f64),
     /// Put the current tooth's crown back to the library shape and automatic placement.
     ResetAnatomy,
+    /// Turn the current tooth's crown half a turn about its occlusal axis.
+    TurnAnatomy,
     /// Pick the pontic's tissue-facing base style.
     SetPonticBaseKind(PonticBaseKind),
     /// Set the pontic's gingiva clearance in millimetres; `true` while it is dragged.
@@ -127,6 +129,8 @@ pub struct AnatomyCard {
     pub values: [f64; 6],
     /// Offset along mesial, facial and occlusal, in millimetres.
     pub offset: [f64; 3],
+    /// The front of the arch is a guess, so the crown may face the wrong way. Set by the app.
+    pub facing_unsure: bool,
     /// The anatomy differs from the library shape and automatic placement.
     pub adjusted: bool,
     /// Minimum thickness (mm) and thickened area (mm²) of the shown crown.
@@ -1278,14 +1282,35 @@ fn anatomy_section(
                     action = Some(StepAction::Tooth(index, card.tooth));
                 }
             }
-            if small_button(ui, "Reset", card.adjusted, false)
-                .on_hover_text("Back to the library shape and the automatic placement")
-                .clicked()
-            {
-                action = Some(StepAction::ResetAnatomy);
+            if card.facing_unsure {
+                facing_warning(ui, p);
             }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if small_button(ui, &tr!("anatomy-turn"), true, false)
+                    .on_hover_text(tr!("anatomy-turn-tip"))
+                    .clicked()
+                {
+                    action = Some(StepAction::TurnAnatomy);
+                }
+                if small_button(ui, "Reset", card.adjusted, false)
+                    .on_hover_text("Back to the library shape and the automatic placement")
+                    .clicked()
+                {
+                    action = Some(StepAction::ResetAnatomy);
+                }
+            });
         });
     action
+}
+
+/// Says that the crown may face the wrong way, the front of the arch being a guess.
+fn facing_warning(ui: &mut Ui, p: &Palette) {
+    ui.label(
+        RichText::new(tr!("anatomy-facing-unsure"))
+            .size(SIZE_SMALL)
+            .color(p.danger),
+    );
 }
 
 /// The Pontic base step's card: base type, gingiva clearance, measured distances and Reset.
@@ -2170,6 +2195,7 @@ mod tests {
             target_gap: dentcraft_design::SANITARY_GAP_MM,
             adjusted: true,
             has_jaw_scan: false,
+            facing_unsure: false,
             report: None,
             busy: None,
             error: None,
@@ -2301,5 +2327,41 @@ mod tests {
             output.textures_delta.clear();
         }
         assert_eq!(action, Some(StepAction::Next));
+    }
+
+    #[test]
+    fn the_anatomy_card_warns_only_when_the_front_is_a_guess() {
+        let mut case = Case::new("facing");
+        let tooth = Fdi::new(33).unwrap();
+        case.set_unit(tooth, dentcraft_case::RestorationKind::Crown);
+        let step = crate::anatomy_step::AnatomyStep::new(
+            None,
+            crate::anatomy_step::LibrarySource::default(),
+        );
+        for unsure in [false, true] {
+            let mut card = step.card(&case, tooth, false, None);
+            card.has_margin = true;
+            card.has_axis = true;
+            card.facing_unsure = unsure;
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                anatomy_section(ui, &card, [None; 3], &Palette::LIGHT);
+            });
+            output.textures_delta.clear();
+            let text: String = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned() + "|"),
+                    _ => None,
+                })
+                .collect();
+            assert!(text.contains(&tr!("anatomy-turn")), "{text}");
+            assert_eq!(
+                text.contains(&tr!("anatomy-facing-unsure")),
+                unsure,
+                "{text}"
+            );
+        }
     }
 }

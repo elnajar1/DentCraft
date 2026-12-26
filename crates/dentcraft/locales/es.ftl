@@ -143,3 +143,9 @@ margin-close = Cerrar margen
 margin-close-tip = Cerrar el contorno y guardar el margen trazado (Intro)
 margin-undo-point = Deshacer punto
 margin-undo-point-tip = Quitar el último punto (Ctrl+Z)
+
+## Anatomy step
+
+anatomy-turn = Girar 180°
+anatomy-turn-tip = Gira la corona media vuelta sobre su eje oclusal
+anatomy-facing-unsure = El frente de la arcada no es seguro, así que la corona puede quedar mirando al lado equivocado.

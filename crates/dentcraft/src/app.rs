@@ -566,13 +566,30 @@ impl DentCraftApp {
     /// Starts the automatic orientation, with the camera's up direction and the case's front
     /// teeth as hints for an arch that does not show its front.
     fn start_orient(&mut self) {
+        let (teeth, hints) = self.orient_inputs();
+        self.orient.start(&self.objects, &teeth, hints);
+    }
+
+    fn orient_inputs(&self) -> (Vec<Fdi>, orient_step::FrontHints) {
         let teeth: Vec<Fdi> = self.case.units.iter().map(|u| u.tooth).collect();
         let up = self.viewport.camera.up();
         let hints = orient_step::FrontHints {
             anterior: orient_step::anterior_centre(&self.case.design, &teeth),
             up: glam::DVec3::new(up.x.into(), up.y.into(), up.z.into()),
         };
-        self.orient.start(&self.objects, &teeth, hints);
+        (teeth, hints)
+    }
+
+    /// Before the crown of `tooth` is placed: orients its jaw when nothing did yet, so the crown
+    /// knows which way to face. True while the crown must wait for it.
+    fn orient_for_crown(&mut self, tooth: Option<Fdi>) -> bool {
+        let Some(tooth) = tooth else {
+            return false;
+        };
+        let (mut teeth, hints) = self.orient_inputs();
+        teeth.insert(0, tooth);
+        self.orient
+            .before_crown(&self.objects, &self.case.design, &teeth, hints)
     }
 
     /// Whether a jaw scan has loaded, which the Scans step needs.
@@ -837,6 +854,12 @@ impl DentCraftApp {
                         axis,
                         delta,
                     );
+                }
+                return;
+            }
+            StepAction::TurnAnatomy => {
+                if let Some(tooth) = self.tooth {
+                    anatomy_step::turn(&mut self.case.design, &mut self.history, tooth);
                 }
                 return;
             }
@@ -2805,6 +2828,9 @@ impl DentCraftApp {
             .current()
             .filter(|s| s.id == StepId::Connectors)
             .map(|_| self.connectors.card(&self.case));
+        let facing_unsure = self
+            .orient
+            .front_unsure(self.case.design.jaw_frame.as_ref());
         let needs_trace = self.margin.needs_trace();
         let margin_card = self.tooth.map(|t| self.margin.card(t));
         let can_auto_design = self.auto_design.is_none()
@@ -2844,16 +2870,20 @@ impl DentCraftApp {
                 .map(|t| self.inner.card(&self.case.design, &self.case.material, t)),
             anatomy: self.tooth.map(|t| {
                 let inner = self.inner.card(&self.case.design, &self.case.material, t);
-                self.anatomy.card(
+                let mut card = self.anatomy.card(
                     &self.case,
                     t,
                     inner.busy.is_some(),
                     inner.error.filter(|_| inner.has_margin && inner.has_axis),
-                )
+                );
+                card.facing_unsure = facing_unsure;
+                card
             }),
             pontic: self.tooth.map(|t| {
                 let neighbours = self.pontic_neighbour_anchors(t);
-                self.pontic.card(&self.case, &self.objects, t, &neighbours)
+                let mut card = self.pontic.card(&self.case, &self.objects, t, &neighbours);
+                card.facing_unsure = facing_unsure && neighbours.len() < 2;
+                card
             }),
             contacts: self.tooth.map(|t| {
                 let inner = self.inner.card(&self.case.design, &self.case.material, t);
@@ -3176,10 +3206,13 @@ impl DentCraftApp {
             .current()
             .filter(|s| matches!(s.id, StepId::Anatomy | StepId::Occlusion))
             .and(self.tooth);
+        let surface = tooth.and_then(|t| self.inner.surface(t));
+        let orienting = self.orient_for_crown(tooth.filter(|_| surface.is_some()));
         self.anatomy.update(anatomy_step::StepFrame {
             case: &self.case,
             tooth,
-            surface: tooth.and_then(|t| self.inner.surface(t)),
+            surface,
+            orienting,
         });
         let pontic_tooth = self
             .session
@@ -3196,6 +3229,7 @@ impl DentCraftApp {
         let pontic_neighbours = pontic_tooth
             .map(|t| self.pontic_neighbour_anchors(t))
             .unwrap_or_default();
+        let orienting = self.orient_for_crown(pontic_tooth.filter(|_| pontic_jaw.is_some()));
         self.pontic.update(pontic_step::StepFrame {
             case: &self.case,
             tooth: pontic_tooth,
@@ -3204,6 +3238,7 @@ impl DentCraftApp {
             occlusal: self.occlusal(pontic_tooth),
             neighbours: pontic_neighbours,
             library: self.anatomy.library_source(),
+            orienting,
         });
         let tooth = self
             .session

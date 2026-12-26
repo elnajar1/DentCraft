@@ -281,6 +281,11 @@ pub struct OrientStep {
     rx: Receiver<Result<(Found, bool), String>>,
     error: Option<String>,
     note: Option<String>,
+    /// The latest frame found whose front is a guess.
+    guessed: Option<JawFrame>,
+    /// A job was started since the case was opened or its orientation reset. The automatic run
+    /// for a crown happens once, so undoing it stays undone.
+    tried: bool,
     repaint: Option<egui::Context>,
 }
 
@@ -295,6 +300,8 @@ impl OrientStep {
             rx,
             error: None,
             note: None,
+            guessed: None,
+            tried: false,
             repaint,
         }
     }
@@ -340,6 +347,7 @@ impl OrientStep {
         self.note = None;
         self.upper = oriented_jaw(objects, teeth);
         self.running = true;
+        self.tried = true;
         let tx = self.tx.clone();
         let repaint = self.repaint.clone();
         crate::crash::spawn_worker(
@@ -354,10 +362,35 @@ impl OrientStep {
         );
     }
 
+    /// Whether the front of the arch is a guess, or was looked for and not found, so a crown
+    /// placed by `frame` may face the wrong way.
+    pub fn front_unsure(&self, frame: Option<&JawFrame>) -> bool {
+        match frame {
+            Some(f) => self.guessed.as_ref() == Some(f),
+            None => self.tried && !self.running,
+        }
+    }
+
+    /// Called while a crown is about to be placed on the first of `teeth`: orients its jaw when
+    /// nothing did yet. True while the crown must wait for the frame.
+    pub fn before_crown(
+        &mut self,
+        objects: &[SceneObject],
+        design: &Design,
+        teeth: &[Fdi],
+        hints: FrontHints,
+    ) -> bool {
+        if design.jaw_frame.is_none() && !self.tried {
+            self.start(objects, teeth, hints);
+        }
+        self.running
+    }
+
     /// Clears the orientation.
     pub fn clear(&mut self, design: &mut Design, history: &mut History) {
         self.error = None;
         self.note = None;
+        self.tried = false;
         set_frame(design, history, None, RESET_LABEL);
     }
 
@@ -369,12 +402,9 @@ impl OrientStep {
                 Ok((found, estimated)) => {
                     self.error = None;
                     self.note = estimated.then(|| ESTIMATED_NOTE.to_owned());
-                    set_frame(
-                        design,
-                        history,
-                        Some(to_case(&found, self.upper)),
-                        ORIENT_LABEL,
-                    );
+                    let frame = to_case(&found, self.upper);
+                    self.guessed = estimated.then_some(frame);
+                    set_frame(design, history, Some(frame), ORIENT_LABEL);
                 }
                 Err(e) => {
                     self.note = None;
@@ -398,7 +428,7 @@ fn capitalize(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn frame(origin: [f64; 3], occlusal: [f64; 3], forward: [f64; 3]) -> JawFrame {
@@ -502,7 +532,7 @@ mod tests {
         assert_eq!(design.jaw_frame, Some(f));
     }
 
-    fn object(id: u64, role: ScanRole, mesh: TriMesh) -> SceneObject {
+    pub(crate) fn object(id: u64, role: ScanRole, mesh: TriMesh) -> SceneObject {
         let loaded = crate::loader::Loaded {
             bvh: dentcraft_mesh::Bvh::build(&mesh),
             render: std::sync::Arc::new(dentcraft_render::MeshData::from_mesh(&mesh)),
