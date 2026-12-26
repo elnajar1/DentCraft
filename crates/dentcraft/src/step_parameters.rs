@@ -75,7 +75,7 @@ pub fn apply(
         let target = case.design.teeth.entry(tooth).or_default();
         let previous = target.clone();
         match step {
-            StepId::InnerSurface => target.inner_surface = source.inner_surface,
+            StepId::InnerSurface => target.inner_surface.clone_from(&source.inner_surface),
             StepId::Anatomy => {
                 let rotation = target.anatomy.rotation_deg;
                 let offset = target.anatomy.offset;

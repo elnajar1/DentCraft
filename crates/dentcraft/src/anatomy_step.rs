@@ -12,7 +12,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use dentcraft_anatomy::{CrownParams as ShapeParams, CrownTemplate, ToothLibrary, crown};
+use dentcraft_anatomy::{
+    CrownParams as ShapeParams, CrownTemplate, RadialRepair, ToothLibrary, crown,
+};
 use dentcraft_case::{
     AnatomyDesign, Arch, Case, Design, Fdi, JawFrame, Material, RestorationKind, ToothDesign,
     ToothType,
@@ -327,33 +329,64 @@ struct Outcome {
     crown: Arc<Crown>,
     /// The tooth's mesial direction as placed, perpendicular to the crown's occlusal axis.
     mesial: DVec3,
+    /// Whether the crown was built from the loaded tooth library rather than the parametric tooth.
+    used_library: bool,
     /// A placement adjustment or a fallback from the user's library.
     note: Option<String>,
 }
 
+fn is_fit_retryable(e: &DesignError) -> bool {
+    matches!(
+        e,
+        DesignError::CrownIntersection
+            | DesignError::CrownThickness { .. }
+            | DesignError::UnsupportedCrownOutline
+            | DesignError::InvalidCrownSurface
+    )
+}
+
+fn mesial_of(p: CrownPlacement, tooth: Fdi) -> DVec3 {
+    let z = p.occlusal.normalize_or_zero();
+    ((p.mesial - z * p.mesial.dot(z)) * template_sign(tooth)).normalize_or_zero()
+}
+
 fn run(key: Key, stamp: Stamp, source: &LibrarySource) -> Result<Outcome, String> {
     let params = shape_params(&key.anatomy);
-    let template = template_for(source, key.tooth, &params)?;
-    let (built, mesial, note) = match fit(&key, &template, source.serves(key.tooth)) {
-        // A library tooth whose shape the fit cannot follow on this preparation: design the
-        // crown from DentCraft's own tooth rather than none, and say so.
-        Err(e) if source.serves(key.tooth) => {
-            let (built, mesial, _) =
-                fit(&key, &crown(key.tooth, &params), false).map_err(describe)?;
-            let note = format!(
-                "The library's tooth {} could not be fitted here ({}), so this crown uses \
-                 DentCraft's parametric tooth.",
-                key.tooth,
-                describe(e).trim_end_matches('.').to_lowercase()
-            );
-            (built, mesial, Some(note))
+    let (built, mesial, note, used_library) = if source.serves(key.tooth) {
+        let attempt = template_for(source, key.tooth, &params).and_then(|(template, repair)| {
+            let (built, mesial, fit_note) = fit(&key, &template, true).map_err(describe)?;
+            let note = match (fit_note, repair.note()) {
+                (Some(a), Some(b)) => Some(format!("{a} {b}")),
+                (a, b) => a.or(b),
+            };
+            Ok((built, mesial, note, true))
+        });
+        match attempt {
+            Ok(fitted) => fitted,
+            // A library tooth whose shape the fit cannot follow on this preparation: design the
+            // crown from DentCraft's parametric tooth as the last resort, and say so.
+            Err(reason) => {
+                let (built, mesial, _) =
+                    fit(&key, &crown(key.tooth, &params), false).map_err(describe)?;
+                let note = format!(
+                    "The library's tooth {} could not be fitted here ({}), so this crown uses \
+                     DentCraft's parametric tooth.",
+                    key.tooth,
+                    reason.trim_end_matches('.').to_lowercase()
+                );
+                (built, mesial, Some(note), false)
+            }
         }
-        fitted => fitted.map_err(describe)?,
+    } else {
+        let (template, _) = template_for(source, key.tooth, &params)?;
+        let (built, mesial, note) = fit(&key, &template, false).map_err(describe)?;
+        (built, mesial, note, false)
     };
     Ok(Outcome {
         mesh: Arc::new(MeshData::from_mesh(&built.mesh)),
         crown: Arc::new(built),
         mesial,
+        used_library,
         note,
         stamp,
         key,
@@ -368,11 +401,12 @@ fn fit(
     preserve_dimensions: bool,
 ) -> Result<(Crown, DVec3, Option<String>), DesignError> {
     let inner = &*key.surface;
+    let axis = inner.axis.normalize_or_zero();
     let hint = key
         .forward
         .and_then(|f| template_x_hint(key.tooth, inner.axis, f));
     let base = auto_placement(inner, &template.mesh, &template.cervical, inner.axis, hint);
-    let placement = if preserve_dimensions {
+    let rigid = if preserve_dimensions {
         dentcraft_design::original_size_placement(
             inner,
             &template.mesh,
@@ -385,54 +419,105 @@ fn fit(
         base
     };
     let relief = if preserve_dimensions {
-        base.origin - placement.origin
+        base.origin - rigid.origin
     } else {
         DVec3::ZERO
     };
-    let placement = adjust(placement, key.tooth, &key.anatomy);
-    let z = placement.occlusal.normalize_or_zero();
-    let mesial = ((placement.mesial - z * placement.mesial.dot(z)) * template_sign(key.tooth))
-        .normalize_or_zero();
+    let placement = adjust(rigid, key.tooth, &key.anatomy);
     let params = BuildParams::new(key.min_occlusal, key.min_wall);
-    let mut built = build_crown(
-        inner,
-        &template.mesh,
-        &template.cervical,
-        placement,
-        &params,
-    );
-    let mut lift = 0.0;
-    // A deep rigid seating may fold the cervical band. Relax only its axial
-    // translation, in four bounded attempts; never resize the library anatomy.
-    if preserve_dimensions && relief.dot(inner.axis) > 0.0 {
+    let try_build = |candidate: CrownPlacement| {
+        build_crown(
+            inner,
+            &template.mesh,
+            &template.cervical,
+            candidate,
+            &params,
+        )
+    };
+
+    let first_err = match try_build(placement) {
+        Ok(built) => return Ok((built, mesial_of(placement, key.tooth), None)),
+        Err(e) if !preserve_dimensions || !is_fit_retryable(&e) => return Err(e),
+        Err(e) => e,
+    };
+
+    // Tier 2: retain library dimensions and relax only axial translation — first back toward
+    // the margin plane when deeply seated, then up to 2 mm higher for short or steep crowns.
+    let mut lift_base = placement.origin;
+    if relief.dot(axis) > 0.0 {
         for fraction in [0.25, 0.5, 0.75, 1.0] {
-            if !matches!(
-                built,
-                Err(DesignError::CrownIntersection | DesignError::CrownThickness { .. })
-            ) {
-                break;
-            }
             let mut candidate = placement;
             candidate.origin += relief * fraction;
-            lift = relief.length() * fraction;
-            built = build_crown(
-                inner,
-                &template.mesh,
-                &template.cervical,
-                candidate,
-                &params,
-            );
+            match try_build(candidate) {
+                Ok(built) => {
+                    let lift = (candidate.origin - placement.origin).dot(axis).max(0.0);
+                    let note = (lift > 0.01).then(|| {
+                        format!(
+                            "Library dimensions retained. Raised {lift:.2} mm to avoid a \
+                             cervical fold; check occlusion."
+                        )
+                    });
+                    return Ok((built, mesial_of(candidate, key.tooth), note));
+                }
+                Err(e) if !is_fit_retryable(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        lift_base = placement.origin + relief;
+    }
+    for extra in [0.5, 1.0, 2.0] {
+        let mut candidate = placement;
+        candidate.origin = lift_base + axis * extra;
+        match try_build(candidate) {
+            Ok(built) => {
+                let lift = (candidate.origin - placement.origin).dot(axis).max(0.0);
+                let note = format!(
+                    "Library dimensions retained. Raised {lift:.2} mm to avoid a cervical fold; \
+                     check occlusion."
+                );
+                return Ok((built, mesial_of(candidate, key.tooth), Some(note)));
+            }
+            Err(e) if !is_fit_retryable(&e) => return Err(e),
+            Err(_) => {}
         }
     }
-    let note = (lift > 0.01).then(|| format!(
-        "Library dimensions retained. Raised {lift:.2} mm to avoid a cervical fold; check occlusion."
-    ));
-    Ok((built?, mesial, note))
+
+    // Tier 3: retain library dimensions and allow a bounded rotation around the insertion axis
+    // (canines at arch corners often sit rotated relative to the nominal 45° hint).
+    for deg in [-15.0_f64, 15.0, -30.0, 30.0] {
+        let mut candidate = placement;
+        candidate.origin = lift_base;
+        candidate.mesial = rotate(candidate.mesial, axis, deg.to_radians());
+        match try_build(candidate) {
+            Ok(built) => {
+                let lift = (candidate.origin - placement.origin).dot(axis).max(0.0);
+                let note = if lift > 0.01 {
+                    format!(
+                        "Library dimensions retained. Raised {lift:.2} mm and turned {deg:+.0}° \
+                         to fit the preparation; check alignment and occlusion."
+                    )
+                } else {
+                    format!(
+                        "Library dimensions retained. Turned {deg:+.0}° to fit the preparation; \
+                         check alignment."
+                    )
+                };
+                return Ok((built, mesial_of(candidate, key.tooth), Some(note)));
+            }
+            Err(e) if !is_fit_retryable(&e) => return Err(e),
+            Err(_) => {}
+        }
+    }
+
+    // Never resize the library anatomy: keep library dimensions with rigid seating only, and
+    // let `run` fall back to the parametric tooth with a note when rigid placement cannot fit.
+    Err(first_err)
 }
 
 /// The viewport tool of the Anatomy step: draws the crown.
 pub struct AnatomyTool {
     mesh: Rc<RefCell<Option<Arc<MeshData>>>>,
+    color_override: Rc<RefCell<Option<Arc<MeshData>>>>,
 }
 
 impl Tool for AnatomyTool {
@@ -445,20 +530,20 @@ impl Tool for AnatomyTool {
     }
 
     fn meshes(&self, palette: &Palette) -> Vec<(DrawItem, Arc<MeshData>)> {
+        let colored = self.color_override.borrow().clone();
+        let (vertex_colors, mesh) = match colored {
+            Some(m) => (true, Some(m)),
+            None => (false, self.mesh.borrow().clone()),
+        };
         let item = DrawItem {
             mesh: MESH,
             color: rgb(palette.crown),
             opacity: 1.0,
             visible: true,
-            vertex_colors: false,
+            vertex_colors,
             clip: false,
         };
-        self.mesh
-            .borrow()
-            .clone()
-            .map(|m| (item, m))
-            .into_iter()
-            .collect()
+        mesh.map(|m| (item, m)).into_iter().collect()
     }
 }
 
@@ -480,6 +565,16 @@ pub struct LibrarySource {
     name: Option<String>,
     /// Why the library could not be loaded.
     error: Option<String>,
+}
+
+/// Display label when DentCraft's built-in parametric tooth anatomy is used.
+pub const PARAMETRIC_LIBRARY_LABEL: &str = "DentCraft parametric";
+
+struct BuiltCrown {
+    stamp: Stamp,
+    crown: Arc<Crown>,
+    mesial: DVec3,
+    used_library: bool,
 }
 
 impl LibrarySource {
@@ -517,7 +612,7 @@ impl LibrarySource {
     pub fn label(&self) -> String {
         self.name
             .clone()
-            .unwrap_or_else(|| "DentCraft parametric".into())
+            .unwrap_or_else(|| PARAMETRIC_LIBRARY_LABEL.into())
     }
 }
 
@@ -526,22 +621,27 @@ fn template_for(
     source: &LibrarySource,
     tooth: Fdi,
     params: &ShapeParams,
-) -> Result<CrownTemplate, String> {
+) -> Result<(CrownTemplate, RadialRepair), String> {
     if let Some(error) = &source.error {
         return Err(error.clone());
     }
-    match source.library.as_deref().map(|l| l.crown(tooth, params)) {
+    match source
+        .library
+        .as_deref()
+        .map(|l| l.crown_with_repair(tooth, params))
+    {
         Some(Ok(Some(template))) => Ok(template),
         Some(Err(e)) => Err(format!(
             "The tooth library could not build tooth {tooth}: {e}"
         )),
-        Some(Ok(None)) | None => Ok(crown(tooth, params)),
+        Some(Ok(None)) | None => Ok((crown(tooth, params), RadialRepair::default())),
     }
 }
 
 /// The app side of the Anatomy step: worker jobs, the shown crown and its report.
 pub struct AnatomyStep {
     mesh: Rc<RefCell<Option<Arc<MeshData>>>>,
+    color_override: Rc<RefCell<Option<Arc<MeshData>>>>,
     wanted: Option<Key>,
     shown: Option<Key>,
     /// The last job for this key failed: do not retry it.
@@ -557,7 +657,7 @@ pub struct AnatomyStep {
     library: LibrarySource,
     repaint: Option<egui::Context>,
     /// The latest crown built for each tooth and what it was built from, for the export.
-    built: BTreeMap<Fdi, (Stamp, Arc<Crown>, DVec3)>,
+    built: BTreeMap<Fdi, BuiltCrown>,
     /// Teeth whose first crown was built, so the view has framed it once.
     framed: BTreeSet<Fdi>,
     /// Teeth whose latest crown fell back from the library to the parametric tooth, and why.
@@ -571,6 +671,7 @@ impl AnatomyStep {
         let (tx, rx) = channel();
         Self {
             mesh: Rc::default(),
+            color_override: Rc::default(),
             wanted: None,
             shown: None,
             failed: None,
@@ -595,6 +696,22 @@ impl AnatomyStep {
         self.library.label()
     }
 
+    /// Display label for the tooth library supplying `tooth`: the loaded library's folder name
+    /// only when it serves `tooth` (and the current crown did not fall back to parametric), or
+    /// `"DentCraft parametric"` otherwise.
+    pub fn library_label_for(&self, case: &Case, tooth: Fdi) -> String {
+        if !self.library.serves(tooth) {
+            return PARAMETRIC_LIBRARY_LABEL.into();
+        }
+        if let Some(built) = self.built.get(&tooth)
+            && built.stamp == Stamp::of(case, tooth)
+            && !built.used_library
+        {
+            return PARAMETRIC_LIBRARY_LABEL.into();
+        }
+        self.library.label()
+    }
+
     /// Whether a tooth's first crown was built since the last call, so the view can take it in.
     pub fn take_new_crown(&mut self) -> bool {
         std::mem::take(&mut self.new_crown)
@@ -609,8 +726,27 @@ impl AnatomyStep {
 
     /// [`Self::crown`] with the tooth's mesial direction as placed.
     pub fn placed(&self, case: &Case, tooth: Fdi) -> Option<(Arc<Crown>, DVec3)> {
-        let (stamp, crown, mesial) = self.built.get(&tooth)?;
-        (*stamp == Stamp::of(case, tooth)).then(|| (crown.clone(), *mesial))
+        let built = self.built.get(&tooth)?;
+        (built.stamp == Stamp::of(case, tooth)).then(|| (built.crown.clone(), built.mesial))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_built_for_test(
+        &mut self,
+        case: &Case,
+        tooth: Fdi,
+        crown: Arc<Crown>,
+        used_library: bool,
+    ) {
+        self.built.insert(
+            tooth,
+            BuiltCrown {
+                stamp: Stamp::of(case, tooth),
+                crown,
+                mesial: DVec3::Y,
+                used_library,
+            },
+        );
     }
 
     /// Forgets the open case's crown, jobs and error.
@@ -621,7 +757,13 @@ impl AnatomyStep {
     pub fn tool(&self) -> Box<dyn Tool> {
         Box::new(AnatomyTool {
             mesh: self.mesh.clone(),
+            color_override: self.color_override.clone(),
         })
+    }
+
+    /// Replaces the drawn crown with a colour-mapped version while a viewport colour map is on.
+    pub fn set_color_override(&mut self, mesh: Option<Arc<MeshData>>) {
+        *self.color_override.borrow_mut() = mesh;
     }
 
     /// A job is running or the shown crown is out of date.
@@ -723,8 +865,15 @@ impl AnatomyStep {
                         None => self.notes.remove(&o.key.tooth),
                     };
                     // Kept even when no longer wanted: the stamp tells the export if it is current.
-                    self.built
-                        .insert(o.key.tooth, (o.stamp, o.crown.clone(), o.mesial));
+                    self.built.insert(
+                        o.key.tooth,
+                        BuiltCrown {
+                            stamp: o.stamp,
+                            crown: o.crown.clone(),
+                            mesial: o.mesial,
+                            used_library: o.used_library,
+                        },
+                    );
                     if Some(&o.key) == self.wanted.as_ref() {
                         self.new_crown |= self.framed.insert(o.key.tooth);
                         self.error = None;
@@ -817,8 +966,7 @@ mod tests {
             },
         });
         let mut step = AnatomyStep::new(None, LibrarySource::default());
-        step.built
-            .insert(tooth, (Stamp::of(&case, tooth), crown.clone(), DVec3::Y));
+        step.set_built_for_test(&case, tooth, crown.clone(), false);
         assert!(step.crown(&case, tooth).is_some());
         assert!(step.crown(&case, t(46)).is_none());
         case.design
@@ -828,8 +976,7 @@ mod tests {
             .anatomy
             .mesiodistal = 1.05;
         assert!(step.crown(&case, tooth).is_none(), "anatomy changed");
-        step.built
-            .insert(tooth, (Stamp::of(&case, tooth), crown, DVec3::Y));
+        step.set_built_for_test(&case, tooth, crown, false);
         assert!(step.crown(&case, tooth).is_some());
         case.design
             .teeth
@@ -1063,9 +1210,9 @@ mod tests {
         assert_eq!(lib.label(), dir.file_name().unwrap().to_string_lossy());
         let params = ShapeParams::default();
         // 11 comes from the library's own dome, 36 from the parametric crown.
-        let served = template_for(&lib, t(11), &params).unwrap();
+        let (served, _) = template_for(&lib, t(11), &params).unwrap();
         assert_eq!(served.mesh.vertex_count(), source.vertex_count());
-        let other = template_for(&lib, t(36), &params).unwrap();
+        let (other, _) = template_for(&lib, t(36), &params).unwrap();
         assert_eq!(
             other.mesh.vertex_count(),
             crown(t(36), &params).mesh.vertex_count()
@@ -1077,6 +1224,7 @@ mod tests {
         assert_eq!(
             template_for(&none, t(11), &params)
                 .unwrap()
+                .0
                 .mesh
                 .vertex_count(),
             crown(t(11), &params).mesh.vertex_count()
@@ -1085,5 +1233,337 @@ mod tests {
         let broken = LibrarySource::load(Some(&dir));
         let err = template_for(&broken, t(11), &params).err().unwrap();
         assert!(err.contains("could not be loaded"), "{err}");
+    }
+
+    fn dome_sized(rx: f64, ry: f64, height: f64) -> dentcraft_mesh::TriMesh {
+        let mut m = dome();
+        for p in &mut m.positions {
+            p.x *= rx / 3.5;
+            p.y *= ry / 4.5;
+            p.z *= height / 7.0;
+        }
+        m
+    }
+
+    /// An open dome with an asymmetric, unevenly-sampled cervical outline (42 facial + 6 lingual
+    /// columns, ovoid in XY) so the cervical vertex mean differs from the area centroid.
+    fn asymmetric_dome(rx: f64, ry: f64, height: f64) -> dentcraft_mesh::TriMesh {
+        let rows = 10;
+        let facial = 42;
+        let lingual = 6;
+        let cols = facial + lingual;
+        let angles: Vec<f64> =
+            (0..facial)
+                .map(|i| std::f64::consts::PI * i as f64 / facial as f64)
+                .chain((0..lingual).map(|i| {
+                    std::f64::consts::PI + std::f64::consts::PI * i as f64 / lingual as f64
+                }))
+                .collect();
+        let mut positions = Vec::new();
+        for r in 0..rows {
+            let phi = std::f64::consts::FRAC_PI_2 * r as f64 / rows as f64;
+            for &th in &angles {
+                let ovoid = 1.0 + 0.12 * th.sin();
+                positions.push(DVec3::new(
+                    rx * ovoid * phi.cos() * th.cos(),
+                    ry * phi.cos() * th.sin(),
+                    height * phi.sin(),
+                ));
+            }
+        }
+        let top = positions.len() as u32;
+        positions.push(DVec3::new(0.0, 0.0, height));
+        let v = |r: usize, c: usize| (r * cols + c % cols) as u32;
+        let mut triangles = Vec::new();
+        for c in 0..cols {
+            for r in 0..rows - 1 {
+                triangles.push([v(r, c), v(r, c + 1), v(r + 1, c + 1)]);
+                triangles.push([v(r, c), v(r + 1, c + 1), v(r + 1, c)]);
+            }
+            triangles.push([v(rows - 1, c), v(rows - 1, c + 1), top]);
+        }
+        dentcraft_mesh::TriMesh::new(positions, triangles)
+    }
+
+    fn synthetic_inner() -> Arc<InnerSurface> {
+        let die = dentcraft_design::prepared_stump(&dentcraft_design::StumpParams {
+            segments: 96,
+            ..Default::default()
+        })
+        .unwrap();
+        let inner = dentcraft_design::inner_surface(
+            &die.mesh,
+            &die.region,
+            &die.margin,
+            die.axis,
+            &dentcraft_design::InnerSurfaceParams {
+                grid_step: 0.1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        Arc::new(inner)
+    }
+
+    #[test]
+    fn library_teeth_13_16_33_fit_without_falling_back_to_parametric() {
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-anatomy-step-13-16-33-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cols = 48;
+
+        // 13 & 33: tall scalloped canine-like open crown with an asymmetric cervical outline and a
+        // lingual overhang directly above the locked cervical line requiring > 1 mm of repair.
+        let mut canine = asymmetric_dome(3.5, 4.0, 10.0);
+        for p in &mut canine.positions {
+            let xf = (p.x / 3.5).clamp(-1.0, 1.0);
+            p.z += 2.2 * xf * xf * (1.0 - (p.z / 10.0).clamp(0.0, 1.0));
+        }
+        for c in 44..=46 {
+            let base_z = canine.positions[c].z;
+            canine.positions[cols + c].z = base_z - 1.15;
+            canine.positions[cols + c].y -= 0.2;
+        }
+        std::fs::write(
+            dir.join("canine.stl"),
+            dentcraft_io::write_stl_binary(&canine),
+        )
+        .unwrap();
+
+        // 16: realistic 1:1 molar-like open crown with an asymmetric cervical outline and a local
+        // lingual overhang directly above the locked cervical line that fits at 1:1 scale.
+        let mut molar = asymmetric_dome(4.6, 4.8, 7.5);
+        for c in 44..=46 {
+            let base_z = molar.positions[c].z;
+            molar.positions[cols + c].z = base_z - 1.15;
+            molar.positions[cols + c].y -= 0.2;
+        }
+        std::fs::write(
+            dir.join("molar16.stl"),
+            dentcraft_io::write_stl_binary(&molar),
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.join("library.json"),
+            r#"{ "teeth": [
+                { "file": "canine.stl", "serves": [13, 33], "occlusal": [0, 0, 1],
+                  "facial": [0, 1, 0], "cervical": [0, 4.0, 0] },
+                { "file": "molar16.stl", "serves": [16], "occlusal": [0, 0, 1],
+                  "facial": [0, 1, 0], "cervical": [0, 4.8, 0] }
+            ] }"#,
+        )
+        .unwrap();
+
+        let lib = LibrarySource::load(Some(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(lib.error, None);
+
+        let inner = synthetic_inner();
+        let inner_verts = inner.mesh.vertex_count();
+        let case = Case::new("test");
+        for code in [13, 16, 33] {
+            let tooth = t(code);
+            let key = Key {
+                tooth,
+                surface: Arc::clone(&inner),
+                anatomy: AnatomyDesign::default(),
+                forward: Some(DVec3::Y),
+                min_occlusal: 1.0,
+                min_wall: 0.6,
+            };
+            let outcome = run(key, Stamp::of(&case, tooth), &lib)
+                .unwrap_or_else(|e| panic!("tooth {code} failed: {e}"));
+            assert!(outcome.crown.mesh.is_closed(), "{code}: not closed");
+            assert!(
+                outcome.crown.mesh.signed_volume() > 0.0,
+                "{code}: negative volume"
+            );
+            // Must use the compact library mesh (~480 cap vertices), not the ~9k-vertex parametric
+            // crown, keep 1:1 library dimensions, and report the local repair amount.
+            assert!(
+                outcome.crown.mesh.vertex_count() < inner_verts + 2_000,
+                "{code}: unexpectedly large mesh ({} verts), fell back to parametric? note={:?}",
+                outcome.crown.mesh.vertex_count(),
+                outcome.note
+            );
+            let note = outcome
+                .note
+                .as_deref()
+                .unwrap_or_else(|| panic!("{code}: expected repair note"));
+            assert!(
+                !note.contains("parametric") && !note.contains("scaled"),
+                "{code}: unexpected note: {note}"
+            );
+            assert!(
+                note.contains("smoothed locally") && note.contains("mm"),
+                "{code}: repair amount missing from note: {note}"
+            );
+            if code == 16 {
+                let bounds = outcome.crown.mesh.bounds().unwrap().size();
+                assert!(
+                    bounds.x > 8.0 && bounds.y > 8.0,
+                    "molar 16 did not retain 1:1 library width: {bounds:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_library_tooth_falls_back_to_parametric_instead_of_resizing() {
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-anatomy-step-no-resize-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A clean, radially valid open crown whose 14 mm cervical diameter and 6.8 mm waist fold
+        // across the axis if forced onto the 6 mm preparation at 1:1 scale. Rigid 1:1 placement
+        // cannot fit it and library dimensions must never be resized to force a fit, so `run` must
+        // fall back to DentCraft's parametric tooth with a note.
+        let cols = 40;
+        let rings: &[(f64, f64)] = &[
+            (7.0, 0.0),
+            (4.5, 0.2),
+            (3.6, 0.3),
+            (3.2, 0.4),
+            (6.1, 1.5),
+            (9.0, 2.6),
+            (8.0, 3.6),
+            (7.0, 4.5),
+            (4.5, 4.8),
+            (2.0, 4.95),
+        ];
+        let mut positions = Vec::new();
+        for &(r, z) in rings {
+            for c in 0..cols {
+                let th = std::f64::consts::TAU * c as f64 / cols as f64;
+                positions.push(DVec3::new(r * th.cos(), r * th.sin(), z));
+            }
+        }
+        let top = positions.len() as u32;
+        positions.push(DVec3::new(0.0, 0.0, 5.0));
+        let v = |r: usize, c: usize| (r * cols + c % cols) as u32;
+        let mut triangles = Vec::new();
+        for c in 0..cols {
+            for r in 0..rings.len() - 1 {
+                triangles.push([v(r, c), v(r, c + 1), v(r + 1, c + 1)]);
+                triangles.push([v(r, c), v(r + 1, c + 1), v(r + 1, c)]);
+            }
+            triangles.push([v(rings.len() - 1, c), v(rings.len() - 1, c + 1), top]);
+        }
+        let oversized = dentcraft_mesh::TriMesh::new(positions, triangles);
+        std::fs::write(
+            dir.join("wide16.stl"),
+            dentcraft_io::write_stl_binary(&oversized),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("library.json"),
+            r#"{ "teeth": [
+                { "file": "wide16.stl", "serves": [16], "occlusal": [0, 0, 1],
+                  "facial": [0, 1, 0], "cervical": [0, 7.0, 0] }
+            ] }"#,
+        )
+        .unwrap();
+
+        let lib = LibrarySource::load(Some(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(lib.error, None);
+
+        // Confirm the library tooth itself loads and passes radial certification cleanly.
+        let tooth = t(16);
+        let (template, repair) = template_for(&lib, tooth, &ShapeParams::default()).unwrap();
+        assert_eq!(repair, RadialRepair::default());
+
+        let inner = synthetic_inner();
+        let inner_verts = inner.mesh.vertex_count();
+        let case = Case::new("test");
+        let key = Key {
+            tooth,
+            surface: Arc::clone(&inner),
+            anatomy: AnatomyDesign::default(),
+            forward: Some(DVec3::Y),
+            min_occlusal: 1.0,
+            min_wall: 0.6,
+        };
+        assert!(
+            fit(&key, &template, true).is_err(),
+            "rigid 1:1 fit must reject the oversized library tooth instead of scaling it"
+        );
+        let outcome = run(key, Stamp::of(&case, tooth), &lib).unwrap();
+        assert!(outcome.crown.mesh.is_closed());
+        assert!(outcome.crown.mesh.signed_volume() > 0.0);
+        assert!(
+            outcome.crown.mesh.vertex_count() > inner_verts + 5_000,
+            "expected parametric fallback rather than a resized library crown"
+        );
+        let note = outcome.note.expect("expected parametric fallback note");
+        assert!(
+            note.contains("16") && note.contains("parametric") && !note.contains("scaled"),
+            "unexpected fallback note: {note}"
+        );
+    }
+
+    #[test]
+    fn unrepairable_library_tooth_falls_back_to_parametric_with_a_note() {
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-anatomy-step-fallback-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Deeply inverted crown whose upper wall collapses far below the cervix: exceeds the
+        // radial repair budget so the anatomy step must fall back to parametric with a note.
+        let mut broken = dome_sized(3.5, 4.5, 7.0);
+        for r in 4..=8 {
+            for c in 0..40 {
+                broken.positions[r * 40 + c].z -= 9.0;
+            }
+        }
+        std::fs::write(
+            dir.join("broken13.stl"),
+            dentcraft_io::write_stl_binary(&broken),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("library.json"),
+            r#"{ "teeth": [
+                { "file": "broken13.stl", "serves": [13], "occlusal": [0, 0, 1],
+                  "facial": [0, 1, 0], "cervical": [0, 4.5, 0] }
+            ] }"#,
+        )
+        .unwrap();
+
+        let lib = LibrarySource::load(Some(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(lib.error, None);
+
+        let inner = synthetic_inner();
+        let inner_verts = inner.mesh.vertex_count();
+        let case = Case::new("test");
+        let tooth = t(13);
+        let key = Key {
+            tooth,
+            surface: Arc::clone(&inner),
+            anatomy: AnatomyDesign::default(),
+            forward: Some(DVec3::Y),
+            min_occlusal: 1.0,
+            min_wall: 0.6,
+        };
+        let outcome = run(key, Stamp::of(&case, tooth), &lib).unwrap();
+        assert!(outcome.crown.mesh.is_closed());
+        assert!(outcome.crown.mesh.signed_volume() > 0.0);
+        assert!(
+            outcome.crown.mesh.vertex_count() > inner_verts + 5_000,
+            "expected parametric crown mesh"
+        );
+        let note = outcome.note.expect("expected parametric fallback note");
+        assert!(
+            note.contains("13") && note.contains("parametric"),
+            "unexpected fallback note: {note}"
+        );
     }
 }

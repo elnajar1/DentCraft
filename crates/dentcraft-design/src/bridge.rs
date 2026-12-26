@@ -892,4 +892,143 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A valid `f64` bridge whose pontic–connector seam carries a sliver thinner than one `f32`
+    /// ULP on non-margin vertices folds under STL quantization; `export_mesh` (Simplify off) must
+    /// repair it while margins and intaglio stay within 0.002 mm.
+    #[test]
+    fn export_mesh_repairs_sub_f32_seam_sliver_on_non_margin_vertices() {
+        const LIMIT_MM: f64 = 0.002;
+        let rot = DQuat::from_axis_angle(DVec3::new(-0.55, 0.62, 0.56).normalize(), 0.61);
+        let offset = DVec3::new(-24.5, 29.3, 14.2); // ~40.7 mm from origin: 1 f32 ULP ~3.8e-6 mm
+
+        let (mut c14, mut inner14) = build_noisy_abutment(-8.5, 2.1);
+        let (mut c16, mut inner16) = build_noisy_abutment(8.5, 5.9);
+        let mut pontic = synthetic_pontic();
+        let mut conn_14_15 = synthetic_connector(-5.35, -3.2, 0.0, 3.7, 1.6, 1.2, 24);
+        let mut conn_15_16 = synthetic_connector(3.2, 5.35, 0.0, 3.7, 1.6, 1.2, 24);
+        rotate_crown(&mut c14, rot, offset);
+        rotate_crown(&mut c16, rot, offset);
+        rotate_mesh(&mut inner14.mesh, rot, offset);
+        rotate_mesh(&mut inner16.mesh, rot, offset);
+        rotate_mesh(&mut pontic, rot, offset);
+        rotate_mesh(&mut conn_14_15, rot, offset);
+        rotate_mesh(&mut conn_15_16, rot, offset);
+
+        let merged = merge_bridge(&[
+            BridgePart::Abutment(&c14),
+            BridgePart::Pontic(&pontic),
+            BridgePart::Abutment(&c16),
+            BridgePart::Connector(&conn_14_15),
+            BridgePart::Connector(&conn_15_16),
+        ])
+        .unwrap();
+        let margin_points: Vec<DVec3> = merged
+            .margin_vertices
+            .iter()
+            .map(|&v| merged.mesh.positions[v as usize])
+            .collect();
+        let on_margin: std::collections::HashSet<u32> =
+            merged.margin_vertices.iter().copied().collect();
+
+        // Split a seam triangle [a, b, c] by a vertex 1e-7 mm inside its edge ab (in its plane),
+        // so the sliver [a, b, p] is a valid f64 triangle far below f32 resolution. Take the
+        // first seam triangle off the margins whose sliver folds in f32, so that the raw f32
+        // quantization of the whole bridge cannot be certified.
+        let inv = rot.inverse();
+        let mut fixture = None;
+        for ti in 0..merged.mesh.triangle_count() {
+            let tri = merged.mesh.triangles[ti];
+            if tri.iter().any(|v| on_margin.contains(v)) {
+                continue;
+            }
+            let [pa, pb, pc] = merged.mesh.triangle(ti);
+            let local = inv * ((pa + pb + pc) / 3.0 - offset);
+            let at_seam = (3.3..3.95).contains(&local.x.abs())
+                && local.y.abs() < 1.7
+                && (local.z - 3.7).abs() < 1.3;
+            if !at_seam {
+                continue;
+            }
+            let normal = (pb - pa).cross(pc - pa).normalize();
+            let inward = normal.cross((pb - pa).normalize());
+            let p = pa.lerp(pb, 0.5) + inward * 1e-7;
+            let q = |v: DVec3| v.as_vec3().as_dvec3();
+            if (q(pb) - q(pa)).cross(q(p) - q(pa)).dot(normal) > 0.0 {
+                continue; // this sliver keeps its orientation in f32
+            }
+            let mut mesh = merged.mesh.clone();
+            let pi = mesh.positions.len() as u32;
+            mesh.positions.push(p);
+            let [a, b, c] = tri;
+            mesh.triangles[ti] = [a, b, pi];
+            mesh.triangles.push([b, c, pi]);
+            mesh.triangles.push([c, a, pi]);
+            if is_valid_solid(&mesh) && certify_for_stl(&mesh, &margin_points).is_none() {
+                fixture = Some(mesh);
+                break;
+            }
+        }
+        let mesh = fixture.expect("a seam triangle whose sub-f32 sliver folds under f32");
+        let sliver_triangles = mesh.triangle_count();
+        let sliver = MergedBridge {
+            mesh,
+            margin_vertices: merged.margin_vertices.clone(),
+            report: merged.report,
+        };
+
+        let export = sliver.export_mesh(None).unwrap();
+        assert!(
+            export.triangle_count() < sliver_triangles,
+            "the sliver was not collapsed"
+        );
+        let quantized = quantize_for_stl(&export);
+        assert!(is_valid_solid(&quantized));
+
+        let dir =
+            std::env::temp_dir().join(format!("dentcraft-bridge-sliver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sliver_unsimplified.stl");
+        dentcraft_io::save_mesh(&path, &export).unwrap();
+        let loaded = dentcraft_io::load_mesh(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.triangle_count(), export.triangle_count());
+        assert_eq!(loaded.connected_components().len(), 1);
+        assert!(loaded.is_closed());
+        assert_eq!(loaded.non_manifold_edge_count(), 0);
+        assert!(loaded.is_consistently_oriented());
+        assert!(loaded.signed_volume() > 0.0);
+        assert!(!loaded.has_self_intersections());
+
+        let bvh = Bvh::build(&loaded);
+        for (crown, inner) in [(&c14, &inner14), (&c16, &inner16)] {
+            let n = crown.margin_vertices.len();
+            for i in 0..n {
+                let a = crown.mesh.positions[crown.margin_vertices[i] as usize];
+                let b = crown.mesh.positions[crown.margin_vertices[(i + 1) % n] as usize];
+                for sample in [a, a.lerp(b, 0.5)] {
+                    let dist = bvh.closest_point(&loaded, sample).unwrap().distance;
+                    assert!(dist <= LIMIT_MM, "margin drifted by {dist:.6} mm");
+                }
+            }
+            for ti in 0..inner.mesh.triangle_count() {
+                let [a, b, c] = inner.mesh.triangle(ti);
+                for sample in [
+                    a,
+                    b,
+                    c,
+                    a.lerp(b, 0.5),
+                    b.lerp(c, 0.5),
+                    c.lerp(a, 0.5),
+                    (a + b + c) / 3.0,
+                ] {
+                    let dist = bvh.closest_point(&loaded, sample).unwrap().distance;
+                    assert!(
+                        dist <= LIMIT_MM,
+                        "intaglio triangle {ti} drifted by {dist:.6} mm"
+                    );
+                }
+            }
+        }
+    }
 }

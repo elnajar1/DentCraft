@@ -62,7 +62,7 @@ or pass `tooth_library` to `open_case`.
 | `cusp_height` | `0.3` – `2.0` | factor |
 | `wear` | `0.0` – `1.0` | factor |
 | `rotation_deg` | `-90.0` – `+90.0` | `deg` |
-| `material` | `zirconia`, `lithium_disilicate`, `pmma`, `wax` | preset |
+| `material` | `zirconia` (3Y), `zirconia_4y`, `zirconia_5y`, `lithium_disilicate`, `printed_resin`, `pmma`, `wax` | preset |
 
 ## Client configuration
 

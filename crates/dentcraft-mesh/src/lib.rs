@@ -11,6 +11,7 @@ mod fill;
 mod intersect;
 mod measure;
 mod path;
+mod proximity;
 mod region;
 mod repair;
 mod shapes;
@@ -24,6 +25,7 @@ pub use curvature::PrincipalCurvature;
 pub use decimate::{DecimateError, DecimateOptions, DecimateReport, decimate};
 pub use fill::{FillReport, fill_holes};
 pub use path::{SurfacePath, path_through, ridge_cost, shortest_path, smooth_polyline_on_surface};
+pub use proximity::MeshProximity;
 pub use region::{grow_region, inside_closed_path, region_triangles};
 pub use topology::EdgeMap;
 
