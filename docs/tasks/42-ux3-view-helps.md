@@ -1,0 +1,3 @@
+# UX3: the view shows the work
+
+Phase 3b slice 3 of the plan. On entering a design step, frame the working tooth in the viewport and make sure the opposite jaw does not cover it: hidden from the Margin to the Anatomy step, faded in Contacts, as the user left it in Export. It must never fight the user: once the user changes the camera or a scan's visibility in a step, keep their choice for that step, and restore the previous visibility when leaving. Saved visibility in the case and `--hide` / `--view` on the command line win over the automatic view. Code: `viewport.rs`, `objects_panel.rs`, `app.rs`. Tests: visibility per step, user override, restore on leave, command-line override.
