@@ -168,9 +168,14 @@ pub struct Viewport {
     pub preset: Option<ViewPreset>,
     /// Surface point under the pointer, in millimetres.
     pub hover: Option<DVec3>,
+    /// Pointer position over the viewport when not orbiting/dragging, for hover readouts.
+    pub hover_pixel: Option<Pos2>,
+    /// World ray under `hover_pixel` (`origin`, unit `dir`), in millimetres.
+    pub hover_ray: Option<(DVec3, DVec3)>,
     /// The scan surface under the pointer, with the object it belongs to.
     hit: Option<SurfaceHit>,
     last_pointer: Option<Pos2>,
+    last_ctrl: bool,
     gpu: bool,
 }
 
@@ -182,8 +187,11 @@ impl Viewport {
             camera,
             preset: Some(preset),
             hover: None,
+            hover_pixel: None,
+            hover_ray: None,
             hit: None,
             last_pointer: None,
+            last_ctrl: false,
             gpu,
         }
     }
@@ -191,6 +199,8 @@ impl Viewport {
     /// Forgets the surface point under the pointer, e.g. after the scans changed.
     pub fn clear_hover(&mut self) {
         self.hover = None;
+        self.hover_pixel = None;
+        self.hover_ray = None;
         self.hit = None;
     }
 
@@ -239,7 +249,8 @@ impl Viewport {
         let min = Vec2::new(rect.left(), rect.top());
         let size = Vec2::new(rect.width(), rect.height());
         let px = |p: Pos2| Vec2::new(p.x, p.y);
-        let additive = select_objects && ui.input(|i| i.modifiers.ctrl);
+        let ctrl = ui.input(|i| i.modifiers.ctrl);
+        let additive = select_objects && ctrl && !tools.uses_ctrl();
         let selecting = select_objects && (additive || !tools.picks_surface());
 
         // A primary drag that starts on a tool handle moves the handle instead of orbiting.
@@ -255,7 +266,15 @@ impl Viewport {
             let pixel = px(origin);
             let hit = tools::surface_hit(objects, &self.camera, pixel, min, size);
             let ray = Some(ray_at(&self.camera, pixel, min, size));
-            tools.drag_start(handle, &Pointer { pixel, hit, ray });
+            tools.drag_start(
+                handle,
+                &Pointer {
+                    pixel,
+                    hit,
+                    ray,
+                    ctrl,
+                },
+            );
         }
         let handle_drag = tools.dragging().is_some();
 
@@ -309,8 +328,12 @@ impl Viewport {
         } else {
             response.hover_pos().filter(|_| !orbiting)
         };
-        if pointer != self.last_pointer || moved || animating {
+        let hover_pos = (!handle_drag).then_some(pointer).flatten();
+        self.hover_pixel = hover_pos;
+        self.hover_ray = hover_pos.map(|p| ray_at(&self.camera, px(p), min, size));
+        if pointer != self.last_pointer || ctrl != self.last_ctrl || moved || animating {
             self.last_pointer = pointer;
+            self.last_ctrl = ctrl;
             self.hit =
                 pointer.and_then(|p| tools::surface_hit(objects, &self.camera, px(p), min, size));
             self.hover = self.hit.map(|h| h.point);
@@ -318,6 +341,7 @@ impl Viewport {
                 pixel: px(p),
                 hit: self.hit,
                 ray: Some(ray_at(&self.camera, px(p), min, size)),
+                ctrl,
             });
             match (&now, handle_drag) {
                 (Some(p), true) => tools.drag(p),
@@ -330,6 +354,7 @@ impl Viewport {
                 pixel: pointer.map_or(Vec2::ZERO, px),
                 hit: self.hit,
                 ray: None,
+                ctrl,
             });
         } else if !handle_drag
             && !selecting
@@ -339,7 +364,12 @@ impl Viewport {
             let pixel = px(p);
             let hit = tools::surface_hit(objects, &self.camera, pixel, min, size);
             let ray = Some(ray_at(&self.camera, pixel, min, size));
-            tools.click(&Pointer { pixel, hit, ray });
+            tools.click(&Pointer {
+                pixel,
+                hit,
+                ray,
+                ctrl,
+            });
         }
 
         let context = response.clicked_by(PointerButton::Secondary);
@@ -642,5 +672,164 @@ mod selection_tests {
             interaction(true, false, PointerButton::Secondary, true, false),
             (0, 0)
         );
+    }
+
+    struct CtrlHandleTool {
+        clicks: Rc<Cell<usize>>,
+        ctrl_clicks: Rc<Cell<usize>>,
+        drags: Rc<Cell<usize>>,
+        ctrl_drags: Rc<Cell<usize>>,
+        handle: DVec3,
+    }
+
+    impl crate::tools::Tool for CtrlHandleTool {
+        fn name(&self) -> &'static str {
+            "test ctrl tool"
+        }
+        fn uses_ctrl(&self) -> bool {
+            true
+        }
+        fn click(&mut self, pointer: &Pointer) {
+            self.clicks.set(self.clicks.get() + 1);
+            if pointer.ctrl {
+                self.ctrl_clicks.set(self.ctrl_clicks.get() + 1);
+            }
+        }
+        fn handles(&self) -> Vec<DVec3> {
+            vec![self.handle]
+        }
+        fn drag_start(&mut self, _handle: usize, pointer: &Pointer) {
+            self.drags.set(self.drags.get() + 1);
+            if pointer.ctrl {
+                self.ctrl_drags.set(self.ctrl_drags.get() + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_tool_receives_ctrl_click_and_ctrl_handle_drag_in_expert_mode() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let mut view = Viewport::new(false, ViewPreset::Occlusal);
+        let handle = view.camera.target.as_dvec3();
+        let start = rect.center();
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let clicks = Rc::new(Cell::new(0));
+        let ctrl_clicks = Rc::new(Cell::new(0));
+        let drags = Rc::new(Cell::new(0));
+        let ctrl_drags = Rc::new(Cell::new(0));
+        let mut tools = Tools::default();
+        tools.activate(Box::new(CtrlHandleTool {
+            clicks: clicks.clone(),
+            ctrl_clicks: ctrl_clicks.clone(),
+            drags: drags.clone(),
+            ctrl_drags: ctrl_drags.clone(),
+            handle,
+        }));
+
+        // Ctrl+click in expert mode goes to the tool with ctrl=true and does not select objects.
+        let mut selections = 0;
+        for events in [
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(start),
+            ],
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+        ] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let out = view.show(
+                        ui,
+                        rect,
+                        Scene {
+                            select_objects: true,
+                            objects: &[],
+                            bounds: None,
+                            options: RenderOptions::default(),
+                            parts: vec![],
+                            lines: vec![],
+                        },
+                        &mut tools,
+                    );
+                    selections += usize::from(out.selection.is_some());
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(ctrl_clicks.get(), 1);
+        assert_eq!(selections, 0);
+
+        // Ctrl+drag starting on a handle drags the handle (ctrl=true) instead of orbiting.
+        let end = start + egui::vec2(40.0, 0.0);
+        let mut interacted = false;
+        for events in [
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(start),
+            ],
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            vec![egui::Event::PointerMoved(end)],
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+        ] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let out = view.show(
+                        ui,
+                        rect,
+                        Scene {
+                            select_objects: true,
+                            objects: &[],
+                            bounds: None,
+                            options: RenderOptions::default(),
+                            parts: vec![],
+                            lines: vec![],
+                        },
+                        &mut tools,
+                    );
+                    interacted |= out.interacted;
+                    selections += usize::from(out.selection.is_some());
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert_eq!(drags.get(), 1);
+        assert_eq!(ctrl_drags.get(), 1);
+        assert!(!interacted, "Ctrl+drag on handle must not orbit the view");
+        assert_eq!(selections, 0);
     }
 }
