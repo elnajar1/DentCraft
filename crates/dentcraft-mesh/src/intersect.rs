@@ -153,13 +153,19 @@ fn mesh_triangles_intersect(mesh: &TriMesh, ti: u32, tj: u32) -> bool {
             let a_other = other_two(t1, v, &mesh.positions);
             let b_other = other_two(t2, v, &mesh.positions);
             let dir = n1.cross(n2);
-            if dir.length() < 1e-10 {
-                return coplanar_triangles_overlap_2d(p1, p2, n1, eps);
-            }
             let da1 = (a_other[0] - pv).dot(n2);
             let da2 = (a_other[1] - pv).dot(n2);
             let db1 = (b_other[0] - pv).dot(n1);
             let db2 = (b_other[1] - pv).dot(n1);
+            if let Some(n) = coplanar_normal(
+                dir,
+                da1.abs() <= eps && da2.abs() <= eps,
+                db1.abs() <= eps && db2.abs() <= eps,
+                n1,
+                n2,
+            ) {
+                return coplanar_triangles_overlap_2d(p1, p2, n, eps);
+            }
             // A real crossing needs both triangles to straddle: one alone passes beside the other.
             let t1_straddles = (da1 > eps && da2 < -eps) || (da1 < -eps && da2 > eps);
             let t2_straddles = (db1 > eps && db2 < -eps) || (db1 < -eps && db2 > eps);
@@ -276,8 +282,14 @@ fn disjoint_triangles_intersect(
         return false;
     }
     let dir = n1.cross(n2);
-    if dir.length() < 1e-10 {
-        return coplanar_triangles_overlap_2d(p1, p2, n1, eps);
+    if let Some(n) = coplanar_normal(
+        dir,
+        da.iter().all(|d| d.abs() <= eps),
+        db.iter().all(|d| d.abs() <= eps),
+        n1,
+        n2,
+    ) {
+        return coplanar_triangles_overlap_2d(p1, p2, n, eps);
     }
     // Non-coplanar triangles only cross if each strictly straddles the other's supporting plane.
     // Where a mesh passes through a face exactly along an edge, `push_edge_crossings` reports it.
@@ -290,6 +302,27 @@ fn disjoint_triangles_intersect(
     let (lo1, hi1) = plane_slice_interval(p1, da, d_unit);
     let (lo2, hi2) = plane_slice_interval(p2, db, d_unit);
     lo1.max(lo2) < hi1.min(hi2) - eps
+}
+
+/// The plane to compare two triangles in when they are coplanar, `None` when they are not. They
+/// count as coplanar when their normals agree (`dir = n1 × n2` vanishes) or when every vertex of
+/// one lies within `eps` of the other's plane (`t1_in_plane2` / `t2_in_plane1`): then neither
+/// straddles the other, yet they may overlap, as two nearly coincident faces do. The comparison
+/// uses the plane the other triangle lies in, which a sliver's own normal would not represent.
+fn coplanar_normal(
+    dir: DVec3,
+    t1_in_plane2: bool,
+    t2_in_plane1: bool,
+    n1: DVec3,
+    n2: DVec3,
+) -> Option<DVec3> {
+    if dir.length() < 1e-10 || t2_in_plane1 {
+        Some(n1)
+    } else if t1_in_plane2 {
+        Some(n2)
+    } else {
+        None
+    }
 }
 
 /// The interval along `d_unit` where triangle `p`, at signed distances `d` from a plane it
@@ -435,6 +468,82 @@ mod tests {
             vec![[0, 1, 2], [0, 3, 4]],
         );
         assert_eq!(piercing.self_intersecting_pairs(), vec![(0, 1)]);
+    }
+
+    /// Overlapping faces a hair (1e-8 mm) out of plane straddle nothing and have normals that
+    /// differ by more than the strict coplanar test allows: they still overlap. Covers disjoint
+    /// triangles, triangles sharing one vertex, a duplicated shell with its own indices, and a
+    /// tilted (non-axis) plane.
+    #[test]
+    fn nearly_coplanar_overlapping_faces_are_detected() {
+        let tilt = glam::DQuat::from_axis_angle(DVec3::new(0.4, -0.7, 0.6).normalize(), 0.9);
+        let nudge = 1e-8;
+        let disjoint = TriMesh::new(
+            [
+                DVec3::ZERO,
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(0.0, 2.0, 0.0),
+                DVec3::new(0.5, 0.5, nudge),
+                DVec3::new(2.5, 0.5, 0.0),
+                DVec3::new(0.5, 2.5, 0.0),
+            ]
+            .map(|p| tilt * p)
+            .to_vec(),
+            vec![[0, 1, 2], [3, 4, 5]],
+        );
+        assert_eq!(disjoint.self_intersecting_pairs(), vec![(0, 1)]);
+        assert!(triangles_intersect(
+            disjoint.triangle(0),
+            disjoint.triangle(1)
+        ));
+
+        let shared_vertex = TriMesh::new(
+            [
+                DVec3::ZERO,
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(0.0, 2.0, 0.0),
+                DVec3::new(2.0, 0.5, nudge),
+                DVec3::new(0.5, 2.0, 0.0),
+            ]
+            .map(|p| tilt * p)
+            .to_vec(),
+            vec![[0, 1, 2], [0, 3, 4]],
+        );
+        assert_eq!(shared_vertex.self_intersecting_pairs(), vec![(0, 1)]);
+
+        let mut shell = cube(2.0);
+        let copy = cube(2.0);
+        let base = shell.positions.len() as u32;
+        shell.positions.extend(
+            copy.positions
+                .iter()
+                .enumerate()
+                .map(|(i, p)| *p + DVec3::splat(nudge) * (i % 3) as f64),
+        );
+        shell
+            .triangles
+            .extend(copy.triangles.iter().map(|t| t.map(|v| v + base)));
+        let shell = TriMesh::new(
+            shell.positions.iter().map(|&p| tilt * p).collect(),
+            shell.triangles,
+        );
+        assert!(!shell.self_intersecting_pairs().is_empty());
+
+        // Side by side in the same plane, touching only along an edge: no overlap.
+        let touching = TriMesh::new(
+            [
+                DVec3::ZERO,
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(0.0, 2.0, nudge),
+                DVec3::new(2.0, 2.0, 0.0),
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(0.0, 2.0, 0.0),
+            ]
+            .map(|p| tilt * p)
+            .to_vec(),
+            vec![[0, 1, 2], [3, 5, 4]],
+        );
+        assert!(touching.self_intersecting_pairs().is_empty());
     }
 
     #[test]
