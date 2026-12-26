@@ -37,8 +37,8 @@ pub use contacts::{
 };
 pub use crown::contacts;
 pub use crown::{
-    Crown, CrownParams, CrownPlacement, CrownReport, auto_placement, build_crown,
-    original_size_placement,
+    Crown, CrownParams, CrownPlacement, CrownReport, MIN_LEDGE_OVERRIDE, auto_placement,
+    build_crown, original_size_placement,
 };
 pub use error::DesignError;
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};

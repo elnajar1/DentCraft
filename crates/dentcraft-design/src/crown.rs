@@ -29,6 +29,10 @@ pub struct CrownPlacement {
     pub scale: DVec3,
 }
 
+/// Smallest cervical ledge an override may ask for, in mm. A thinner material still caps the
+/// ledge below it (see [`CrownParams::with_capped_ledge`]).
+pub const MIN_LEDGE_OVERRIDE: f64 = 0.04;
+
 /// Material thicknesses in mm; all must be finite and positive. The cervical
 /// ledge must not exceed either full thickness.
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +58,26 @@ impl CrownParams {
             min_wall,
             ..Self::default()
         }
+    }
+
+    /// Parameters for a material's minima with the cervical ledge capped so the build accepts
+    /// them: `ledge` (an override, raised to [`MIN_LEDGE_OVERRIDE`]) or the default 0.08 mm,
+    /// limited to the thinner minimum and never below zero. Returns the parameters and, when
+    /// the cap reduced the ledge, the ledge that was asked for, so callers can say so.
+    ///
+    /// The app and the MCP server both build crowns through this, so a material thinner than
+    /// the ledge designs the same way in each.
+    pub fn with_capped_ledge(
+        min_occlusal: f64,
+        min_wall: f64,
+        ledge: Option<f64>,
+    ) -> (Self, Option<f64>) {
+        let mut params = Self::new(min_occlusal, min_wall);
+        let requested = ledge.map_or(params.margin_thickness, |t| t.max(MIN_LEDGE_OVERRIDE));
+        let cap = min_wall.min(min_occlusal).max(0.0);
+        params.margin_thickness = requested.min(cap);
+        let reduced = (params.margin_thickness < requested).then_some(requested);
+        (params, reduced)
     }
 
     /// Required clearance at an inner contact, with an outer surface normal.
@@ -1975,6 +1999,52 @@ mod tests {
         prepared_stump, prepared_tooth, synthetic::crown_template,
     };
     use glam::DQuat;
+
+    #[test]
+    fn capped_ledge_fits_a_material_thinner_than_the_default_ledge() {
+        let (params, reduced) = CrownParams::with_capped_ledge(0.05, 0.06, None);
+        assert_eq!(params.margin_thickness, 0.05);
+        assert_eq!(reduced, Some(0.08));
+        assert_eq!((params.min_occlusal, params.min_wall), (0.05, 0.06));
+
+        // An override is raised to the 0.04 mm floor, then capped at the thinner minimum.
+        let (params, reduced) = CrownParams::with_capped_ledge(0.5, 0.03, Some(0.01));
+        assert_eq!(params.margin_thickness, 0.03);
+        assert_eq!(reduced, Some(MIN_LEDGE_OVERRIDE));
+        let (params, reduced) = CrownParams::with_capped_ledge(1.0, 0.5, Some(0.01));
+        assert_eq!(params.margin_thickness, MIN_LEDGE_OVERRIDE);
+        assert_eq!(reduced, None);
+        let (params, reduced) = CrownParams::with_capped_ledge(1.0, 0.5, Some(0.2));
+        assert_eq!(params.margin_thickness, 0.2);
+        assert_eq!(reduced, None);
+    }
+
+    #[test]
+    fn capped_ledge_is_never_below_zero() {
+        for (occlusal, wall) in [(0.0, 0.5), (0.5, -0.2), (-1.0, -1.0)] {
+            for ledge in [None, Some(0.06)] {
+                let (params, reduced) = CrownParams::with_capped_ledge(occlusal, wall, ledge);
+                assert_eq!(params.margin_thickness, 0.0, "{occlusal} {wall} {ledge:?}");
+                assert!(reduced.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn capped_ledge_leaves_material_presets_unchanged() {
+        let default = CrownParams::default().margin_thickness;
+        for m in dentcraft_case::Material::presets() {
+            let (params, reduced) = CrownParams::with_capped_ledge(
+                m.min_occlusal_thickness,
+                m.min_wall_thickness,
+                None,
+            );
+            assert_eq!(params.margin_thickness, default, "{}", m.name);
+            assert_eq!(reduced, None, "{}", m.name);
+            assert_eq!(params.min_occlusal, m.min_occlusal_thickness);
+            assert_eq!(params.min_wall, m.min_wall_thickness);
+        }
+    }
 
     fn intaglio(die: &crate::PreparedStump, step: f64) -> InnerSurface {
         inner_surface(
