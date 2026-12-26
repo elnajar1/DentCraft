@@ -1429,6 +1429,9 @@ fn pontic_base_section(ui: &mut Ui, card: &PonticBaseCard, p: &Palette) -> Optio
                     );
                 }
             }
+            if card.facing_unsure {
+                facing_warning(ui, p);
+            }
             if !card.has_jaw_scan {
                 ui.label(
                     RichText::new("Load a jaw scan for this arch to shape the pontic base.")
@@ -2330,7 +2333,7 @@ mod tests {
     }
 
     #[test]
-    fn the_anatomy_card_warns_only_when_the_front_is_a_guess() {
+    fn the_crown_cards_warn_only_when_the_front_is_a_guess() {
         let mut case = Case::new("facing");
         let tooth = Fdi::new(33).unwrap();
         case.set_unit(tooth, dentcraft_case::RestorationKind::Crown);
@@ -2343,9 +2346,12 @@ mod tests {
             card.has_margin = true;
             card.has_axis = true;
             card.facing_unsure = unsure;
+            let mut pontic = crate::pontic_step::PonticStep::new(None).card(&case, &[], tooth, &[]);
+            pontic.facing_unsure = unsure;
             let ctx = egui::Context::default();
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 anatomy_section(ui, &card, [None; 3], &Palette::LIGHT);
+                pontic_base_section(ui, &pontic, &Palette::LIGHT);
             });
             output.textures_delta.clear();
             let text: String = output
@@ -2357,11 +2363,8 @@ mod tests {
                 })
                 .collect();
             assert!(text.contains(&tr!("anatomy-turn")), "{text}");
-            assert_eq!(
-                text.contains(&tr!("anatomy-facing-unsure")),
-                unsure,
-                "{text}"
-            );
+            let warnings = text.matches(&tr!("anatomy-facing-unsure")).count();
+            assert_eq!(warnings, if unsure { 2 } else { 0 }, "{text}");
         }
     }
 }
