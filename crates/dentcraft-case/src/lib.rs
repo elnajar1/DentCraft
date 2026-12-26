@@ -9,7 +9,7 @@ mod tooth;
 pub use case::{Case, CaseFileError, CaseIssue, Connector, RestorationKind, Scan, ScanRole, Unit};
 pub use design::{
     AnatomyDesign, ContactDesign, Design, InnerSurfaceOverrides, JawFrame, MarginControl,
-    PonticBaseDesign, PonticBaseKind, ToothDesign,
+    PonticBaseDesign, PonticBaseKind, ThicknessOverrides, ToothDesign,
 };
 pub use material::Material;
 pub use report::{

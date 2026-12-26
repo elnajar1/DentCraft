@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
-use crate::Fdi;
+use crate::{Fdi, Material};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Design {
@@ -62,6 +62,9 @@ pub struct ToothDesign {
     /// Pontic base style and gingiva clearance, for pontic units.
     #[serde(default, skip_serializing_if = "PonticBaseDesign::is_default")]
     pub pontic_base: PonticBaseDesign,
+    /// Minimum thicknesses raised above the material's for this tooth.
+    #[serde(default, skip_serializing_if = "ThicknessOverrides::is_empty")]
+    pub thickness: ThicknessOverrides,
 }
 
 /// Tissue-facing base style of a pontic restoration.
@@ -204,6 +207,36 @@ impl InnerSurfaceOverrides {
     }
 }
 
+/// Per-tooth minimum thicknesses in millimetres, which can only raise the material's. `None`
+/// keeps the material's minimum.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThicknessOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_occlusal: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wall: Option<f64>,
+}
+
+impl ThicknessOverrides {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The occlusal and wall minimums the tooth is built to: an override counts only where it
+    /// is finite and above the material's, so a hand-edited file never thins a crown.
+    pub fn resolve(&self, material: &Material) -> (f64, f64) {
+        let raise = |value: Option<f64>, minimum: f64| {
+            value
+                .filter(|v| v.is_finite())
+                .map_or(minimum, |v| v.max(minimum))
+        };
+        (
+            raise(self.min_occlusal, material.min_occlusal_thickness),
+            raise(self.min_wall, material.min_wall_thickness),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +360,28 @@ mod tests {
                 clearance: 0.0,
             }
         );
+    }
+
+    #[test]
+    fn thickness_overrides_round_trip_and_never_lower_the_material() {
+        let tooth = ToothDesign::default();
+        assert!(!serde_json::to_string(&tooth).unwrap().contains("thickness"));
+        let raised = ToothDesign {
+            thickness: ThicknessOverrides {
+                min_occlusal: Some(1.4),
+                min_wall: None,
+            },
+            ..ToothDesign::default()
+        };
+        let text = serde_json::to_string(&raised).unwrap();
+        assert_eq!(serde_json::from_str::<ToothDesign>(&text).unwrap(), raised);
+
+        let zirconia = Material::zirconia(); // 0.7 mm occlusal, 0.5 mm wall
+        assert_eq!(raised.thickness.resolve(&zirconia), (1.4, 0.5));
+        let below = ThicknessOverrides {
+            min_occlusal: Some(0.3),
+            min_wall: Some(f64::NAN),
+        };
+        assert_eq!(below.resolve(&zirconia), (0.7, 0.5));
     }
 }
