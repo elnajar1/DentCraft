@@ -6,9 +6,10 @@
 //! `batch-manifest.json` with per-case and per-unit status, reasons, timings and output files.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -190,6 +191,7 @@ pub fn run_batch(dir: &Path, options: &BatchOptions) -> Result<(BatchManifest, P
         .out
         .clone()
         .unwrap_or_else(|| dir.join(DEFAULT_OUT_DIR_NAME));
+    validate_output_dir(dir, &out_dir)?;
     std::fs::create_dir_all(&out_dir).map_err(|e| {
         format!(
             "failed to create output directory '{}': {e}",
@@ -203,6 +205,9 @@ pub fn run_batch(dir: &Path, options: &BatchOptions) -> Result<(BatchManifest, P
     };
 
     let case_dirs = discover_case_dirs(dir, &out_dir)?;
+    if !same_as_input {
+        prune_stale_case_outputs(&out_dir, &case_dirs)?;
+    }
     let batch_start = Instant::now();
     let cases = run_cases_parallel(&case_dirs, &out_dir, same_as_input, options)?;
     let elapsed_ms = elapsed_millis(batch_start);
@@ -280,26 +285,167 @@ fn discover_case_dirs(dir: &Path, out_dir: &Path) -> Result<Vec<PathBuf>, String
     Ok(dirs.into_iter().map(|(_, p)| p).collect())
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir)
+                ) {
+                    out.push(comp.as_os_str());
+                } else {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_path_for_comparison(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let clean = normalize_lexical(&abs);
+    if let Ok(canon) = std::fs::canonicalize(&clean) {
+        return canon;
+    }
+    let mut missing: Vec<OsString> = Vec::new();
+    let mut cursor = clean.as_path();
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for part in missing.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        cursor = parent;
+    }
+    clean
+}
+
+fn is_empty_dir(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false)
+}
+
+fn validate_output_dir(dir: &Path, out_dir: &Path) -> Result<(), String> {
+    let canon_dir = resolve_path_for_comparison(dir);
+    let resolved_out = resolve_path_for_comparison(out_dir);
+    if resolved_out == canon_dir {
+        return Ok(());
+    }
+    let Ok(rel) = resolved_out.strip_prefix(&canon_dir) else {
+        return Ok(());
+    };
+    let Some(Component::Normal(top_name)) = rel.components().next() else {
+        return Ok(());
+    };
+    if top_name.to_string_lossy().starts_with('.') || top_name == DEFAULT_OUT_DIR_NAME {
+        return Ok(());
+    }
+    let top_entry = canon_dir.join(top_name);
+    let meta = match std::fs::symlink_metadata(&top_entry) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!("failed to inspect '{}': {e}", top_entry.display()));
+        }
+    };
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "output directory '{}' conflicts with existing non-directory '{}'",
+            out_dir.display(),
+            top_entry.display()
+        ));
+    }
+    if has_case_file(&top_entry) {
+        return Err(format!(
+            "output directory '{}' cannot be inside case folder '{}'",
+            out_dir.display(),
+            top_entry.display()
+        ));
+    }
+    if is_empty_dir(&top_entry) || contains_batch_output_artifact(&top_entry) {
+        return Ok(());
+    }
+    Err(format!(
+        "output directory '{}' cannot be inside existing folder '{}' inside '{}'",
+        out_dir.display(),
+        top_entry.display(),
+        dir.display()
+    ))
+}
+
+fn prune_stale_case_outputs(out_dir: &Path, case_dirs: &[PathBuf]) -> Result<(), String> {
+    let active_ids: BTreeSet<String> = case_dirs.iter().map(|p| folder_id(p)).collect();
+    let entries = std::fs::read_dir(out_dir).map_err(|e| {
+        format!(
+            "failed to read output directory '{}': {e}",
+            out_dir.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "failed to read entry in output directory '{}': {e}",
+                out_dir.display()
+            )
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if active_ids.contains(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_batch_owned_out_dir(&path, &meta) {
+            std::fs::remove_dir_all(&path).map_err(|e| {
+                format!(
+                    "failed to remove stale output directory '{}': {e}",
+                    path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn is_output_dir_entry(entry_path: &Path, out_dir: &Path, canonical_out: Option<&Path>) -> bool {
     if entry_path
         .file_name()
         .is_some_and(|name| name == DEFAULT_OUT_DIR_NAME)
-        || entry_path.join(MANIFEST_FILE_NAME).is_file()
     {
         return true;
     }
-    let has_case = has_case_file(entry_path);
-    if let (Some(canon_out), Ok(canon_entry)) = (canonical_out, std::fs::canonicalize(entry_path)) {
-        if canon_entry == canon_out {
-            return true;
-        }
-        if canon_out.starts_with(&canon_entry) && !has_case {
-            return true;
-        }
-    } else if entry_path == out_dir {
+    if has_case_file(entry_path) {
+        return false;
+    }
+    if entry_path.join(MANIFEST_FILE_NAME).is_file() {
         return true;
     }
-    !has_case && contains_batch_manifest(entry_path)
+    if let (Some(canon_out), Ok(canon_entry)) = (canonical_out, std::fs::canonicalize(entry_path)) {
+        if canon_entry == canon_out || canon_out.starts_with(&canon_entry) {
+            return true;
+        }
+    } else if entry_path == out_dir || out_dir.starts_with(entry_path) {
+        return true;
+    }
+    contains_batch_output_artifact(entry_path)
 }
 
 fn has_case_file(dir: &Path) -> bool {
@@ -323,7 +469,7 @@ fn has_case_file(dir: &Path) -> bool {
     false
 }
 
-fn contains_batch_manifest(dir: &Path) -> bool {
+fn contains_batch_output_artifact(dir: &Path) -> bool {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&current) else {
@@ -333,7 +479,12 @@ fn contains_batch_manifest(dir: &Path) -> bool {
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            if ft.is_file() && entry.file_name().to_str() == Some(MANIFEST_FILE_NAME) {
+            if ft.is_file()
+                && matches!(
+                    entry.file_name().to_str(),
+                    Some(MANIFEST_FILE_NAME | CASE_OUT_MARKER_NAME)
+                )
+            {
                 return true;
             }
             if ft.is_dir() {
@@ -444,11 +595,23 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
+#[cfg(test)]
 fn guard_case_work(case_dir: &Path, work: impl FnOnce() -> CaseReport) -> CaseReport {
+    guard_case_work_with_cleanup(case_dir, None, work)
+}
+
+fn guard_case_work_with_cleanup(
+    case_dir: &Path,
+    case_out_dir: Option<&Path>,
+    work: impl FnOnce() -> CaseReport,
+) -> CaseReport {
     let start = Instant::now();
     match catch_unwind(AssertUnwindSafe(work)) {
         Ok(report) => report,
         Err(payload) => {
+            if let Some(out_dir) = case_out_dir {
+                let _ = clear_batch_case_out_dir(out_dir);
+            }
             let id = folder_id(case_dir);
             CaseReport {
                 id: id.clone(),
@@ -474,7 +637,9 @@ fn process_case_guarded(
     same_as_input: bool,
     options: &BatchOptions,
 ) -> CaseReport {
-    guard_case_work(case_dir, || {
+    let id = folder_id(case_dir);
+    let case_out_dir = case_output_dir(case_dir, out_dir, same_as_input, &id);
+    guard_case_work_with_cleanup(case_dir, Some(&case_out_dir), || {
         process_case(case_dir, out_dir, same_as_input, options)
     })
 }
@@ -549,8 +714,14 @@ fn ensure_batch_case_out_dir(case_out_dir: &Path) -> Result<(), String> {
         )
     })?;
     let marker = case_out_dir.join(CASE_OUT_MARKER_NAME);
-    std::fs::write(&marker, "dentcraft-batch-output\n")
-        .map_err(|e| format!("failed to write batch marker '{}': {e}", marker.display()))
+    if let Err(e) = std::fs::write(&marker, "dentcraft-batch-output\n") {
+        let _ = std::fs::remove_dir(case_out_dir);
+        return Err(format!(
+            "failed to write batch marker '{}': {e}",
+            marker.display()
+        ));
+    }
+    Ok(())
 }
 
 fn process_case(
@@ -690,6 +861,9 @@ fn process_case(
         .iter()
         .flat_map(|u| u.output_files.iter().cloned())
         .collect();
+    if output_files.is_empty() {
+        let _ = clear_batch_case_out_dir(&case_out_dir);
+    }
     let (status, reason) = rollup_case_status(&unit_reports, &case_info.validation_issues);
 
     CaseReport {
@@ -2238,6 +2412,209 @@ mod tests {
         assert!(manifest.cases.is_empty());
         assert_eq!(manifest.summary.total_cases, 0);
         assert!(manifest_path.is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_rejects_out_dir_inside_case_or_non_batch_subfolder() {
+        let root = temp_dir("reject-nested-out-in-case");
+        let input = root.join("cases");
+        let case_dir = input.join("01-good");
+        write_good_saved_margin_case(&case_dir, "Good Prep", 36);
+
+        let broken_dir = input.join("02-empty");
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        std::fs::write(broken_dir.join("notes.txt"), "incomplete case").unwrap();
+
+        // 1. Pointing --out directly at an existing case folder must fail without writing a manifest.
+        let err = run_batch(&input, &test_options(Some(case_dir.clone()), 1, None)).unwrap_err();
+        assert!(err.contains("case folder"), "unexpected error: {err}");
+        assert!(!case_dir.join(MANIFEST_FILE_NAME).exists());
+
+        // 2. Nesting --out inside an existing case folder must fail before creating any subdirectory.
+        let nested_in_case = case_dir.join("nested").join("out");
+        let err =
+            run_batch(&input, &test_options(Some(nested_in_case.clone()), 1, None)).unwrap_err();
+        assert!(err.contains("case folder"), "unexpected error: {err}");
+        assert!(!case_dir.join("nested").exists());
+
+        // 3. Nesting --out inside a pre-existing non-empty non-batch folder must also fail rather
+        //    than silently hiding that folder from case discovery.
+        let nested_in_broken = broken_dir.join("out");
+        let err = run_batch(
+            &input,
+            &test_options(Some(nested_in_broken.clone()), 1, None),
+        )
+        .unwrap_err();
+        assert!(err.contains("existing folder"), "unexpected error: {err}");
+        assert!(!nested_in_broken.exists());
+
+        // 4. Multiple nested runs under a dedicated output subtree succeed, and the subtree stays
+        //    skipped even if batch-manifest.json is later deleted while .dentcraft-batch-out remains.
+        let run1 = input.join("results").join("run1");
+        let run2 = input.join("results").join("run2");
+        let (m1, _) = run_batch(&input, &test_options(Some(run1.clone()), 1, None)).unwrap();
+        assert_eq!(m1.cases.len(), 2);
+        assert_eq!(m1.summary.ready_cases, 1);
+        assert_eq!(m1.summary.failed_cases, 1);
+
+        let (m2, _) = run_batch(&input, &test_options(Some(run2.clone()), 1, None)).unwrap();
+        assert_eq!(m2.cases.len(), 2);
+        assert_eq!(m2.summary.ready_cases, 1);
+        assert_eq!(m2.summary.failed_cases, 1);
+
+        std::fs::remove_file(run1.join(MANIFEST_FILE_NAME)).unwrap();
+        std::fs::remove_file(run2.join(MANIFEST_FILE_NAME)).unwrap();
+        let elsewhere = root.join("elsewhere");
+        let discovered = discover_case_dirs(&input, &elsewhere).unwrap();
+        assert_eq!(discovered, vec![case_dir, broken_dir]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_worker_panic_clears_partial_exported_crowns() {
+        let root = temp_dir("panic-clears-crowns");
+        let case_dir = root.join("case-panic");
+        let case_out_dir = root.join("out").join("case-panic");
+        let partial_stl = case_out_dir.join("Case_35_crown.stl");
+
+        let report = guard_case_work_with_cleanup(&case_dir, Some(&case_out_dir), || {
+            ensure_batch_case_out_dir(&case_out_dir).unwrap();
+            std::fs::write(&partial_stl, b"partial-crown").unwrap();
+            panic!("synthetic mid-case panic after unit 35");
+        });
+        assert_eq!(report.status, BatchStatus::Failed);
+        assert!(report.output_files.is_empty());
+        assert!(
+            report
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("synthetic mid-case panic"),
+            "{:?}",
+            report.reason
+        );
+        assert!(
+            !partial_stl.exists() && !case_out_dir.exists(),
+            "partial exported crown must be cleared after panic"
+        );
+
+        // Safety guard: a foreign directory without the batch marker is never removed on panic.
+        let foreign_dir = root.join("out").join("foreign-case");
+        std::fs::create_dir_all(&foreign_dir).unwrap();
+        let foreign_stl = foreign_dir.join("keep.stl");
+        std::fs::write(&foreign_stl, b"hand-made").unwrap();
+        let foreign_report = guard_case_work_with_cleanup(&case_dir, Some(&foreign_dir), || {
+            panic!("panic against foreign output dir");
+        });
+        assert_eq!(foreign_report.status, BatchStatus::Failed);
+        assert_eq!(std::fs::read(&foreign_stl).unwrap(), b"hand-made");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_rerun_prunes_stale_removed_case_and_failed_unit_crowns() {
+        let root = temp_dir("rerun-prunes-stale");
+
+        // 1. Multi-unit case: run 1 exports both 35 and 36; run 2 breaks unit 36 (pontic)
+        //    so only unit 35's fresh crown remains and unit 36's stale STL is gone.
+        let dual_input = root.join("dual-cases");
+        let dual_out = root.join("dual-out");
+        let dual_dir = dual_input.join("dual-35-36");
+        std::fs::create_dir_all(&dual_dir).unwrap();
+
+        let die_35 = prepared_tooth(&ToothParams::default()).unwrap();
+        let mut die_36 = prepared_tooth(&ToothParams::default()).unwrap();
+        for p in &mut die_36.mesh.positions {
+            *p += DVec3::new(14.0, 0.0, 0.0);
+        }
+        let mut combined = die_35.mesh.clone();
+        combined.merge(&die_36.mesh);
+        save_mesh(&dual_dir.join("lower.stl"), &combined).unwrap();
+
+        let mut dual_case = Case::new("Dual Rerun");
+        dual_case.set_unit(Fdi::new(35).unwrap(), RestorationKind::Crown);
+        dual_case.set_unit(Fdi::new(36).unwrap(), RestorationKind::Crown);
+        dual_case.scans.push(Scan {
+            role: ScanRole::Lower,
+            file: PathBuf::from("lower.stl"),
+        });
+        dual_case.design.jaw_frame = Some(JawFrame {
+            origin: [0.0, 0.0, 0.0],
+            occlusal: [0.0, 0.0, 1.0],
+            forward: [0.0, 1.0, 0.0],
+            upper: Some(false),
+        });
+        dual_case.save(&dual_dir.join("case.dentcraft")).unwrap();
+        std::fs::write(
+            dual_dir.join(SEEDS_FILE_NAME),
+            "35@0.0,0.0,12.0\n36@14.0,0.0,12.0\n",
+        )
+        .unwrap();
+
+        let (r1, _) =
+            run_batch(&dual_input, &test_options(Some(dual_out.clone()), 1, None)).unwrap();
+        assert_eq!(r1.cases[0].status, BatchStatus::Ready);
+        assert_eq!(r1.cases[0].output_files.len(), 2);
+        let stl_36 = PathBuf::from(
+            &r1.cases[0]
+                .units
+                .iter()
+                .find(|u| u.tooth == 36)
+                .unwrap()
+                .output_files[0],
+        );
+        assert!(stl_36.is_file());
+
+        // Break unit 36 on re-run by changing it to unsupported pontic.
+        dual_case.set_unit(Fdi::new(36).unwrap(), RestorationKind::Pontic);
+        dual_case.save(&dual_dir.join("case.dentcraft")).unwrap();
+
+        let (r2, _) =
+            run_batch(&dual_input, &test_options(Some(dual_out.clone()), 1, None)).unwrap();
+        assert_eq!(r2.cases[0].status, BatchStatus::Failed);
+        assert_eq!(r2.cases[0].output_files.len(), 1);
+        assert!(
+            !stl_36.exists(),
+            "stale unit 36 crown survived failed unit re-run: {}",
+            stl_36.display()
+        );
+        let remaining_stls = collect_stl_files(&dual_out.join("dual-35-36"));
+        assert_eq!(remaining_stls.len(), 1);
+        assert_eq!(
+            remaining_stls[0],
+            PathBuf::from(&r2.cases[0].output_files[0])
+        );
+
+        // 2. Removed case folder on re-run into the same --out prunes that case's batch-owned
+        //    output folder without touching unrelated user directories inside --out.
+        let input = root.join("cases");
+        let out = root.join("out");
+        write_good_saved_margin_case(&input.join("caseA"), "Case A", 36);
+        write_good_saved_margin_case(&input.join("caseB"), "Case B", 36);
+
+        let (first, _) = run_batch(&input, &test_options(Some(out.clone()), 2, None)).unwrap();
+        assert_eq!(first.summary.ready_cases, 2);
+        let stale_case_a_dir = out.join("caseA");
+        assert!(!collect_stl_files(&stale_case_a_dir).is_empty());
+
+        let foreign_notes_dir = out.join("keep-notes");
+        std::fs::create_dir_all(&foreign_notes_dir).unwrap();
+        let foreign_note = foreign_notes_dir.join("readme.txt");
+        std::fs::write(&foreign_note, b"keep").unwrap();
+
+        std::fs::remove_dir_all(input.join("caseA")).unwrap();
+        let (second, _) = run_batch(&input, &test_options(Some(out.clone()), 2, None)).unwrap();
+        assert_eq!(second.cases.len(), 1);
+        assert_eq!(second.cases[0].id, "caseB");
+        assert!(
+            !stale_case_a_dir.exists(),
+            "stale batch output for removed caseA must be pruned"
+        );
+        assert_eq!(std::fs::read(&foreign_note).unwrap(), b"keep");
 
         let _ = std::fs::remove_dir_all(&root);
     }
