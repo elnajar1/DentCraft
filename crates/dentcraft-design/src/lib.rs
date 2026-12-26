@@ -1,11 +1,14 @@
-//! Insertion axes, undercut maps and crown intaglio surfaces. Geometry uses `f64`,
-//! distances are millimetres, and angles in the public API are degrees.
+//! Insertion axes, undercut maps, crown intaglio surfaces, pontic bases and bridge connector checks.
+//! Geometry uses `f64`, distances are millimetres, and angles in the public API are degrees.
 
 pub mod axis;
+pub mod connector;
 pub mod crown;
 pub mod error;
 pub mod inner;
+pub mod pontic;
 pub mod synthetic;
+pub mod thickness;
 
 mod geometry;
 mod margin_overhang;
@@ -21,10 +24,17 @@ pub use axis::{
     best_insertion_axis_with_margin, best_insertion_axis_with_margin_and_params,
     best_insertion_axis_with_params, undercut_map, undercut_map_with_params,
 };
+pub use connector::{
+    CONNECTOR_MARGINAL_FACTOR, ConnectorCheck, ConnectorMeasureParams, ConnectorMeasurement,
+    ConnectorSlice, ConnectorStatus, check_connector_area, check_connector_area_with_params,
+    check_units_connector_area, check_units_connector_area_with_params, classify_connector_area,
+    measure_connector_area, measure_connector_area_with_params, measure_units_connector_area,
+    measure_units_connector_area_with_params, meshes_touch,
+};
 pub use contacts::{
     AdaptMode, AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, CuttingDisc, DiscTrimReport,
     ExclusionSphere, adapt_to_neighbours, adapt_to_neighbours_with_exclusions, exclusion_mask,
-    signed_distance_map, trim_with_disc,
+    signed_distance_at, signed_distance_map, trim_with_disc,
 };
 pub use crown::contacts;
 pub use crown::{
@@ -33,7 +43,15 @@ pub use crown::{
 };
 pub use error::DesignError;
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
+pub use pontic::{
+    PONTIC_CLEARANCE_MAX_MM, PONTIC_CLEARANCE_MIN_MM, PonticBase, PonticBaseParams,
+    PonticBaseReport, PonticBaseType, SANITARY_GAP_MM, pontic_base, pontic_base_profile_relief,
+};
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
+pub use thickness::{
+    CrownThicknessQuery, THICKNESS_TOLERANCE_MM, ThicknessMeasurement, ThicknessSample,
+    crown_thickness_map, signed_wall_thickness_at, wall_thickness_map,
+};
 
 pub mod margin;
 pub mod orient;

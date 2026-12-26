@@ -14,32 +14,9 @@ use eframe::egui;
 /// Largest distance simplification may move the crown's surface, in millimetres.
 pub const MAX_ERROR_MM: f64 = 0.002;
 
-/// A case name made safe for a file name: letters and digits (any script), `-` and `_` stay;
-/// runs of anything else become one `_`. An empty result becomes "case".
-pub fn sanitize(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
-        if c.is_alphanumeric() || c == '-' || c == '_' {
-            out.push(c);
-        } else if !out.ends_with('_') {
-            out.push('_');
-        }
-    }
-    let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        "case".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// `<case name>_<FDI>_<kind>.stl`, e.g. "Smith_J_36_crown.stl".
 pub fn file_name(case_name: &str, tooth: Fdi, kind: RestorationKind) -> String {
-    format!(
-        "{}_{tooth}_{}.stl",
-        sanitize(case_name),
-        kind.label().to_lowercase()
-    )
+    dentcraft_case::unit_export_file_name(case_name, tooth, kind)
 }
 
 /// One unit of the case in the export list.
@@ -138,7 +115,7 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
 
 enum Message {
     Progress(String),
-    Done(Fdi, Result<Written, String>),
+    Done(Fdi, Result<(Written, Arc<Crown>), String>),
     /// The worker stopped early; these teeth get the error unless they already have a result.
     Crashed(Vec<Fdi>, String),
     Finished,
@@ -192,7 +169,7 @@ pub struct ExportStep {
     pub simplify: bool,
     rx: Option<Receiver<Message>>,
     progress: Option<String>,
-    results: BTreeMap<Fdi, Result<Written, String>>,
+    results: BTreeMap<Fdi, Result<(Written, Arc<Crown>), String>>,
     summary: Option<Summary>,
     /// Where the running export writes.
     dir: Option<PathBuf>,
@@ -260,7 +237,8 @@ impl ExportStep {
                     n + 1
                 )));
                 poke();
-                let _ = tx.send(Message::Done(tooth, write_crown(&crown, &path, simplify)));
+                let result = write_crown(&crown, &path, simplify).map(|w| (w, crown));
+                let _ = tx.send(Message::Done(tooth, result));
             }
         };
         crate::crash::spawn_worker("export", work, move |result| {
@@ -299,7 +277,7 @@ impl ExportStep {
             self.summary = Some(Summary {
                 dir: self.dir.take().unwrap_or_default(),
                 files: written.clone().count(),
-                bytes: written.map(|w| w.bytes).sum(),
+                bytes: written.map(|(w, _)| w.bytes).sum(),
                 failed: self.results.values().filter(|r| r.is_err()).count(),
             });
             for (tooth, result) in &self.results {
@@ -314,6 +292,15 @@ impl ExportStep {
     /// The last export's summary, once it has finished.
     pub fn summary(&self) -> Option<&Summary> {
         self.summary.as_ref()
+    }
+
+    /// The last successfully written STL of `tooth`, only when it came from `crown`.
+    pub fn written_for(&self, tooth: Fdi, crown: &Arc<Crown>) -> Option<&Written> {
+        self.results
+            .get(&tooth)
+            .and_then(|r| r.as_ref().ok())
+            .filter(|(_, exported)| Arc::ptr_eq(exported, crown))
+            .map(|(w, _)| w)
     }
 
     /// The card for `items`; `anatomy_step(tooth)` is the Anatomy step's index for the tooth.
@@ -334,7 +321,7 @@ impl ExportStep {
                         .map(|c| (c.mesh.triangle_count(), c.report.min_thickness)),
                     result: self.results.get(&i.tooth).map(|r| {
                         r.as_ref()
-                            .map(|w| (w.triangles, w.bytes))
+                            .map(|(w, _)| (w.triangles, w.bytes))
                             .map_err(Clone::clone)
                     }),
                     anatomy_step: anatomy_step(i.tooth),
@@ -351,6 +338,7 @@ impl ExportStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dentcraft_case::sanitize_case_filename as sanitize;
     use dentcraft_design::synthetic::crown_template;
     use dentcraft_design::{
         CrownParams, InnerSurfaceParams, StumpParams, auto_placement, build_crown, inner_surface,

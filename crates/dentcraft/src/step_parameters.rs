@@ -17,6 +17,7 @@ pub fn label(step: StepId) -> Option<&'static str> {
     match step {
         StepId::InnerSurface => Some("inner-surface settings"),
         StepId::Anatomy => Some("anatomy shape (keeping each tooth's placement)"),
+        StepId::PonticBase => Some("pontic base settings"),
         StepId::Occlusion => Some("contact targets"),
         _ => None,
     }
@@ -75,7 +76,7 @@ pub fn apply(
         let target = case.design.teeth.entry(tooth).or_default();
         let previous = target.clone();
         match step {
-            StepId::InnerSurface => target.inner_surface = source.inner_surface,
+            StepId::InnerSurface => target.inner_surface.clone_from(&source.inner_surface),
             StepId::Anatomy => {
                 let rotation = target.anatomy.rotation_deg;
                 let offset = target.anatomy.offset;
@@ -83,6 +84,7 @@ pub fn apply(
                 target.anatomy.rotation_deg = rotation;
                 target.anatomy.offset = offset;
             }
+            StepId::PonticBase => target.pontic_base = source.pontic_base,
             StepId::Occlusion => {
                 let exclusions = target.contacts.exclusions.clone();
                 let disc = target.contacts.disc;
@@ -252,5 +254,39 @@ mod tests {
             apply(&mut case, &mut history, &session, Some(last), None),
             None
         );
+    }
+
+    #[test]
+    fn pontic_base_settings_copy_across_pontics_with_one_undo() {
+        let mut case = Case::new("bridge");
+        let a = Fdi::new(14).unwrap();
+        let p1 = Fdi::new(15).unwrap();
+        let p2 = Fdi::new(16).unwrap();
+        let b = Fdi::new(17).unwrap();
+        case.set_unit(a, RestorationKind::Crown);
+        case.set_unit(p1, RestorationKind::Pontic);
+        case.set_unit(p2, RestorationKind::Pontic);
+        case.set_unit(b, RestorationKind::Crown);
+        let mut session = Session::for_case(&case);
+        while session.current().unwrap().id != StepId::PonticBase {
+            session.complete().unwrap();
+        }
+        case.design.teeth.entry(p1).or_default().pontic_base = dentcraft_case::PonticBaseDesign {
+            kind: dentcraft_case::PonticBaseKind::Ovate,
+            clearance: -0.15,
+        };
+        let before = case.design.clone();
+        let mut history = History::default();
+        assert_eq!(
+            apply(&mut case, &mut history, &session, Some(p1), None),
+            Some(p2)
+        );
+        assert_eq!(
+            case.design.teeth[&p2].pontic_base,
+            case.design.teeth[&p1].pontic_base
+        );
+        assert!(!case.design.teeth.contains_key(&a));
+        history.undo(&mut case.design).unwrap();
+        assert_eq!(case.design, before);
     }
 }

@@ -168,6 +168,10 @@ pub struct Viewport {
     pub preset: Option<ViewPreset>,
     /// Surface point under the pointer, in millimetres.
     pub hover: Option<DVec3>,
+    /// Pointer position over the viewport when not orbiting/dragging, for hover readouts.
+    pub hover_pixel: Option<Pos2>,
+    /// World ray under `hover_pixel` (`origin`, unit `dir`), in millimetres.
+    pub hover_ray: Option<(DVec3, DVec3)>,
     /// The scan surface under the pointer, with the object it belongs to.
     hit: Option<SurfaceHit>,
     last_pointer: Option<Pos2>,
@@ -182,6 +186,8 @@ impl Viewport {
             camera,
             preset: Some(preset),
             hover: None,
+            hover_pixel: None,
+            hover_ray: None,
             hit: None,
             last_pointer: None,
             gpu,
@@ -191,6 +197,8 @@ impl Viewport {
     /// Forgets the surface point under the pointer, e.g. after the scans changed.
     pub fn clear_hover(&mut self) {
         self.hover = None;
+        self.hover_pixel = None;
+        self.hover_ray = None;
         self.hit = None;
     }
 
@@ -314,6 +322,9 @@ impl Viewport {
         } else {
             response.hover_pos().filter(|_| !orbiting)
         };
+        let hover_pos = (!tool_drag).then_some(pointer).flatten();
+        self.hover_pixel = hover_pos;
+        self.hover_ray = hover_pos.map(|p| ray_at(&self.camera, px(p), min, size));
         if pointer != self.last_pointer || moved || animating {
             self.last_pointer = pointer;
             self.hit =

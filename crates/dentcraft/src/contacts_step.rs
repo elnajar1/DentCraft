@@ -1005,6 +1005,7 @@ fn circle_points(center: DVec3, normal: DVec3, radius: f64, segments: usize) -> 
 /// paint brush (`G6c`) and draggable interproximal cutting disc (`G6d`).
 pub struct ContactsTool {
     shared: Rc<RefCell<ToolShared>>,
+    color_override: Rc<RefCell<Option<Arc<MeshData>>>>,
 }
 
 impl Tool for ContactsTool {
@@ -1270,13 +1271,12 @@ impl Tool for ContactsTool {
             vertex_colors: true,
             clip: false,
         };
-        self.shared
+        let mesh = self
+            .color_override
             .borrow()
-            .mesh
             .clone()
-            .map(|m| (item, m))
-            .into_iter()
-            .collect()
+            .or_else(|| self.shared.borrow().mesh.clone());
+        mesh.map(|m| (item, m)).into_iter().collect()
     }
 }
 
@@ -1309,6 +1309,7 @@ pub struct ContactsStep {
     pub reference: MapReference,
     map_available: bool,
     shared: Rc<RefCell<ToolShared>>,
+    color_override: Rc<RefCell<Option<Arc<MeshData>>>>,
     wanted: Option<Shown>,
     shown: Option<Shown>,
     shown_distances: Option<Vec<f64>>,
@@ -1335,7 +1336,7 @@ pub struct ContactsStep {
 }
 
 /// The loaded scan of the jaw opposite `tooth`'s.
-fn antagonist_scan(objects: &[SceneObject], tooth: Fdi) -> Option<&SceneObject> {
+pub(crate) fn antagonist_scan(objects: &[SceneObject], tooth: Fdi) -> Option<&SceneObject> {
     let role = match tooth.arch() {
         Arch::Upper => ScanRole::Lower,
         Arch::Lower => ScanRole::Upper,
@@ -1350,6 +1351,7 @@ impl ContactsStep {
         let (tx, rx) = channel();
         Self {
             shared: Rc::default(),
+            color_override: Rc::default(),
             reference: MapReference::All,
             map_available: false,
             wanted: None,
@@ -1380,6 +1382,7 @@ impl ContactsStep {
     pub fn tool(&self) -> Box<dyn Tool> {
         Box::new(ContactsTool {
             shared: self.shared.clone(),
+            color_override: self.color_override.clone(),
         })
     }
 
@@ -1409,6 +1412,11 @@ impl ContactsStep {
             self.shared.borrow_mut().brush_radius =
                 radius.clamp(BRUSH_MIN_RADIUS_MM, BRUSH_MAX_RADIUS_MM);
         }
+    }
+
+    /// Replaces the drawn crown with a viewport colour map when the user toggles one.
+    pub fn set_color_override(&mut self, mesh: Option<Arc<MeshData>>) {
+        *self.color_override.borrow_mut() = mesh;
     }
 
     /// A job is running or the shown map is out of date.
@@ -1442,6 +1450,18 @@ impl ContactsStep {
     ) -> Option<Arc<Crown>> {
         self.current(case, objects, tooth, base)
             .map(|a| a.crown.clone())
+    }
+
+    /// The contact adaptation report of `tooth`, while it was made from `base`, the tooth's
+    /// current contact targets and the loaded scans.
+    pub fn report(
+        &self,
+        case: &Case,
+        objects: &[SceneObject],
+        tooth: Fdi,
+        base: &Arc<Crown>,
+    ) -> Option<ContactReport> {
+        self.current(case, objects, tooth, base).map(|a| a.report)
     }
 
     fn current(
