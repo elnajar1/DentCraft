@@ -1857,4 +1857,16 @@ mod tests {
         // 2026-12-16T21:49:41Z = 1797457781
         assert_eq!(format_utc_timestamp(1_797_457_781), "2026-12-16T21:49:41Z");
     }
+
+    #[test]
+    fn json_numbers_reload_exactly() {
+        // A crown volume that serde_json's default float parser reloads one ULP low; the report
+        // compares measured values exactly, so it needs the `float_roundtrip` feature.
+        let volumes: Vec<f64> = std::iter::once(114.173_813_786_907_16)
+            .chain((1..2000).map(|i| f64::from(i).sqrt() * std::f64::consts::PI))
+            .collect();
+        let json = serde_json::to_string(&volumes).unwrap();
+        let reloaded: Vec<f64> = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded, volumes);
+    }
 }

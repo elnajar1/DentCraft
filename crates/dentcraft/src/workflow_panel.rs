@@ -1,6 +1,6 @@
 //! The floating current-step wizard, with scrolling parameters and fixed navigation.
 
-use dentcraft_case::{Case, Fdi};
+use dentcraft_case::{Case, Fdi, PonticBaseKind};
 use dentcraft_workflow::{Session, StepId, StepStatus};
 use eframe::egui::{
     self, Align, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, RichText, Sense, Stroke,
@@ -19,6 +19,7 @@ use crate::contacts_step::{
 use crate::export_step::{ExportCard, format_bytes};
 use crate::i18n::tr;
 use crate::inner_step::InnerParam;
+use crate::pontic_step::{self, CLEARANCE_RANGE, PonticBaseCard};
 use crate::theme::{Palette, RADIUS_SM, SIZE_SMALL};
 use crate::widgets::{self, Icon, paint_icon, small_button};
 
@@ -90,6 +91,14 @@ pub enum StepAction {
     NudgeAnatomy(usize, f64),
     /// Put the current tooth's crown back to the library shape and automatic placement.
     ResetAnatomy,
+    /// Pick the pontic's tissue-facing base style.
+    SetPonticBaseKind(PonticBaseKind),
+    /// Set the pontic's gingiva clearance in millimetres; `true` while it is dragged.
+    SetPonticClearance(f64, bool),
+    /// A drag of the pontic clearance slider ended.
+    EndPonticDrag,
+    /// Put the current pontic's base settings back to defaults.
+    ResetPonticBase,
     /// Set a contact target of the current tooth in millimetres; `true` while it is dragged.
     SetContact(ContactParam, f64, bool),
     /// A drag of a contact slider ended.
@@ -276,6 +285,8 @@ pub struct WorkflowView<'a> {
     pub inner: Option<InnerCard>,
     /// The Anatomy step's card, when that step is active.
     pub anatomy: Option<AnatomyCard>,
+    /// The Pontic base step's card, when that step is active.
+    pub pontic: Option<PonticBaseCard>,
     /// The Occlusion & contacts step's card, when that step is active.
     pub contacts: Option<ContactsCard>,
     /// The Connectors step's card, when that step is active.
@@ -426,6 +437,7 @@ fn has_tooth_tools(id: StepId) -> bool {
             | StepId::InsertionAxis
             | StepId::InnerSurface
             | StepId::Anatomy
+            | StepId::PonticBase
             | StepId::Occlusion
     )
 }
@@ -607,6 +619,10 @@ fn active_card(
             step(StepId::InnerSurface),
         ];
         if let Some(a) = anatomy_section(ui, card, steps, p) {
+            action = Some(a);
+        }
+    } else if let Some(card) = view.pontic.as_ref().filter(|_| id == StepId::PonticBase) {
+        if let Some(a) = pontic_base_section(ui, card, p) {
             action = Some(a);
         }
     } else if let Some(card) = view.contacts.as_ref().filter(|_| id == StepId::Occlusion) {
@@ -1267,6 +1283,142 @@ fn anatomy_section(
                 .clicked()
             {
                 action = Some(StepAction::ResetAnatomy);
+            }
+        });
+    action
+}
+
+/// The Pontic base step's card: base type, gingiva clearance, measured distances and Reset.
+fn pontic_base_section(ui: &mut Ui, card: &PonticBaseCard, p: &Palette) -> Option<StepAction> {
+    let mut action = None;
+    egui::Frame::new()
+        .fill(p.panel)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Tooth {}", card.tooth))
+                        .strong()
+                        .color(p.text),
+                );
+                if let Some(busy) = card.busy {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(busy).size(SIZE_SMALL).color(p.text_dim));
+                        ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                    });
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Base type").size(SIZE_SMALL).color(p.text_dim));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt(("pontic_base_type", card.tooth))
+                        .selected_text(card.kind.label())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for kind in PonticBaseKind::ALL {
+                                if ui
+                                    .selectable_label(kind == card.kind, kind.label())
+                                    .clicked()
+                                {
+                                    action = Some(StepAction::SetPonticBaseKind(kind));
+                                }
+                            }
+                        });
+                });
+            });
+            ui.label(
+                RichText::new(pontic_step::base_type_hint(card.kind))
+                    .size(SIZE_SMALL)
+                    .color(p.text_dim),
+            );
+            ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(60.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Gingiva clearance")
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut v = card.clearance;
+                    let r = ui
+                        .add(
+                            egui::Slider::new(&mut v, CLEARANCE_RANGE)
+                                .step_by(0.01)
+                                .fixed_decimals(2)
+                                .suffix(" mm"),
+                        )
+                        .on_hover_text(
+                            "Signed distance to the gingiva: negative presses slightly into tissue, positive leaves a gap",
+                        );
+                    if r.changed() {
+                        action = Some(StepAction::SetPonticClearance(v, r.dragged()));
+                    } else if r.drag_stopped() {
+                        action = Some(StepAction::EndPonticDrag);
+                    }
+                });
+            });
+            if card.kind == PonticBaseKind::Sanitary {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Target gap").size(SIZE_SMALL).color(p.text_dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{} mm", widgets::fmt_mm(card.target_gap, 2)))
+                                .color(p.text)
+                                .strong(),
+                        );
+                    });
+                });
+            }
+            if let Some(report) = &card.report {
+                let mean_label = if card.kind == PonticBaseKind::Sanitary {
+                    "Underside mean"
+                } else {
+                    "Contact mean"
+                };
+                for (name, val) in [
+                    ("Min distance", report.min_distance),
+                    (mean_label, report.mean_contact_distance),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} mm", widgets::fmt_signed(val, 3)))
+                                    .color(p.text)
+                                    .strong(),
+                            );
+                        });
+                    });
+                }
+                if report.max_shortfall > 0.05 {
+                    ui.label(
+                        RichText::new(format!(
+                            "Shortfall: {} mm below target",
+                            widgets::fmt_mm(report.max_shortfall, 2)
+                        ))
+                        .size(SIZE_SMALL)
+                        .color(p.danger),
+                    );
+                }
+            }
+            if !card.has_jaw_scan {
+                ui.label(
+                    RichText::new("Load a jaw scan for this arch to shape the pontic base.")
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
+            }
+            if let Some(error) = &card.error {
+                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+            }
+            if small_button(ui, "Reset", card.adjusted, false)
+                .on_hover_text("Back to default pontic base type and 0.00 mm clearance")
+                .clicked()
+            {
+                action = Some(StepAction::ResetPonticBase);
             }
         });
     action
@@ -1940,6 +2092,7 @@ mod tests {
                             axis: None,
                             inner: None,
                             anatomy: None,
+                            pontic: None,
                             contacts: None,
                             connectors: None,
                             export: None,
@@ -1989,6 +2142,68 @@ mod tests {
         card.busy = None;
         card.error = Some("failed".to_owned());
         assert!(!card.is_clear());
+    }
+
+    #[test]
+    fn pontic_base_step_renders_visible_parameters() {
+        let viewport = Rect::from_min_size(egui::pos2(0.0, 32.0), vec2(1200.0, 800.0));
+        let mut case = Case::new("bridge");
+        let pontic = Fdi::new(15).unwrap();
+        case.set_unit(
+            Fdi::new(14).unwrap(),
+            dentcraft_case::RestorationKind::Crown,
+        );
+        case.set_unit(pontic, dentcraft_case::RestorationKind::Pontic);
+        case.set_unit(
+            Fdi::new(16).unwrap(),
+            dentcraft_case::RestorationKind::Crown,
+        );
+        let mut session = Session::for_case(&case);
+        while session.current().unwrap().id != StepId::PonticBase {
+            session.complete().unwrap();
+        }
+        let ctx = egui::Context::default();
+        let card = PonticBaseCard {
+            tooth: pontic,
+            kind: PonticBaseKind::Sanitary,
+            clearance: 0.0,
+            target_gap: dentcraft_design::SANITARY_GAP_MM,
+            adjusted: true,
+            has_jaw_scan: false,
+            report: None,
+            busy: None,
+            error: None,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ui| {
+                WorkflowView {
+                    session: &session,
+                    case: &case,
+                    has_jaw_scan: false,
+                    error: None,
+                    tooth: Some(pontic),
+                    margin: None,
+                    needs_trace: &[],
+                    orient: None,
+                    axis: None,
+                    inner: None,
+                    anatomy: None,
+                    pontic: Some(card.clone()),
+                    contacts: None,
+                    connectors: None,
+                    export: None,
+                    auto_design: None,
+                    can_auto_design: false,
+                }
+                .show(ui, viewport);
+            },
+        );
+        output.textures_delta.clear();
+        assert!(has_tooth_tools(StepId::PonticBase));
     }
 
     #[test]
@@ -2073,6 +2288,7 @@ mod tests {
                         axis: None,
                         inner: None,
                         anatomy: None,
+                        pontic: None,
                         contacts: None,
                         connectors: Some(card.clone()),
                         export: None,

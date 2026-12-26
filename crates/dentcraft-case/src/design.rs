@@ -59,6 +59,55 @@ pub struct ToothDesign {
     /// Contact targets against the neighbours and the antagonist.
     #[serde(default, skip_serializing_if = "ContactDesign::is_default")]
     pub contacts: ContactDesign,
+    /// Pontic base style and gingiva clearance, for pontic units.
+    #[serde(default, skip_serializing_if = "PonticBaseDesign::is_default")]
+    pub pontic_base: PonticBaseDesign,
+}
+
+/// Tissue-facing base style of a pontic restoration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PonticBaseKind {
+    Ovate,
+    #[default]
+    ModifiedRidgeLap,
+    Sanitary,
+}
+
+impl PonticBaseKind {
+    pub const ALL: [Self; 3] = [Self::Ovate, Self::ModifiedRidgeLap, Self::Sanitary];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ovate => "Ovate",
+            Self::ModifiedRidgeLap => "Modified ridge-lap",
+            Self::Sanitary => "Sanitary",
+        }
+    }
+}
+
+/// The user's pontic base settings: base style and gingiva clearance in millimetres
+/// (default 0.0 mm contact, range -0.3..=0.5; negative means slight pressure).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PonticBaseDesign {
+    pub kind: PonticBaseKind,
+    pub clearance: f64,
+}
+
+impl Default for PonticBaseDesign {
+    fn default() -> Self {
+        Self {
+            kind: PonticBaseKind::default(),
+            clearance: 0.0,
+        }
+    }
+}
+
+impl PonticBaseDesign {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// One handle of an edited margin line.
@@ -245,6 +294,37 @@ mod tests {
             AnatomyDesign {
                 height: 1.2,
                 ..AnatomyDesign::default()
+            }
+        );
+    }
+
+    #[test]
+    fn pontic_base_is_left_out_at_default_and_round_trips() {
+        let tooth = ToothDesign {
+            insertion_axis: Some(DVec3::Z),
+            ..ToothDesign::default()
+        };
+        let text = serde_json::to_string(&tooth).unwrap();
+        assert!(!text.contains("pontic_base"), "{text}");
+        let old: ToothDesign = serde_json::from_str(r#"{"insertion_axis":[0.0,0.0,1.0]}"#).unwrap();
+        assert!(old.pontic_base.is_default());
+        let tooth = ToothDesign {
+            pontic_base: PonticBaseDesign {
+                kind: PonticBaseKind::Ovate,
+                clearance: -0.15,
+            },
+            ..tooth
+        };
+        let text = serde_json::to_string(&tooth).unwrap();
+        assert!(text.contains("pontic_base"), "{text}");
+        assert_eq!(serde_json::from_str::<ToothDesign>(&text).unwrap(), tooth);
+        let partial: ToothDesign =
+            serde_json::from_str(r#"{"pontic_base":{"kind":"sanitary"}}"#).unwrap();
+        assert_eq!(
+            partial.pontic_base,
+            PonticBaseDesign {
+                kind: PonticBaseKind::Sanitary,
+                clearance: 0.0,
             }
         );
     }
