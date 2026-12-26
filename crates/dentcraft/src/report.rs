@@ -353,6 +353,7 @@ mod tests {
             occlusal: Some(0.01),
             moved_area: 14.5,
             thickness_ok: true,
+            fold_shortfall: None,
         };
         let extras = unit_extras_from_live(LiveUnitInput {
             mesh: &crown.mesh,

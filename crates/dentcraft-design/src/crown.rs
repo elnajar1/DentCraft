@@ -93,6 +93,10 @@ pub struct Crown {
     /// cervical stitch faces. Exact input margin positions are retained.
     pub mesh: TriMesh,
     pub margin_vertices: Vec<u32>,
+    /// Point the outer cap was certified radially single-valued about; it can
+    /// lie off the margin centroid along the insertion axis. Contact adaptation
+    /// certifies about it again, so it must follow any transform of `mesh`.
+    pub radial_pole: DVec3,
     pub report: CrownReport,
 }
 
@@ -1398,6 +1402,7 @@ pub fn build_crown(
     Ok(Crown {
         mesh,
         margin_vertices: inner.boundary.clone(),
+        radial_pole: polar.origin,
         report,
     })
 }
@@ -2725,13 +2730,8 @@ mod tests {
         assert_eq!(count_bad_radial(&inward, polar), 1);
     }
 
-    #[test]
-    fn build_crown_handles_steeply_scalloped_margin_with_flared_cap() {
-        // Real-scan regression (tooth 11/34): a steeply scalloped margin (~3.6 mm
-        // axial range) combined with an outward cervical emergence flare compresses
-        // axial spacing under the default 2*|D_z| falloff and triggers false radial
-        // fold rejections about the margin mean. Widening the falloff and shifting
-        // the radial pole into the crown cavity recovers a verified solid.
+    /// Steeply scalloped stump under a flared cap: `build_crown` must shift its radial pole.
+    fn scalloped_flared_case() -> (PreparedStump, InnerSurface, TriMesh, Vec<u32>) {
         let mut die = prepared_stump(&StumpParams {
             base_radius: 3.4,
             top_radius: 2.8,
@@ -2767,6 +2767,17 @@ mod tests {
             p.x *= flare;
             p.y *= flare;
         }
+        (die, inner, template, cervical)
+    }
+
+    #[test]
+    fn build_crown_handles_steeply_scalloped_margin_with_flared_cap() {
+        // Real-scan regression (tooth 11/34): a steeply scalloped margin (~3.6 mm
+        // axial range) combined with an outward cervical emergence flare compresses
+        // axial spacing under the default 2*|D_z| falloff and triggers false radial
+        // fold rejections about the margin mean. Widening the falloff and shifting
+        // the radial pole into the crown cavity recovers a verified solid.
+        let (die, inner, template, cervical) = scalloped_flared_case();
         let params = CrownParams::default();
         let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
 
@@ -2831,6 +2842,56 @@ mod tests {
         );
 
         let crown = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
+        verify(&crown, &inner, &die, &params);
+    }
+
+    #[test]
+    fn contacts_adapt_a_crown_certified_about_a_shifted_pole() {
+        let (die, inner, template, cervical) = scalloped_flared_case();
+        let params = CrownParams::default();
+        let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        let mut crown = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
+        let shift = crown.radial_pole - centroid(&inner.mesh, &inner.boundary).unwrap();
+        assert!(shift.dot(inner.axis) >= 0.5, "pole did not move: {shift}");
+
+        let before = crown.mesh.clone();
+        let adapt = contacts::AdaptParams::default();
+        let report =
+            contacts::adapt_to_neighbours(&mut crown, &inner, &params, &adapt, None, None, None)
+                .unwrap();
+        assert_eq!(crown.mesh.positions, before.positions);
+        assert_eq!((report.moved_area, report.fold_shortfall), (0.0, None));
+
+        let top = before
+            .positions
+            .iter()
+            .map(|p| p.z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        // Opposing plane facing down, 0.2 mm into the cusp.
+        let antagonist = TriMesh::new(
+            [(-20.0, -20.0), (-20.0, 20.0), (20.0, 20.0), (20.0, -20.0)]
+                .map(|(x, y)| DVec3::new(x, y, top - 0.2))
+                .to_vec(),
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let report = contacts::adapt_to_neighbours(
+            &mut crown,
+            &inner,
+            &params,
+            &adapt,
+            None,
+            None,
+            Some(&antagonist),
+        )
+        .unwrap();
+        assert!(report.min_occlusal_distance.unwrap() > -0.1, "{report:?}");
+        assert!(report.moved_area > 0.0);
+        for i in 0..before.triangles.len() {
+            assert!(
+                before.triangle_cross(i).dot(crown.mesh.triangle_cross(i)) > 0.0,
+                "face {i} inverted"
+            );
+        }
         verify(&crown, &inner, &die, &params);
     }
 

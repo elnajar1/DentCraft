@@ -30,7 +30,8 @@ pub use connector::{
     measure_units_connector_area_with_params, meshes_touch,
 };
 pub use contacts::{
-    AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, adapt_to_neighbours, signed_distance_map,
+    AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, adapt_to_neighbours, fold_shortfall_note,
+    signed_distance_map,
 };
 pub use crown::contacts;
 pub use crown::{
