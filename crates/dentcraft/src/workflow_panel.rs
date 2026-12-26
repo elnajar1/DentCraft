@@ -1,6 +1,6 @@
 //! The floating current-step wizard, with scrolling parameters and fixed navigation.
 
-use dentcraft_case::{Case, Fdi};
+use dentcraft_case::{Case, ContactAdaptMode, Fdi};
 use dentcraft_workflow::{Session, StepId, StepStatus};
 use eframe::egui::{
     self, Align, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, RichText, Sense, Stroke,
@@ -11,7 +11,9 @@ use crate::anatomy_step::{AnatomyParam, NUDGE_MM};
 use crate::app::group_thousands;
 use crate::chart::{ON_FILL, kind_color};
 use crate::contacts_step::{
-    ContactParam, ContactsCard, MAP_MAX_MM, MAP_MIN_MM, NO_ANTAGONIST, THIN_WARNING, distance_color,
+    BRUSH_MAX_RADIUS_MM, BRUSH_MIN_RADIUS_MM, ContactParam, ContactsCard, ContactsSubTool,
+    DISC_MAX_GAP_MM, DISC_MAX_RADIUS_MM, DISC_MIN_GAP_MM, DISC_MIN_RADIUS_MM, MAP_MAX_MM,
+    MAP_MIN_MM, NO_ANTAGONIST, THIN_WARNING, distance_color,
 };
 use crate::export_step::{ExportCard, format_bytes};
 use crate::i18n::tr;
@@ -87,6 +89,28 @@ pub enum StepAction {
     SetContact(ContactParam, f64, bool),
     /// A drag of a contact slider ended.
     EndContactDrag,
+    /// Choose shape-preserving or plain-cut contact adaptation (`G6a`).
+    SetContactMode(ContactAdaptMode),
+    /// Switch the interactive viewport tool inside the Contacts step.
+    SetContactsSubTool(ContactsSubTool),
+    /// Toggle the exclude brush between Paint (`false`) and Erase (`true`) (`G6c`).
+    SetExcludeBrushErase(bool),
+    /// Set the exclude brush radius in mm (`G6c`).
+    SetExcludeBrushRadius(f64),
+    /// Clear all painted exclusion regions on the current tooth (`G6c`).
+    ClearContactExclusions,
+    /// Place the interproximal cutting disc on the mesial (`true`) or distal (`false`) side (`G6d`).
+    PlaceContactDisc(bool),
+    /// Remove the current tooth's interproximal cutting disc (`G6d`).
+    RemoveContactDisc,
+    /// Reverse which side of the cutting disc is trimmed (`G6d`).
+    FlipContactDisc,
+    /// Align the cutting disc plane parallel to the tooth's insertion axis (`G6d`).
+    AlignContactDiscAxis,
+    /// Set the cutting disc gap in mm (`G6d`); `true` while dragged.
+    SetContactDiscGap(f64, bool),
+    /// Set the cutting disc radius in mm (`G6d`); `true` while dragged.
+    SetContactDiscRadius(f64, bool),
     /// Adapt the current tooth's crown to its neighbours and antagonist.
     AdaptContacts,
     MapReference(crate::contacts_step::MapReference),
@@ -1247,6 +1271,40 @@ fn contacts_section(
                 }
                 return;
             }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("Mode").size(SIZE_SMALL).color(p.text_dim));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if small_button(
+                        ui,
+                        "Plain cut",
+                        true,
+                        card.mode == ContactAdaptMode::PlainCut,
+                    )
+                    .on_hover_text(
+                        "Trim only the intersecting or over-close area directly to the target",
+                    )
+                    .clicked()
+                    {
+                        action = Some(StepAction::SetContactMode(ContactAdaptMode::PlainCut));
+                    }
+                    if small_button(
+                        ui,
+                        "Shape-preserving",
+                        true,
+                        card.mode == ContactAdaptMode::ShapePreserving,
+                    )
+                    .on_hover_text(
+                        "Smoothly deform surrounding morphology around each contact",
+                    )
+                    .clicked()
+                    {
+                        action = Some(StepAction::SetContactMode(
+                            ContactAdaptMode::ShapePreserving,
+                        ));
+                    }
+                });
+            });
             ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(60.0);
             for (param, &value) in ContactParam::ALL.into_iter().zip(&card.values) {
                 ui.horizontal(|ui| {
@@ -1291,6 +1349,246 @@ fn contacts_section(
                         .color(p.accent),
                 );
             }
+            ui.add_space(2.0);
+            ui.separator();
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (tool, label, tip) in [
+                    (
+                        ContactsSubTool::Inspect,
+                        "Inspect",
+                        "Inspect the distance map and orbit freely",
+                    ),
+                    (
+                        ContactsSubTool::ExcludeBrush,
+                        "Exclude brush",
+                        "Paint regions on the crown that adaptation must not change",
+                    ),
+                    (
+                        ContactsSubTool::CuttingDisc,
+                        "Cutting disc",
+                        "Place and drag an interproximal cutting disc plane",
+                    ),
+                ] {
+                    if small_button(ui, label, true, card.sub_tool == tool)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        action = Some(StepAction::SetContactsSubTool(tool));
+                    }
+                }
+            });
+            match card.sub_tool {
+                ContactsSubTool::Inspect => {
+                    if card.exclusion_count > 0 {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} excluded region{} (green)",
+                                    card.exclusion_count,
+                                    if card.exclusion_count == 1 { "" } else { "s" }
+                                ))
+                                .size(SIZE_SMALL)
+                                .color(p.text_dim),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if small_button(ui, "Clear", true, false)
+                                    .on_hover_text("Clear painted exclusion regions")
+                                    .clicked()
+                                {
+                                    action = Some(StepAction::ClearContactExclusions);
+                                }
+                            });
+                        });
+                    }
+                    if let Some(disc) = card.disc {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Cutting disc active (gap {} mm)",
+                                    widgets::fmt_mm(disc.gap, 2)
+                                ))
+                                .size(SIZE_SMALL)
+                                .color(p.text_dim),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if small_button(ui, "Remove", true, false)
+                                    .on_hover_text("Remove the interproximal cutting disc")
+                                    .clicked()
+                                {
+                                    action = Some(StepAction::RemoveContactDisc);
+                                }
+                            });
+                        });
+                    }
+                }
+                ContactsSubTool::ExcludeBrush => {
+                    ui.label(
+                        RichText::new(
+                            "Drag on the crown to exclude regions (hold Shift to erase).",
+                        )
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if small_button(ui, "Paint", true, !card.brush_erase)
+                            .on_hover_text("Mark crown regions to protect from adaptation")
+                            .clicked()
+                        {
+                            action = Some(StepAction::SetExcludeBrushErase(false));
+                        }
+                        if small_button(ui, "Erase", true, card.brush_erase)
+                            .on_hover_text("Remove painted exclusion marks")
+                            .clicked()
+                        {
+                            action = Some(StepAction::SetExcludeBrushErase(true));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if small_button(ui, "Clear", card.exclusion_count > 0, false)
+                                .on_hover_text("Remove all painted exclusion regions on this tooth")
+                                .clicked()
+                            {
+                                action = Some(StepAction::ClearContactExclusions);
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Brush radius")
+                                .size(SIZE_SMALL)
+                                .color(p.text_dim),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let mut r = card.brush_radius;
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut r,
+                                        BRUSH_MIN_RADIUS_MM..=BRUSH_MAX_RADIUS_MM,
+                                    )
+                                    .step_by(0.1)
+                                    .fixed_decimals(1)
+                                    .suffix(" mm"),
+                                )
+                                .changed()
+                            {
+                                action = Some(StepAction::SetExcludeBrushRadius(r));
+                            }
+                        });
+                    });
+                    if card.exclusion_count > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} protected region{} painted (shown in green)",
+                                card.exclusion_count,
+                                if card.exclusion_count == 1 { "" } else { "s" }
+                            ))
+                            .size(SIZE_SMALL)
+                            .color(p.text_dim),
+                        );
+                    }
+                }
+                ContactsSubTool::CuttingDisc => {
+                    ui.label(
+                        RichText::new(
+                            "Drag the disc centre to slide the plane, or the arrow tip to tilt it.",
+                        )
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                        if small_button(ui, "Mesial", true, false)
+                            .on_hover_text("Place the cutting disc at the mesial contact")
+                            .clicked()
+                        {
+                            action = Some(StepAction::PlaceContactDisc(true));
+                        }
+                        if small_button(ui, "Distal", true, false)
+                            .on_hover_text("Place the cutting disc at the distal contact")
+                            .clicked()
+                        {
+                            action = Some(StepAction::PlaceContactDisc(false));
+                        }
+                        if card.disc.is_some() {
+                            if small_button(ui, "Flip", true, false)
+                                .on_hover_text("Reverse which side of the disc plane is trimmed")
+                                .clicked()
+                            {
+                                action = Some(StepAction::FlipContactDisc);
+                            }
+                            if small_button(ui, "Align axis", true, false)
+                                .on_hover_text("Align the disc plane parallel to the insertion axis")
+                                .clicked()
+                            {
+                                action = Some(StepAction::AlignContactDiscAxis);
+                            }
+                            if small_button(ui, "Remove", true, false)
+                                .on_hover_text("Remove the interproximal cutting disc")
+                                .clicked()
+                            {
+                                action = Some(StepAction::RemoveContactDisc);
+                            }
+                        }
+                    });
+                    if let Some(disc) = card.disc {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Disc gap")
+                                    .size(SIZE_SMALL)
+                                    .color(p.text_dim),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut g = disc.gap;
+                                let r = ui.add(
+                                    egui::Slider::new(&mut g, DISC_MIN_GAP_MM..=DISC_MAX_GAP_MM)
+                                        .step_by(0.01)
+                                        .fixed_decimals(2)
+                                        .suffix(" mm"),
+                                );
+                                if r.changed() {
+                                    action = Some(StepAction::SetContactDiscGap(g, r.dragged()));
+                                } else if r.drag_stopped() {
+                                    action = Some(StepAction::EndContactDrag);
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Disc radius")
+                                    .size(SIZE_SMALL)
+                                    .color(p.text_dim),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut rad = disc.radius;
+                                let r = ui.add(
+                                    egui::Slider::new(
+                                        &mut rad,
+                                        DISC_MIN_RADIUS_MM..=DISC_MAX_RADIUS_MM,
+                                    )
+                                    .step_by(0.5)
+                                    .fixed_decimals(1)
+                                    .suffix(" mm"),
+                                );
+                                if r.changed() {
+                                    action =
+                                        Some(StepAction::SetContactDiscRadius(rad, r.dragged()));
+                                } else if r.drag_stopped() {
+                                    action = Some(StepAction::EndContactDrag);
+                                }
+                            });
+                        });
+                        if small_button(ui, "Trim with disc", card.busy.is_none(), true)
+                            .on_hover_text("Apply contact adaptation and trim along the disc plane")
+                            .clicked()
+                        {
+                            action = Some(StepAction::AdaptContacts);
+                        }
+                    }
+                }
+            }
             if let Some(report) = &card.report {
                 let mm = |v: Option<f64>, none: &str| {
                     v.map_or_else(
@@ -1298,7 +1596,7 @@ fn contacts_section(
                         |v| format!("{} mm", widgets::fmt_mm(v, 3)),
                     )
                 };
-                let rows = [
+                let mut rows = vec![
                     ("Mesial contact", mm(report.mesial, "no neighbour"), report.mesial.is_some_and(|v| ContactParam::Proximal.needs_review(v, card.values[0]))),
                     ("Distal contact", mm(report.distal, "no neighbour"), report.distal.is_some_and(|v| ContactParam::Proximal.needs_review(v, card.values[0]))),
                     (
@@ -1306,12 +1604,22 @@ fn contacts_section(
                         mm(report.occlusal, "no antagonist"),
                         report.occlusal.is_some_and(|v| ContactParam::Occlusal.needs_review(v, card.values[1])),
                     ),
-                    (
-                        "Moved area",
-                        format!("{} mm\u{b2}", widgets::fmt_mm(report.moved_area, 1)),
-                        false,
-                    ),
                 ];
+                if let Some(disc_clear) = report.disc_clearance {
+                    let review = card.disc.is_some_and(|d| {
+                        disc_clear < d.gap - dentcraft_design::CONTACT_TOLERANCE_MM
+                    });
+                    rows.push((
+                        "Disc clearance",
+                        format!("{} mm", widgets::fmt_mm(disc_clear, 3)),
+                        review,
+                    ));
+                }
+                rows.push((
+                    "Moved area",
+                    format!("{} mm\u{b2}", widgets::fmt_mm(report.moved_area, 1)),
+                    false,
+                ));
                 for (name, text, review) in rows {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim));

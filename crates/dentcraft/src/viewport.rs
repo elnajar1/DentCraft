@@ -242,7 +242,8 @@ impl Viewport {
         let additive = select_objects && ui.input(|i| i.modifiers.ctrl);
         let selecting = select_objects && (additive || !tools.picks_surface());
 
-        // A primary drag that starts on a tool handle moves the handle instead of orbiting.
+        // A primary drag that starts on a tool handle, or on a surface stroke captured by the
+        // tool (such as brush painting), goes to the tool instead of orbiting.
         let handles = tools.handles();
         let handle_at = |camera: &Camera, p: Pos2| {
             tools::pick_handle(camera, min, size, &handles, px(p), HANDLE_RADIUS)
@@ -250,19 +251,23 @@ impl Viewport {
         if !additive
             && response.drag_started_by(PointerButton::Primary)
             && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-            && let Some(handle) = handle_at(&self.camera, origin)
         {
             let pixel = px(origin);
             let hit = tools::surface_hit(objects, &self.camera, pixel, min, size);
             let ray = Some(ray_at(&self.camera, pixel, min, size));
-            tools.drag_start(handle, &Pointer { pixel, hit, ray });
+            let start_ptr = Pointer { pixel, hit, ray };
+            if let Some(handle) = handle_at(&self.camera, origin) {
+                tools.drag_start(handle, &start_ptr);
+            } else if tools.captures_drag(&start_ptr) {
+                tools.stroke_start(&start_ptr);
+            }
         }
-        let handle_drag = tools.dragging().is_some();
+        let tool_drag = tools.is_dragging();
 
         let delta = response.drag_delta();
         let drag = Vec2::new(delta.x, delta.y);
         let mut moved = false;
-        if response.dragged_by(PointerButton::Primary) && !handle_drag && drag != Vec2::ZERO {
+        if response.dragged_by(PointerButton::Primary) && !tool_drag && drag != Vec2::ZERO {
             self.camera.orbit(drag);
             self.preset = None;
             moved = true;
@@ -302,9 +307,9 @@ impl Viewport {
         }
 
         // Surface picking: only when the pointer or the view changed, and not while orbiting or
-        // panning. A dragged handle follows the surface under the pointer.
-        let orbiting = response.dragged() && !handle_drag;
-        let pointer = if handle_drag {
+        // panning. A dragged handle or brush stroke follows the pointer.
+        let orbiting = response.dragged() && !tool_drag;
+        let pointer = if tool_drag {
             response.interact_pointer_pos()
         } else {
             response.hover_pos().filter(|_| !orbiting)
@@ -319,19 +324,19 @@ impl Viewport {
                 hit: self.hit,
                 ray: Some(ray_at(&self.camera, px(p), min, size)),
             });
-            match (&now, handle_drag) {
+            match (&now, tool_drag) {
                 (Some(p), true) => tools.drag(p),
                 (_, false) => tools.hover(now.as_ref()),
                 (None, true) => {}
             }
         }
-        if handle_drag && !response.dragged() {
+        if tool_drag && !response.dragged() {
             tools.drag_end(&Pointer {
                 pixel: pointer.map_or(Vec2::ZERO, px),
                 hit: self.hit,
-                ray: None,
+                ray: pointer.map(|p| ray_at(&self.camera, px(p), min, size)),
             });
-        } else if !handle_drag
+        } else if !tool_drag
             && !selecting
             && response.clicked_by(PointerButton::Primary)
             && let Some(p) = response.interact_pointer_pos()
@@ -343,7 +348,7 @@ impl Viewport {
         }
 
         let context = response.clicked_by(PointerButton::Secondary);
-        if !handle_drag
+        if !tool_drag
             && select_objects
             && (context || (selecting && response.clicked_by(PointerButton::Primary)))
             && let Some(pixel) = response.interact_pointer_pos()
@@ -356,9 +361,11 @@ impl Viewport {
             });
         }
 
-        // Cursor: a hand over handles, a crosshair while a tool picks surfaces.
+        // Cursor: a hand over handles, a crosshair while a tool picks surfaces or paints.
         if tools.dragging().is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if tools.is_dragging() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         } else if let Some(p) = response.hover_pos().filter(|_| !orbiting) {
             if handle_at(&self.camera, p).is_some() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);

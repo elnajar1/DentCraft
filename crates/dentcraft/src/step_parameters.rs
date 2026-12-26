@@ -83,7 +83,13 @@ pub fn apply(
                 target.anatomy.rotation_deg = rotation;
                 target.anatomy.offset = offset;
             }
-            StepId::Occlusion => target.contacts = source.contacts,
+            StepId::Occlusion => {
+                let exclusions = target.contacts.exclusions.clone();
+                let disc = target.contacts.disc;
+                target.contacts = source.contacts.clone();
+                target.contacts.exclusions = exclusions;
+                target.contacts.disc = disc;
+            }
             _ => unreachable!("targets require a supported step"),
         }
         if *target != previous && first_changed.is_none() {
@@ -131,11 +137,26 @@ mod tests {
             source.anatomy.offset = [2.0, 3.0, 4.0];
             source.anatomy.rotation_deg = 30.0;
             source.contacts.occlusal_clearance = 0.1;
+            source.contacts.mode = dentcraft_case::ContactAdaptMode::PlainCut;
+            source
+                .contacts
+                .exclusions
+                .push(dentcraft_case::ExclusionBrushDab {
+                    center: [1.0, 0.0, 0.0],
+                    radius: 1.5,
+                });
+            let target_disc = dentcraft_case::ContactDisc {
+                center: [-2.0, 0.0, 1.0],
+                normal: [-1.0, 0.0, 0.0],
+                radius: 5.5,
+                gap: 0.05,
+            };
             let target = case.design.teeth.entry(b).or_default();
             target.margin = Some(vec![DVec3::X, DVec3::Y, DVec3::Z]);
             target.insertion_axis = Some(DVec3::Z);
             target.anatomy.offset = [-1.0, 0.0, 0.0];
             target.anatomy.rotation_deg = -15.0;
+            target.contacts.disc = Some(target_disc);
             let before = case.design.clone();
             let mut history = History::default();
             apply(&mut case, &mut history, &session, Some(a), None);
@@ -159,6 +180,12 @@ mod tests {
                 }
                 StepId::Occlusion => {
                     assert_eq!(target.contacts.occlusal_clearance, 0.1);
+                    assert_eq!(
+                        target.contacts.mode,
+                        dentcraft_case::ContactAdaptMode::PlainCut
+                    );
+                    assert!(target.contacts.exclusions.is_empty());
+                    assert_eq!(target.contacts.disc, Some(target_disc));
                     assert_eq!(case.design.teeth[&c].contacts.occlusal_clearance, 0.1);
                     assert_eq!(target.inner_surface, before.teeth[&b].inner_surface);
                     assert_eq!(target.anatomy, before.teeth[&b].anatomy);

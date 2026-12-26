@@ -1,7 +1,8 @@
 use dentcraft_design::{
-    AdaptParams, Crown, CrownParams, InnerSurface, InnerSurfaceParams, PreparedStump, StumpParams,
-    adapt_to_neighbours, auto_placement, build_crown, inner_surface, prepared_stump,
-    signed_distance_map, synthetic::crown_template,
+    AdaptMode, AdaptParams, CONTACT_TOLERANCE_MM, Crown, CrownParams, CuttingDisc, ExclusionSphere,
+    InnerSurface, InnerSurfaceParams, PreparedStump, StumpParams, adapt_to_neighbours,
+    adapt_to_neighbours_with_exclusions, auto_placement, build_crown, exclusion_mask,
+    inner_surface, prepared_stump, signed_distance_map, synthetic::crown_template, trim_with_disc,
 };
 use dentcraft_mesh::{Bvh, TriMesh};
 use glam::{DQuat, DVec3};
@@ -413,4 +414,461 @@ fn perf_adapt_300k() {
     assert!((report.mesial_contact.unwrap() + 0.02).abs() < 0.005);
     assert!((report.distal_contact.unwrap() + 0.02).abs() < 0.005);
     assert!(elapsed.as_secs_f64() < 1.5, "adaptation took {elapsed:?}");
+}
+
+fn assert_bits_eq(a: DVec3, b: DVec3) {
+    assert_eq!(
+        a.to_array().map(f64::to_bits),
+        b.to_array().map(f64::to_bits),
+        "vertex moved: {a:?} -> {b:?}"
+    );
+}
+
+fn outer_plane_clearance(
+    crown: &Crown,
+    offset: usize,
+    center: DVec3,
+    normal: DVec3,
+    radius: f64,
+    excluded: &[bool],
+) -> f64 {
+    let normal = normal.normalize();
+    let mut min_clearance = f64::INFINITY;
+    for (v, &p) in crown.mesh.positions.iter().enumerate().skip(offset) {
+        if excluded.get(v).copied().unwrap_or(false) {
+            continue;
+        }
+        let rel = p - center;
+        let along = rel.dot(normal);
+        let radial = (rel - normal * along).length();
+        if radial <= radius {
+            min_clearance = min_clearance.min(-along);
+        }
+    }
+    for tri in &crown.mesh.triangles {
+        if tri
+            .iter()
+            .any(|&v| (v as usize) < offset || excluded.get(v as usize).copied().unwrap_or(false))
+        {
+            continue;
+        }
+        let p = tri.map(|v| crown.mesh.positions[v as usize]);
+        for w in [
+            [0.5, 0.5, 0.0],
+            [0.0, 0.5, 0.5],
+            [0.5, 0.0, 0.5],
+            [1.0 / 3.0; 3],
+        ] {
+            let pt = p[0] * w[0] + p[1] * w[1] + p[2] * w[2];
+            let rel = pt - center;
+            let along = rel.dot(normal);
+            let radial = (rel - normal * along).length();
+            if radial <= radius {
+                min_clearance = min_clearance.min(-along);
+            }
+        }
+    }
+    min_clearance
+}
+
+#[test]
+fn plain_cut_trims_only_violating_region_and_does_not_grow() {
+    let (die, inner, base_crown, params) = scene();
+    let offset = inner.mesh.positions.len();
+    let outer = &base_crown.mesh.positions[offset..];
+    let right = outer.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let left = outer.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let top = outer.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+    // Mesial is separated by an open 0.4 mm gap; distal and antagonist overlap the crown.
+    let mesial = tooth(DVec3::new(right + 0.4 + 2.0, 0.0, 3.0), 16);
+    let distal = tooth(DVec3::new(left + 0.3 - 2.0, 0.0, 3.0), 16);
+    let antagonist = plane(DVec3::Z * (top - 0.2), -DVec3::Z, 20.0);
+
+    let mut smooth = base_crown.clone();
+    let smooth_report = adapt_to_neighbours(
+        &mut smooth,
+        &inner,
+        &params,
+        &AdaptParams {
+            mode: AdaptMode::ShapePreserving,
+            ..AdaptParams::default()
+        },
+        Some(&mesial),
+        Some(&distal),
+        Some(&antagonist),
+    )
+    .unwrap();
+
+    let mut plain = base_crown.clone();
+    let plain_report = adapt_to_neighbours(
+        &mut plain,
+        &inner,
+        &params,
+        &AdaptParams {
+            mode: AdaptMode::PlainCut,
+            ..AdaptParams::default()
+        },
+        Some(&mesial),
+        Some(&distal),
+        Some(&antagonist),
+    )
+    .unwrap();
+
+    // Shape-preserving grows to meet mesial; plain cut leaves the open mesial gap alone.
+    assert!((smooth_report.mesial_contact.unwrap() + 0.02).abs() <= 0.005);
+    assert!(
+        plain_report.mesial_contact.unwrap() > 0.35,
+        "plain cut should not grow across an open gap: {plain_report:?}"
+    );
+    // Both trim overlapping distal and occlusal contacts.
+    assert!(
+        plain_report.distal_contact.unwrap() >= -0.02 - 0.002,
+        "{plain_report:?}"
+    );
+    assert!(
+        plain_report.min_occlusal_distance.unwrap() >= -CONTACT_TOLERANCE_MM,
+        "{plain_report:?}"
+    );
+    assert!(plain_report.thickness_ok);
+    // Plain cut affects strictly less area than shape-preserving deformation.
+    assert!(
+        plain_report.moved_area > 0.0 && plain_report.moved_area < smooth_report.moved_area,
+        "plain {} vs smooth {}",
+        plain_report.moved_area,
+        smooth_report.moved_area
+    );
+    // Vertices far from the overlapping distal/occlusal zones stay bit-for-bit untouched.
+    let mut untouched_mesial = 0;
+    for (a, b) in base_crown.mesh.positions[offset..]
+        .iter()
+        .zip(&plain.mesh.positions[offset..])
+    {
+        if a.x > 0.5 && a.z < top - 0.5 {
+            assert_bits_eq(*a, *b);
+            untouched_mesial += 1;
+        }
+    }
+    assert!(untouched_mesial > 10);
+    // Check true 3D antagonist clearance at outer triangle interiors (midpoints + centroids).
+    let ant_clearance =
+        outer_plane_clearance(&plain, offset, DVec3::Z * (top - 0.2), DVec3::Z, 20.0, &[]);
+    assert!(
+        ant_clearance >= -CONTACT_TOLERANCE_MM,
+        "plain cut occlusal interior clearance {ant_clearance}"
+    );
+    verification::verify(&plain, &inner, &die, &params);
+}
+
+#[test]
+fn excluded_vertices_stay_unchanged_in_both_adaptation_modes() {
+    let (die, inner, base_crown, params) = scene();
+    let offset = inner.mesh.positions.len();
+    let top_vertex = *base_crown.mesh.positions[offset..]
+        .iter()
+        .max_by(|a, b| a.z.total_cmp(&b.z))
+        .unwrap();
+    let left_vertex = *base_crown.mesh.positions[offset..]
+        .iter()
+        .min_by(|a, b| a.x.total_cmp(&b.x))
+        .unwrap();
+    let antagonist = plane(DVec3::Z * (top_vertex.z - 0.2), -DVec3::Z, 20.0);
+    let distal = tooth(DVec3::new(left_vertex.x + 0.25 - 2.0, 0.0, 3.0), 16);
+
+    // Paint an exclusion sphere over the top occlusal patch (shifted slightly +X
+    // so the -X occlusal flank and distal wall still have unlocked vertices to adapt).
+    let exclude_center = top_vertex + DVec3::new(0.8, 0.0, 0.0);
+    let regions = [ExclusionSphere {
+        center: exclude_center,
+        radius: 1.4,
+    }];
+    let mask = exclusion_mask(&base_crown.mesh, &regions).unwrap();
+    let excluded_outer_count = mask[offset..].iter().filter(|&&b| b).count();
+    assert!(
+        excluded_outer_count > 5,
+        "sphere must exclude outer vertices"
+    );
+
+    for mode in [AdaptMode::ShapePreserving, AdaptMode::PlainCut] {
+        let mut crown = base_crown.clone();
+        let report = adapt_to_neighbours_with_exclusions(
+            &mut crown,
+            &inner,
+            &params,
+            &AdaptParams {
+                mode,
+                ..AdaptParams::default()
+            },
+            &mask,
+            None,
+            Some(&distal),
+            Some(&antagonist),
+        )
+        .unwrap();
+        assert!(
+            report.moved_area > 0.0,
+            "mode {mode:?} should adapt unlocked area"
+        );
+        for (i, (&before, &after)) in base_crown
+            .mesh
+            .positions
+            .iter()
+            .zip(&crown.mesh.positions)
+            .enumerate()
+        {
+            if i < offset || mask[i] {
+                assert_bits_eq(before, after);
+            }
+        }
+        // Distal wall (outside the exclusion sphere) still reaches target contact.
+        assert!(
+            report.distal_contact.unwrap() >= -0.02 - 0.005,
+            "mode {mode:?}: {report:?}"
+        );
+        verification::verify(&crown, &inner, &die, &params);
+    }
+
+    // Degenerate/invalid exclusion inputs are rejected transactionally.
+    assert!(
+        exclusion_mask(&TriMesh::default(), &regions)
+            .unwrap()
+            .is_empty()
+    );
+    for bad in [
+        ExclusionSphere {
+            center: DVec3::NAN,
+            radius: 1.0,
+        },
+        ExclusionSphere {
+            center: DVec3::ZERO,
+            radius: 0.0,
+        },
+        ExclusionSphere {
+            center: DVec3::ZERO,
+            radius: -1.0,
+        },
+        ExclusionSphere {
+            center: DVec3::ZERO,
+            radius: f64::NAN,
+        },
+    ] {
+        assert!(exclusion_mask(&base_crown.mesh, &[bad]).is_err());
+    }
+    let mut crown = base_crown.clone();
+    assert!(
+        adapt_to_neighbours_with_exclusions(
+            &mut crown,
+            &inner,
+            &params,
+            &AdaptParams::default(),
+            &[true, false],
+            None,
+            None,
+            Some(&antagonist),
+        )
+        .is_err()
+    );
+    assert_eq!(crown.mesh.positions, base_crown.mesh.positions);
+}
+
+#[test]
+fn disc_trim_leaves_requested_gap_and_respects_exclusions() {
+    let (die, inner, base_crown, params) = scene();
+    let offset = inner.mesh.positions.len();
+    let outer = &base_crown.mesh.positions[offset..];
+    let mesial_peak = *outer.iter().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+
+    // Place the disc plane 0.20 mm inside the mesial bulge and request an extra 0.12 mm gap.
+    for gap in [0.0, 0.05, 0.12] {
+        let mut crown = base_crown.clone();
+        let disc = CuttingDisc::new(mesial_peak - DVec3::X * 0.20, DVec3::X, 6.0, gap);
+        let report = trim_with_disc(&mut crown, &inner, &params, &disc, &[]).unwrap();
+        assert!(report.thickness_ok, "gap {gap}: {report:?}");
+        assert!(report.moved_area > 0.0);
+        assert!(report.max_displacement >= 0.20 + gap - 0.01);
+        assert!(
+            report.min_clearance.unwrap() >= gap - CONTACT_TOLERANCE_MM,
+            "gap {gap}: {report:?}"
+        );
+        // Independently verify true 3D clearance at vertices, edge midpoints and centroids.
+        let measured =
+            outer_plane_clearance(&crown, offset, disc.center, disc.normal, disc.radius, &[]);
+        assert!(
+            measured >= gap - CONTACT_TOLERANCE_MM,
+            "gap {gap}: measured {measured}"
+        );
+        // Inner and opposite-side vertices remain bit-for-bit unchanged.
+        assert_eq!(
+            &base_crown.mesh.positions[..offset],
+            &crown.mesh.positions[..offset]
+        );
+        for (&a, &b) in base_crown.mesh.positions[offset..]
+            .iter()
+            .zip(&crown.mesh.positions[offset..])
+        {
+            if a.x < 0.0 {
+                assert_bits_eq(a, b);
+            }
+        }
+        verification::verify(&crown, &inner, &die, &params);
+    }
+
+    // Painting an exclusion sphere inside the disc protects those vertices bit-for-bit.
+    let protected_pt = mesial_peak + DVec3::new(0.0, 0.8, 0.0);
+    let mask = exclusion_mask(
+        &base_crown.mesh,
+        &[ExclusionSphere {
+            center: protected_pt,
+            radius: 1.2,
+        }],
+    )
+    .unwrap();
+    assert!(mask[offset..].iter().filter(|&&b| b).count() > 3);
+    let disc = CuttingDisc::new(mesial_peak - DVec3::X * 0.20, DVec3::X, 6.0, 0.10);
+    let mut crown = base_crown.clone();
+    let report = trim_with_disc(&mut crown, &inner, &params, &disc, &mask).unwrap();
+    assert!(report.moved_area > 0.0);
+    for (i, (&before, &after)) in base_crown
+        .mesh
+        .positions
+        .iter()
+        .zip(&crown.mesh.positions)
+        .enumerate()
+    {
+        if i < offset || mask[i] {
+            assert_bits_eq(before, after);
+        }
+    }
+    let unlocked_clearance =
+        outer_plane_clearance(&crown, offset, disc.center, disc.normal, disc.radius, &mask);
+    assert!(
+        unlocked_clearance >= 0.10 - CONTACT_TOLERANCE_MM,
+        "unlocked clearance {unlocked_clearance}"
+    );
+    verification::verify(&crown, &inner, &die, &params);
+}
+
+#[test]
+fn disc_trim_oblique_plane_and_two_crown_separation() {
+    let (mut die, mut inner, mut crown, params) = scene();
+    let offset = inner.mesh.positions.len();
+    // Non-grid-aligned rotation of the whole frame plus an oblique cutting plane normal.
+    let q = DQuat::from_axis_angle(DVec3::new(-0.42, 0.73, 0.54).normalize(), 0.61);
+    for mesh in [&mut die.mesh, &mut inner.mesh, &mut crown.mesh] {
+        for p in &mut mesh.positions {
+            *p = q * *p;
+        }
+    }
+    for p in &mut die.margin {
+        *p = q * *p;
+    }
+    die.axis = q * die.axis;
+    inner.axis = q * inner.axis;
+
+    let oblique_normal = (q * DVec3::new(0.92, 0.32, 0.22)).normalize();
+    let peak = *crown.mesh.positions[offset..]
+        .iter()
+        .max_by(|a, b| a.dot(oblique_normal).total_cmp(&b.dot(oblique_normal)))
+        .unwrap();
+    let disc = CuttingDisc::new(peak - oblique_normal * 0.18, oblique_normal, 6.0, 0.08);
+    let report = trim_with_disc(&mut crown, &inner, &params, &disc, &[]).unwrap();
+    assert!(report.thickness_ok, "{report:?}");
+    let measured =
+        outer_plane_clearance(&crown, offset, disc.center, disc.normal, disc.radius, &[]);
+    assert!(
+        measured >= 0.08 - CONTACT_TOLERANCE_MM,
+        "oblique clearance {measured}"
+    );
+    verification::verify(&crown, &inner, &die, &params);
+
+    // Two adjacent crowns overlapping along an oblique interproximal axis, separated
+    // by a shared cutting disc plane into an exact total gap of 0.16 mm.
+    let (_, inner_a, mut crown_a, params) = scene();
+    let mut inner_b = inner_a.clone();
+    let mut crown_b = crown_a.clone();
+    let offset_a = inner_a.mesh.positions.len();
+    let right_a = crown_a.mesh.positions[offset_a..]
+        .iter()
+        .map(|p| p.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let left_b = crown_b.mesh.positions[offset_a..]
+        .iter()
+        .map(|p| p.x)
+        .fold(f64::INFINITY, f64::min);
+    // Shift crown B so it overlaps crown A by 0.24 mm.
+    let shift = DVec3::new(right_a - left_b - 0.24, 0.0, 0.0);
+    for p in &mut inner_b.mesh.positions {
+        *p += shift;
+    }
+    for p in &mut crown_b.mesh.positions {
+        *p += shift;
+    }
+    let plane_x = right_a - 0.12;
+    let total_gap = 0.16;
+    let center = DVec3::new(plane_x, 0.0, 3.0);
+    let disc_a = CuttingDisc::new(center, DVec3::X, 6.0, total_gap * 0.5);
+    let disc_b = CuttingDisc::new(center, -DVec3::X, 6.0, total_gap * 0.5);
+    let rep_a = trim_with_disc(&mut crown_a, &inner_a, &params, &disc_a, &[]).unwrap();
+    let rep_b = trim_with_disc(&mut crown_b, &inner_b, &params, &disc_b, &[]).unwrap();
+    assert!(rep_a.thickness_ok && rep_b.thickness_ok);
+    let clear_a = outer_plane_clearance(&crown_a, offset_a, center, DVec3::X, 6.0, &[]);
+    let clear_b = outer_plane_clearance(&crown_b, offset_a, center, -DVec3::X, 6.0, &[]);
+    assert!(
+        clear_a + clear_b >= total_gap - 2.0 * CONTACT_TOLERANCE_MM,
+        "separated gap {} (a={clear_a}, b={clear_b})",
+        clear_a + clear_b
+    );
+}
+
+#[test]
+fn disc_trim_preserves_thickness_and_rejects_degenerate_inputs() {
+    let (die, inner, base_crown, params) = scene();
+    let offset = inner.mesh.positions.len();
+    let mesial_peak = *base_crown.mesh.positions[offset..]
+        .iter()
+        .max_by(|a, b| a.x.total_cmp(&b.x))
+        .unwrap();
+
+    // Place the disc 2.5 mm inside the crown so it hits minimum wall thickness.
+    let mut deep_crown = base_crown.clone();
+    let deep_disc = CuttingDisc {
+        center: mesial_peak - DVec3::X * 2.5,
+        normal: DVec3::X,
+        radius: 6.0,
+        gap: 0.10,
+        max_move: 3.0,
+    };
+    let report = trim_with_disc(&mut deep_crown, &inner, &params, &deep_disc, &[]).unwrap();
+    assert!(
+        !report.thickness_ok,
+        "should stop at minimum wall thickness"
+    );
+    verification::verify(&deep_crown, &inner, &die, &params);
+
+    // Invalid parameters and degenerate meshes fail cleanly without modifying the crown.
+    let bad_discs = [
+        CuttingDisc::new(DVec3::NAN, DVec3::X, 5.0, 0.05),
+        CuttingDisc::new(DVec3::ZERO, DVec3::ZERO, 5.0, 0.05),
+        CuttingDisc::new(DVec3::ZERO, DVec3::NAN, 5.0, 0.05),
+        CuttingDisc::new(DVec3::ZERO, DVec3::X, 0.0, 0.05),
+        CuttingDisc::new(DVec3::ZERO, DVec3::X, -2.0, 0.05),
+        CuttingDisc::new(DVec3::ZERO, DVec3::X, 5.0, -0.05),
+        CuttingDisc::new(DVec3::ZERO, DVec3::X, 5.0, f64::NAN),
+        CuttingDisc {
+            max_move: -1.0,
+            ..CuttingDisc::new(DVec3::ZERO, DVec3::X, 5.0, 0.05)
+        },
+    ];
+    for disc in bad_discs {
+        let mut crown = base_crown.clone();
+        assert!(trim_with_disc(&mut crown, &inner, &params, &disc, &[]).is_err());
+        assert_eq!(crown.mesh.positions, base_crown.mesh.positions);
+    }
+    let valid_disc = CuttingDisc::new(mesial_peak, DVec3::X, 5.0, 0.05);
+    let mut crown = base_crown.clone();
+    assert!(trim_with_disc(&mut crown, &inner, &params, &valid_disc, &[false]).is_err());
+    assert_eq!(crown.mesh.positions, base_crown.mesh.positions);
+
+    let mut empty_crown = base_crown.clone();
+    empty_crown.mesh = TriMesh::default();
+    assert!(trim_with_disc(&mut empty_crown, &inner, &params, &valid_disc, &[]).is_err());
 }

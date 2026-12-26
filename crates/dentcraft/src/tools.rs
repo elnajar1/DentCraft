@@ -77,6 +77,17 @@ pub trait Tool {
     fn drag(&mut self, _handle: usize, _pointer: &Pointer) {}
     /// The drag of `handle` ended.
     fn drag_end(&mut self, _handle: usize, _pointer: &Pointer) {}
+    /// Whether a primary drag starting at `pointer` (not on a handle) should be
+    /// captured as a continuous tool stroke instead of orbiting the camera.
+    fn captures_drag(&self, _pointer: &Pointer) -> bool {
+        false
+    }
+    /// A primary drag captured via [`Tool::captures_drag`] started.
+    fn stroke_start(&mut self, _pointer: &Pointer) {}
+    /// The pointer moved during a captured primary drag.
+    fn stroke(&mut self, _pointer: &Pointer) {}
+    /// A captured primary drag ended.
+    fn stroke_end(&mut self, _pointer: &Pointer) {}
     /// Escape: drop work in progress and return true, or return false to be deactivated.
     fn cancel(&mut self) -> bool {
         false
@@ -107,22 +118,28 @@ pub trait Tool {
     }
 }
 
-/// The dispatcher: holds the active tool and the handle being dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveDrag {
+    Handle(usize),
+    Stroke,
+}
+
+/// The dispatcher: holds the active tool and the handle or stroke being dragged.
 #[derive(Default)]
 pub struct Tools {
     active: Option<Box<dyn Tool>>,
-    dragging: Option<usize>,
+    drag: Option<ActiveDrag>,
 }
 
 impl Tools {
     pub fn activate(&mut self, tool: Box<dyn Tool>) {
         self.active = Some(tool);
-        self.dragging = None;
+        self.drag = None;
     }
 
     pub fn deactivate(&mut self) {
         self.active = None;
-        self.dragging = None;
+        self.drag = None;
     }
 
     /// Name of the active tool.
@@ -132,7 +149,21 @@ impl Tools {
 
     /// Handle being dragged.
     pub fn dragging(&self) -> Option<usize> {
-        self.dragging
+        match self.drag {
+            Some(ActiveDrag::Handle(h)) => Some(h),
+            _ => None,
+        }
+    }
+
+    /// Whether a handle or surface stroke is currently being dragged.
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn captures_drag(&self, pointer: &Pointer) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|t| t.captures_drag(pointer))
     }
 
     pub fn picks_surface(&self) -> bool {
@@ -160,26 +191,37 @@ impl Tools {
 
     pub fn drag_start(&mut self, handle: usize, pointer: &Pointer) {
         if let Some(t) = &mut self.active {
-            self.dragging = Some(handle);
+            self.drag = Some(ActiveDrag::Handle(handle));
             t.drag_start(handle, pointer);
         }
     }
 
+    pub fn stroke_start(&mut self, pointer: &Pointer) {
+        if let Some(t) = &mut self.active {
+            self.drag = Some(ActiveDrag::Stroke);
+            t.stroke_start(pointer);
+        }
+    }
+
     pub fn drag(&mut self, pointer: &Pointer) {
-        if let (Some(t), Some(h)) = (&mut self.active, self.dragging) {
-            t.drag(h, pointer);
+        match (&mut self.active, self.drag) {
+            (Some(t), Some(ActiveDrag::Handle(h))) => t.drag(h, pointer),
+            (Some(t), Some(ActiveDrag::Stroke)) => t.stroke(pointer),
+            _ => {}
         }
     }
 
     pub fn drag_end(&mut self, pointer: &Pointer) {
-        if let (Some(t), Some(h)) = (&mut self.active, self.dragging.take()) {
-            t.drag_end(h, pointer);
+        match (&mut self.active, self.drag.take()) {
+            (Some(t), Some(ActiveDrag::Handle(h))) => t.drag_end(h, pointer),
+            (Some(t), Some(ActiveDrag::Stroke)) => t.stroke_end(pointer),
+            _ => {}
         }
     }
 
     /// Escape: the tool drops its work in progress, or is deactivated when it has none.
     pub fn escape(&mut self) {
-        self.dragging = None;
+        self.drag = None;
         if let Some(t) = &mut self.active
             && !t.cancel()
         {
@@ -519,5 +561,49 @@ mod tests {
         assert_eq!(m.overlays(&p).len(), 2);
         m.delete();
         assert!(m.overlays(&p).is_empty() && m.labels().is_empty());
+    }
+
+    #[test]
+    fn captured_drag_dispatches_stroke_events() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct BrushStub(Rc<RefCell<Vec<&'static str>>>);
+        impl Tool for BrushStub {
+            fn name(&self) -> &'static str {
+                "BrushStub"
+            }
+            fn captures_drag(&self, pointer: &Pointer) -> bool {
+                pointer.hit.is_some()
+            }
+            fn stroke_start(&mut self, _: &Pointer) {
+                self.0.borrow_mut().push("start");
+            }
+            fn stroke(&mut self, _: &Pointer) {
+                self.0.borrow_mut().push("move");
+            }
+            fn stroke_end(&mut self, _: &Pointer) {
+                self.0.borrow_mut().push("end");
+            }
+        }
+
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut tools = Tools::default();
+        tools.activate(Box::new(BrushStub(log.clone())));
+        let off = Pointer {
+            pixel: Vec2::ZERO,
+            hit: None,
+            ray: None,
+        };
+        assert!(!tools.captures_drag(&off));
+        let on = pointer_at(DVec3::X);
+        assert!(tools.captures_drag(&on));
+        tools.stroke_start(&on);
+        assert!(tools.is_dragging());
+        assert_eq!(tools.dragging(), None);
+        tools.drag(&pointer_at(DVec3::Y));
+        tools.drag_end(&pointer_at(DVec3::Y));
+        assert!(!tools.is_dragging());
+        assert_eq!(*log.borrow(), vec!["start", "move", "end"]);
     }
 }

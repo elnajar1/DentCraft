@@ -22,7 +22,9 @@ pub use axis::{
     best_insertion_axis_with_params, undercut_map, undercut_map_with_params,
 };
 pub use contacts::{
-    AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, adapt_to_neighbours, signed_distance_map,
+    AdaptMode, AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, CuttingDisc, DiscTrimReport,
+    ExclusionSphere, adapt_to_neighbours, adapt_to_neighbours_with_exclusions, exclusion_mask,
+    signed_distance_map, trim_with_disc,
 };
 pub use crown::contacts;
 pub use crown::{

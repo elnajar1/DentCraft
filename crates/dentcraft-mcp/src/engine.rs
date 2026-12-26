@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 
 use dentcraft_anatomy::{CrownParams as ShapeParams, CrownTemplate, ToothLibrary, crown};
 use dentcraft_case::{
-    AnatomyDesign, Arch, Case, Connector, Fdi, InnerSurfaceOverrides, Material, RestorationKind,
-    Scan, ScanRole, ToothType, Unit,
+    AnatomyDesign, Arch, Case, Connector, ContactAdaptMode, Fdi, InnerSurfaceOverrides, Material,
+    RestorationKind, Scan, ScanRole, ToothType, Unit,
 };
 use dentcraft_design::{
-    AdaptParams, Crown, CrownParams as BuildParams, CrownPlacement, DesignError, InnerSurface,
-    InnerSurfaceParams, Margin, adapt_to_neighbours, auto_placement, average_normal,
+    AdaptMode, AdaptParams, Crown, CrownParams as BuildParams, CrownPlacement, DesignError,
+    InnerSurface, InnerSurfaceParams, Margin, adapt_to_neighbours, auto_placement, average_normal,
     best_insertion_axis_with_margin, build_crown, inner_surface, jaw_frame, occlusal_direction,
     original_size_placement,
 };
@@ -655,11 +655,15 @@ impl Engine {
                     .design
                     .teeth
                     .get(&tooth)
-                    .map(|t| t.contacts)
+                    .map(|t| t.contacts.clone())
                     .unwrap_or_default();
                 let adapt_params = AdaptParams {
                     proximal_contact: contact_design.proximal_contact,
                     occlusal_clearance: contact_design.occlusal_clearance,
+                    mode: match contact_design.mode {
+                        ContactAdaptMode::ShapePreserving => AdaptMode::ShapePreserving,
+                        ContactAdaptMode::PlainCut => AdaptMode::PlainCut,
+                    },
                     ..AdaptParams::default()
                 };
                 let mut candidate = built.clone();
@@ -1566,7 +1570,7 @@ fn build_case_info(state: &OpenCaseState) -> CaseInfoOutput {
             let inner_p = resolve_inner_params(mat, &overrides);
             let thickness = designed.map(|d| d.thickness).unwrap_or_default();
             let crown_p = resolve_crown_params(mat, &thickness);
-            let contacts = td.map(|t| t.contacts).unwrap_or_default();
+            let contacts = td.map(|t| t.contacts.clone()).unwrap_or_default();
             let margin_pts = designed
                 .and_then(|d| d.margin.as_ref().map(|m| m.points.len()))
                 .or_else(|| td.and_then(|t| t.margin.as_ref().map(Vec::len)))

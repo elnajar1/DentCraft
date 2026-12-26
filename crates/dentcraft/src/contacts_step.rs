@@ -15,25 +15,44 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::f64::consts::TAU;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use dentcraft_case::{Arch, Case, ContactDesign, Design, Fdi, ScanRole};
+use dentcraft_case::{
+    Arch, Case, ContactAdaptMode, ContactDesign, ContactDisc, Design, ExclusionBrushDab, Fdi,
+    ScanRole,
+};
 use dentcraft_design::{
-    AdaptParams, Crown, CrownParams as BuildParams, DesignError, InnerSurface, adapt_to_neighbours,
-    signed_distance_map,
+    AdaptMode, AdaptParams, Crown, CrownParams as BuildParams, CuttingDisc, DesignError,
+    ExclusionSphere, InnerSurface, adapt_to_neighbours_with_exclusions, exclusion_mask,
+    signed_distance_map, trim_with_disc,
 };
 use dentcraft_mesh::{Aabb, Bvh, TriMesh};
-use dentcraft_render::{DrawItem, MeshData, MeshId, colormap};
+use dentcraft_render::{DrawItem, MeshData, MeshId, Overlay, colormap};
 use eframe::egui;
 use glam::DVec3;
 
+use crate::axis_step::axis_from_ray;
 use crate::history::{EditGroup, History};
 use crate::inner_step::{Prep, describe};
 use crate::objects::SceneObject;
+use crate::orient_step::arrow_points;
 use crate::theme::Palette;
-use crate::tools::{Tool, rgb};
+use crate::tools::{Pointer, Tool, WorldLabel, rgb};
+
+/// Interactive tool mode inside the Occlusion & contacts step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContactsSubTool {
+    /// Inspect the distance map and orbit freely.
+    #[default]
+    Inspect,
+    /// Paint or erase protected regions that contact adaptation must not change (`G6c`).
+    ExcludeBrush,
+    /// Place, drag and apply an interproximal cutting disc plane (`G6d`).
+    CuttingDisc,
+}
 
 /// What the last adaptation of a crown to its neighbours and antagonist reached, in mm.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,6 +60,8 @@ pub struct ContactReport {
     pub mesial: Option<f64>,
     pub distal: Option<f64>,
     pub occlusal: Option<f64>,
+    /// Minimum clearance behind the interproximal cutting disc plane, when applied.
+    pub disc_clearance: Option<f64>,
     /// Area of the moved outer surface, mm².
     pub moved_area: f64,
     pub thickness_ok: bool,
@@ -51,12 +72,16 @@ pub struct ContactReport {
 pub fn report_line(report: &ContactReport) -> String {
     let mm =
         |v: Option<f64>, none: &str| v.map_or_else(|| none.to_owned(), |v| format!("{v:.3} mm"));
-    format!(
+    let mut line = format!(
         "mesial contact {}, distal contact {}, occlusal {}",
         mm(report.mesial, "none (no neighbour)"),
         mm(report.distal, "none (no neighbour)"),
         mm(report.occlusal, "none (no antagonist)")
-    )
+    );
+    if let Some(disc) = report.disc_clearance {
+        line.push_str(&format!(", disc clearance {disc:.3} mm"));
+    }
+    line
 }
 
 /// What the step's card shows.
@@ -67,11 +92,23 @@ pub struct ContactsCard {
     pub tooth: Fdi,
     /// The Anatomy step has a current crown for the tooth.
     pub has_crown: bool,
+    /// Adaptation mode: shape-preserving or plain cut (`G6a`).
+    pub mode: ContactAdaptMode,
     /// Values in [`ContactParam::ALL`] order, in millimetres.
     pub values: [f64; 2],
+    /// Active interactive sub-tool in the viewport.
+    pub sub_tool: ContactsSubTool,
+    /// Exclude brush radius in mm (`G6c`).
+    pub brush_radius: f64,
+    /// Whether the exclude brush currently erases instead of painting.
+    pub brush_erase: bool,
+    /// Number of painted exclusion dabs stored for this tooth.
+    pub exclusion_count: usize,
+    /// Active interproximal cutting disc, when placed (`G6d`).
+    pub disc: Option<ContactDisc>,
     /// The report of the current adapted crown.
     pub report: Option<ContactReport>,
-    /// The tooth was adapted, but its crown, targets or scans changed since.
+    /// The tooth was adapted, but its crown, targets, exclusions, disc or scans changed since.
     pub outdated: bool,
     /// An opposing-jaw scan is loaded.
     pub antagonist: bool,
@@ -84,6 +121,22 @@ pub struct ContactsCard {
 
 /// Name of the contacts tool.
 pub const CONTACTS: &str = "Contacts";
+/// Exclude brush radius bounds and default, in mm (`G6c`).
+pub const BRUSH_MIN_RADIUS_MM: f64 = 0.5;
+pub const BRUSH_MAX_RADIUS_MM: f64 = 4.0;
+pub const BRUSH_DEFAULT_RADIUS_MM: f64 = 1.5;
+/// Interproximal cutting disc radius bounds and default, in mm (`G6d`).
+pub const DISC_MIN_RADIUS_MM: f64 = 2.0;
+pub const DISC_MAX_RADIUS_MM: f64 = 12.0;
+pub const DISC_DEFAULT_RADIUS_MM: f64 = 5.5;
+/// Interproximal cutting disc gap bounds and default, in mm (`G6d`).
+pub const DISC_MIN_GAP_MM: f64 = 0.0;
+pub const DISC_MAX_GAP_MM: f64 = 0.5;
+pub const DISC_DEFAULT_GAP_MM: f64 = 0.05;
+/// Length of the disc's normal tilt handle arrow, in mm.
+const DISC_ARROW_MM: f64 = 4.5;
+/// Emerald protection tint for painted exclusion regions, distinct from the red/white/blue map.
+pub const EXCLUSION_TINT: [f32; 3] = [0.20, 0.76, 0.46];
 /// Scan within this distance (mm) of the preparation is not a neighbour.
 pub const EXCLUDE_MM: f64 = 1.5;
 /// Scan farther than this (mm) outside the crown's bounds is ignored.
@@ -185,8 +238,228 @@ impl ContactParam {
     }
 
     pub fn get(self, c: &ContactDesign) -> f64 {
-        *self.slot(&mut c.clone())
+        match self {
+            Self::Proximal => c.proximal_contact,
+            Self::Occlusal => c.occlusal_clearance,
+        }
     }
+}
+
+/// Converts the persisted adaptation mode to the `dentcraft-design` geometry enum.
+pub fn adapt_mode_to_design(mode: ContactAdaptMode) -> AdaptMode {
+    match mode {
+        ContactAdaptMode::ShapePreserving => AdaptMode::ShapePreserving,
+        ContactAdaptMode::PlainCut => AdaptMode::PlainCut,
+    }
+}
+
+/// Converts persisted brush dabs into `dentcraft-design` exclusion spheres, skipping invalid ones.
+pub fn to_exclusion_spheres(dabs: &[ExclusionBrushDab]) -> Vec<ExclusionSphere> {
+    dabs.iter()
+        .filter_map(|d| {
+            let center = DVec3::from_array(d.center);
+            (center.is_finite() && d.radius.is_finite() && d.radius > 0.0).then_some(
+                ExclusionSphere {
+                    center,
+                    radius: d.radius,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Converts a persisted cutting disc into a `dentcraft-design` [`CuttingDisc`].
+pub fn to_cutting_disc(disc: &ContactDisc) -> Option<CuttingDisc> {
+    let center = DVec3::from_array(disc.center);
+    let normal = DVec3::from_array(disc.normal).try_normalize()?;
+    (center.is_finite()
+        && disc.radius.is_finite()
+        && disc.radius > 0.0
+        && disc.gap.is_finite()
+        && disc.gap >= 0.0)
+        .then(|| CuttingDisc::new(center, normal, disc.radius, disc.gap))
+}
+
+/// Closest-point parameter `t` along line `origin_point + t * axis` to cursor ray
+/// `(ray_origin, ray_dir)`. Returns `None` when the ray is parallel to `axis` or inputs are invalid.
+pub fn slide_along_line(
+    origin_point: DVec3,
+    axis: DVec3,
+    ray_origin: DVec3,
+    ray_dir: DVec3,
+) -> Option<f64> {
+    let axis = axis.try_normalize()?;
+    let ray_dir = ray_dir.try_normalize()?;
+    let b = axis.dot(ray_dir);
+    let denom = 1.0 - b * b;
+    if !denom.is_finite() || denom < 1e-4 {
+        return None;
+    }
+    let w = origin_point - ray_origin;
+    let t = (b * w.dot(ray_dir) - w.dot(axis)) / denom;
+    t.is_finite().then_some(t)
+}
+
+/// Places an interproximal cutting disc on the crown's mesial (`mesial_side = true`) or distal
+/// (`false`) extreme, oriented perpendicular to `axis` and pointing outward toward the neighbour.
+pub fn default_disc_for_crown(
+    crown: &TriMesh,
+    mesial: DVec3,
+    axis: DVec3,
+    mesial_side: bool,
+    gap: f64,
+    radius: f64,
+) -> Option<ContactDisc> {
+    let mut dir = mesial;
+    if let Some(ax) = axis.try_normalize() {
+        let projected = dir - ax * dir.dot(ax);
+        if projected.length_squared() > 1e-12 {
+            dir = projected;
+        }
+    }
+    let mut dir = dir.try_normalize()?;
+    if !mesial_side {
+        dir = -dir;
+    }
+    let peak = crown
+        .positions
+        .iter()
+        .copied()
+        .filter(|p| p.is_finite())
+        .max_by(|a, b| a.dot(dir).total_cmp(&b.dot(dir)))?;
+    Some(ContactDisc {
+        center: peak.to_array(),
+        normal: dir.to_array(),
+        radius: radius.clamp(DISC_MIN_RADIUS_MM, DISC_MAX_RADIUS_MM),
+        gap: gap.clamp(DISC_MIN_GAP_MM, DISC_MAX_GAP_MM),
+    })
+}
+
+/// Blends the emerald exclusion tint over a vertex's base distance-map colour.
+pub fn tint_excluded(base: [f32; 4]) -> [f32; 4] {
+    let mix = 0.65;
+    [
+        base[0] * (1.0 - mix) + EXCLUSION_TINT[0] * mix,
+        base[1] * (1.0 - mix) + EXCLUSION_TINT[1] * mix,
+        base[2] * (1.0 - mix) + EXCLUSION_TINT[2] * mix,
+        1.0,
+    ]
+}
+
+fn build_colored_mesh(
+    mesh: &TriMesh,
+    distances: &[f64],
+    exclusions: &[ExclusionBrushDab],
+) -> Result<MeshData, String> {
+    let spheres = to_exclusion_spheres(exclusions);
+    let mask = exclusion_mask(mesh, &spheres).map_err(describe)?;
+    let colors: Vec<[f32; 4]> = distances
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| {
+            let base = if d.is_finite() {
+                distance_color(d)
+            } else {
+                [0.65, 0.65, 0.65, 1.0]
+            };
+            if mask.get(i).copied().unwrap_or(false) {
+                tint_excluded(base)
+            } else {
+                base
+            }
+        })
+        .collect();
+    MeshData::with_colors(mesh, &colors).map_err(|e| e.to_string())
+}
+
+fn cleanup_empty_tooth(design: &mut Design, tooth: Fdi) {
+    if design
+        .teeth
+        .get(&tooth)
+        .is_some_and(|t| *t == Default::default())
+    {
+        design.teeth.remove(&tooth);
+    }
+}
+
+/// Sets the adaptation mode (shape-preserving vs plain cut) of `tooth` and records an undo step.
+pub fn set_mode(design: &mut Design, history: &mut History, tooth: Fdi, mode: ContactAdaptMode) {
+    let before = design.clone();
+    design.teeth.entry(tooth).or_default().contacts.mode = mode;
+    cleanup_empty_tooth(design, tooth);
+    let label = match mode {
+        ContactAdaptMode::ShapePreserving => "Set contact adaptation: shape-preserving",
+        ContactAdaptMode::PlainCut => "Set contact adaptation: plain cut",
+    };
+    history.record(label, before, design, None);
+}
+
+/// Paints or erases an exclusion brush dab on `tooth`.
+pub fn apply_brush_dab(
+    design: &mut Design,
+    history: &mut History,
+    tooth: Fdi,
+    point: DVec3,
+    radius: f64,
+    erase: bool,
+    group: Option<EditGroup>,
+) {
+    if !point.is_finite() || !radius.is_finite() {
+        return;
+    }
+    let radius = radius.clamp(BRUSH_MIN_RADIUS_MM, BRUSH_MAX_RADIUS_MM);
+    let before = design.clone();
+    if erase {
+        if let Some(td) = design.teeth.get_mut(&tooth) {
+            td.contacts.exclusions.retain(|dab| {
+                let c = DVec3::from_array(dab.center);
+                c.distance(point) > radius + dab.radius * 0.5
+            });
+        }
+    } else {
+        design
+            .teeth
+            .entry(tooth)
+            .or_default()
+            .contacts
+            .exclusions
+            .push(ExclusionBrushDab {
+                center: point.to_array(),
+                radius,
+            });
+    }
+    cleanup_empty_tooth(design, tooth);
+    let label = if erase {
+        "Erase excluded region"
+    } else {
+        "Exclude region from contacts"
+    };
+    history.record(label, before, design, group);
+}
+
+/// Clears all painted exclusion regions on `tooth`.
+pub fn clear_exclusions(design: &mut Design, history: &mut History, tooth: Fdi) {
+    let before = design.clone();
+    if let Some(td) = design.teeth.get_mut(&tooth) {
+        td.contacts.exclusions.clear();
+    }
+    cleanup_empty_tooth(design, tooth);
+    history.record("Clear excluded regions", before, design, None);
+}
+
+/// Sets or removes the interproximal cutting disc on `tooth`.
+pub fn set_disc(
+    design: &mut Design,
+    history: &mut History,
+    tooth: Fdi,
+    disc: Option<ContactDisc>,
+    label: &str,
+    group: Option<EditGroup>,
+) {
+    let before = design.clone();
+    design.teeth.entry(tooth).or_default().contacts.disc = disc;
+    cleanup_empty_tooth(design, tooth);
+    history.record(label, before, design, group);
 }
 
 /// Undo label of setting `param` to `value` mm ("Set proximal contact −0.05 mm").
@@ -443,6 +716,7 @@ struct Adapted {
 struct Job {
     shown: Shown,
     adapt: Option<(Stamp, Arc<InnerSurface>, BuildParams)>,
+    exclusions: Vec<ExclusionBrushDab>,
     jaw: Arc<TriMesh>,
     antagonist: Option<Arc<TriMesh>>,
     prep: Arc<Prep>,
@@ -456,6 +730,8 @@ struct Outcome {
     map_available: bool,
     shown: Shown,
     mesh: Arc<MeshData>,
+    distances: Vec<f64>,
+    exclusions: Vec<ExclusionBrushDab>,
     adapted: Option<Adapted>,
     note: Option<(Stamp, String)>,
 }
@@ -481,6 +757,7 @@ fn adapt_result_to_outcome(
                 mesial: r.mesial_contact,
                 distal: r.distal_contact,
                 occlusal: r.min_occlusal_distance,
+                disc_clearance: None,
                 moved_area: r.moved_area,
                 thickness_ok: r.thickness_ok,
             },
@@ -502,15 +779,57 @@ fn adapt_or_fallback(
     antagonist: Option<&TriMesh>,
 ) -> Result<AdaptOutcome, String> {
     let mut crown = (*stamp.base).clone();
+    let spheres = to_exclusion_spheres(&stamp.contacts.exclusions);
+    let excluded = exclusion_mask(&crown.mesh, &spheres).map_err(describe)?;
     let adapt = AdaptParams {
         proximal_contact: stamp.contacts.proximal_contact,
         occlusal_clearance: stamp.contacts.occlusal_clearance,
+        mode: adapt_mode_to_design(stamp.contacts.mode),
         ..AdaptParams::default()
     };
-    let result = adapt_to_neighbours(
-        &mut crown, surface, params, &adapt, mesial, distal, antagonist,
+    let result = adapt_to_neighbours_with_exclusions(
+        &mut crown, surface, params, &adapt, &excluded, mesial, distal, antagonist,
     );
-    adapt_result_to_outcome(stamp, crown, result)
+    let mut outcome = adapt_result_to_outcome(stamp.clone(), crown, result)?;
+    if let Some(disc) = stamp.contacts.disc.as_ref().and_then(to_cutting_disc) {
+        let (mut disc_crown, mut report) = match outcome {
+            AdaptOutcome::Adapted(a) => ((*a.crown).clone(), a.report),
+            AdaptOutcome::Folded { .. } => {
+                // Adaptation folded and fell back to base; still try the cutting disc on base.
+                (
+                    (*stamp.base).clone(),
+                    ContactReport {
+                        mesial: None,
+                        distal: None,
+                        occlusal: None,
+                        disc_clearance: None,
+                        moved_area: 0.0,
+                        thickness_ok: true,
+                    },
+                )
+            }
+        };
+        match trim_with_disc(&mut disc_crown, surface, params, &disc, &excluded) {
+            Ok(dr) => {
+                report.disc_clearance = dr.min_clearance;
+                report.moved_area = report.moved_area.max(dr.moved_area);
+                report.thickness_ok = report.thickness_ok && dr.thickness_ok;
+                outcome = AdaptOutcome::Adapted(Adapted {
+                    stamp,
+                    crown: Arc::new(disc_crown),
+                    report,
+                });
+            }
+            Err(DesignError::CrownIntersection) => {
+                outcome = AdaptOutcome::Folded {
+                    stamp,
+                    note: FOLD_FALLBACK_NOTE.to_owned(),
+                };
+            }
+            Err(e) => return Err(describe(e)),
+        }
+    }
+    Ok(outcome)
 }
 
 fn run(job: Job) -> Result<Outcome, String> {
@@ -581,29 +900,111 @@ fn run(job: Job) -> Result<Outcome, String> {
             }
         }
     }
-    let colors: Vec<[f32; 4]> = nearest
-        .into_iter()
-        .map(|d| {
-            if d.is_finite() {
-                distance_color(d)
-            } else {
-                [0.65, 0.65, 0.65, 1.0]
-            }
-        })
-        .collect();
-    let mesh = MeshData::with_colors(mesh, &colors).map_err(|e| e.to_string())?;
+    let mesh_data = build_colored_mesh(mesh, &nearest, &job.exclusions)?;
     Ok(Outcome {
         map_available,
         shown,
-        mesh: Arc::new(mesh),
+        mesh: Arc::new(mesh_data),
+        distances: nearest,
+        exclusions: job.exclusions,
         adapted,
         note,
     })
 }
 
-/// The viewport tool of the step: draws the crown coloured by distance.
+enum ToolRequest {
+    BrushDab {
+        point: DVec3,
+        radius: f64,
+        erase: bool,
+        dragging: bool,
+    },
+    UpdateDisc {
+        disc: ContactDisc,
+        dragging: bool,
+    },
+    EndEdit,
+}
+
+struct ToolShared {
+    mesh: Option<Arc<MeshData>>,
+    pick_crown: Option<(Arc<Crown>, Bvh)>,
+    sub_tool: ContactsSubTool,
+    brush_radius: f64,
+    brush_erase: bool,
+    shift_held: bool,
+    brush_hover: Option<(DVec3, DVec3)>,
+    last_stroke_point: Option<DVec3>,
+    disc: Option<ContactDisc>,
+    disc_slide_grab: Option<(DVec3, DVec3, f64)>,
+    requests: Vec<ToolRequest>,
+}
+
+impl Default for ToolShared {
+    fn default() -> Self {
+        Self {
+            mesh: None,
+            pick_crown: None,
+            sub_tool: ContactsSubTool::Inspect,
+            brush_radius: BRUSH_DEFAULT_RADIUS_MM,
+            brush_erase: false,
+            shift_held: false,
+            brush_hover: None,
+            last_stroke_point: None,
+            disc: None,
+            disc_slide_grab: None,
+            requests: Vec::new(),
+        }
+    }
+}
+
+impl ToolShared {
+    fn effective_erase(&self) -> bool {
+        self.brush_erase ^ self.shift_held
+    }
+
+    fn set_pick_crown(&mut self, crown: Option<&Arc<Crown>>) {
+        match (crown, &self.pick_crown) {
+            (Some(c), Some((cur, _))) if Arc::ptr_eq(c, cur) => {}
+            (Some(c), _) => {
+                let bvh = Bvh::build(&c.mesh);
+                self.pick_crown = Some((c.clone(), bvh));
+            }
+            (None, _) => {
+                self.pick_crown = None;
+                self.brush_hover = None;
+            }
+        }
+    }
+
+    fn raycast_crown(&self, pointer: &Pointer) -> Option<(DVec3, DVec3)> {
+        let (origin, dir) = pointer.ray?;
+        let (crown, bvh) = self.pick_crown.as_ref()?;
+        let hit = bvh.raycast(&crown.mesh, origin, dir)?;
+        let normal = crown
+            .mesh
+            .triangle_cross(hit.triangle as usize)
+            .normalize_or_zero();
+        Some((hit.point, normal))
+    }
+}
+
+fn circle_points(center: DVec3, normal: DVec3, radius: f64, segments: usize) -> Vec<glam::Vec3> {
+    let n = normal.normalize_or_zero();
+    let u = n.any_orthonormal_vector();
+    let v = n.cross(u);
+    (0..segments)
+        .map(|i| {
+            let a = TAU * i as f64 / segments as f64;
+            (center + (u * a.cos() + v * a.sin()) * radius).as_vec3()
+        })
+        .collect()
+}
+
+/// The viewport tool of the step: draws the crown coloured by distance, supports the exclude
+/// paint brush (`G6c`) and draggable interproximal cutting disc (`G6d`).
 pub struct ContactsTool {
-    mesh: Rc<RefCell<Option<Arc<MeshData>>>>,
+    shared: Rc<RefCell<ToolShared>>,
 }
 
 impl Tool for ContactsTool {
@@ -612,7 +1013,252 @@ impl Tool for ContactsTool {
     }
 
     fn picks_surface(&self) -> bool {
-        false
+        self.shared.borrow().sub_tool == ContactsSubTool::ExcludeBrush
+    }
+
+    fn hover(&mut self, pointer: Option<&Pointer>) {
+        let mut s = self.shared.borrow_mut();
+        if s.sub_tool == ContactsSubTool::ExcludeBrush {
+            s.brush_hover = pointer.and_then(|p| s.raycast_crown(p));
+        } else {
+            s.brush_hover = None;
+        }
+    }
+
+    fn captures_drag(&self, pointer: &Pointer) -> bool {
+        let s = self.shared.borrow();
+        s.sub_tool == ContactsSubTool::ExcludeBrush && s.raycast_crown(pointer).is_some()
+    }
+
+    fn click(&mut self, pointer: &Pointer) {
+        let mut s = self.shared.borrow_mut();
+        if s.sub_tool != ContactsSubTool::ExcludeBrush {
+            return;
+        }
+        if let Some((point, normal)) = s.raycast_crown(pointer) {
+            s.brush_hover = Some((point, normal));
+            let radius = s.brush_radius;
+            let erase = s.effective_erase();
+            s.requests.push(ToolRequest::BrushDab {
+                point,
+                radius,
+                erase,
+                dragging: false,
+            });
+        }
+    }
+
+    fn stroke_start(&mut self, pointer: &Pointer) {
+        let mut s = self.shared.borrow_mut();
+        if s.sub_tool != ContactsSubTool::ExcludeBrush {
+            return;
+        }
+        if let Some((point, normal)) = s.raycast_crown(pointer) {
+            s.brush_hover = Some((point, normal));
+            s.last_stroke_point = Some(point);
+            let radius = s.brush_radius;
+            let erase = s.effective_erase();
+            s.requests.push(ToolRequest::BrushDab {
+                point,
+                radius,
+                erase,
+                dragging: true,
+            });
+        }
+    }
+
+    fn stroke(&mut self, pointer: &Pointer) {
+        let mut s = self.shared.borrow_mut();
+        if s.sub_tool != ContactsSubTool::ExcludeBrush {
+            return;
+        }
+        if let Some((point, normal)) = s.raycast_crown(pointer) {
+            s.brush_hover = Some((point, normal));
+            let spacing = (s.brush_radius * 0.25).max(0.15);
+            if s.last_stroke_point
+                .is_none_or(|prev| prev.distance(point) >= spacing)
+            {
+                s.last_stroke_point = Some(point);
+                let radius = s.brush_radius;
+                let erase = s.effective_erase();
+                s.requests.push(ToolRequest::BrushDab {
+                    point,
+                    radius,
+                    erase,
+                    dragging: true,
+                });
+            }
+        }
+    }
+
+    fn stroke_end(&mut self, _pointer: &Pointer) {
+        let mut s = self.shared.borrow_mut();
+        s.last_stroke_point = None;
+        s.requests.push(ToolRequest::EndEdit);
+    }
+
+    fn handles(&self) -> Vec<DVec3> {
+        let s = self.shared.borrow();
+        if s.sub_tool == ContactsSubTool::ExcludeBrush {
+            return Vec::new();
+        }
+        let Some(disc) = s.disc else {
+            return Vec::new();
+        };
+        let center = DVec3::from_array(disc.center);
+        let Some(normal) = DVec3::from_array(disc.normal).try_normalize() else {
+            return Vec::new();
+        };
+        vec![center, center + normal * DISC_ARROW_MM]
+    }
+
+    fn drag_start(&mut self, handle: usize, pointer: &Pointer) {
+        let mut s = self.shared.borrow_mut();
+        if handle == 0
+            && let (Some(disc), Some((ro, rd))) = (s.disc, pointer.ray)
+            && let Some(normal) = DVec3::from_array(disc.normal).try_normalize()
+        {
+            let center = DVec3::from_array(disc.center);
+            if let Some(t0) = slide_along_line(center, normal, ro, rd) {
+                s.disc_slide_grab = Some((center, normal, t0));
+            }
+        }
+    }
+
+    fn drag(&mut self, handle: usize, pointer: &Pointer) {
+        let mut s = self.shared.borrow_mut();
+        let (Some(mut disc), Some((ro, rd))) = (s.disc, pointer.ray) else {
+            return;
+        };
+        match handle {
+            0 => {
+                if let Some((start_center, normal, t0)) = s.disc_slide_grab
+                    && let Some(t) = slide_along_line(start_center, normal, ro, rd)
+                {
+                    let new_center = start_center + normal * (t - t0);
+                    disc.center = new_center.to_array();
+                    s.disc = Some(disc);
+                    s.requests.push(ToolRequest::UpdateDisc {
+                        disc,
+                        dragging: true,
+                    });
+                }
+            }
+            1 => {
+                let center = DVec3::from_array(disc.center);
+                if let Some(normal) = axis_from_ray(center, DISC_ARROW_MM, ro, rd) {
+                    disc.normal = normal.to_array();
+                    s.disc = Some(disc);
+                    s.requests.push(ToolRequest::UpdateDisc {
+                        disc,
+                        dragging: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn drag_end(&mut self, _handle: usize, _pointer: &Pointer) {
+        let mut s = self.shared.borrow_mut();
+        s.disc_slide_grab = None;
+        s.requests.push(ToolRequest::EndEdit);
+    }
+
+    fn overlays(&self, palette: &Palette) -> Vec<Overlay> {
+        let s = self.shared.borrow();
+        let mut out = Vec::new();
+        if s.sub_tool == ContactsSubTool::ExcludeBrush
+            && let Some((point, normal)) = s.brush_hover
+        {
+            let color = if s.effective_erase() {
+                rgb(palette.danger)
+            } else {
+                EXCLUSION_TINT
+            };
+            let lifted = point + normal.normalize_or_zero() * 0.03;
+            out.push(Overlay::Polyline {
+                points: circle_points(lifted, normal, s.brush_radius, 32),
+                closed: true,
+                color,
+                width_px: 2.0,
+            });
+        }
+        if let Some(disc) = s.disc
+            && let Some(normal) = DVec3::from_array(disc.normal).try_normalize()
+        {
+            let center = DVec3::from_array(disc.center);
+            let accent = rgb(palette.accent);
+            let u = normal.any_orthonormal_vector();
+            let v = normal.cross(u);
+            out.push(Overlay::Polyline {
+                points: circle_points(center, normal, disc.radius, 48),
+                closed: true,
+                color: accent,
+                width_px: 2.5,
+            });
+            out.push(Overlay::Polyline {
+                points: vec![
+                    (center - u * disc.radius).as_vec3(),
+                    (center + u * disc.radius).as_vec3(),
+                ],
+                closed: false,
+                color: accent,
+                width_px: 1.2,
+            });
+            out.push(Overlay::Polyline {
+                points: vec![
+                    (center - v * disc.radius).as_vec3(),
+                    (center + v * disc.radius).as_vec3(),
+                ],
+                closed: false,
+                color: accent,
+                width_px: 1.2,
+            });
+            if disc.gap > 0.005 {
+                let cut_center = center - normal * disc.gap;
+                out.push(Overlay::Polyline {
+                    points: circle_points(cut_center, normal, disc.radius, 48),
+                    closed: true,
+                    color: [0.95, 0.68, 0.24],
+                    width_px: 1.5,
+                });
+            }
+            let tip = center + normal * DISC_ARROW_MM;
+            out.push(Overlay::Polyline {
+                points: arrow_points(
+                    center.as_vec3(),
+                    normal.as_vec3(),
+                    u.as_vec3(),
+                    DISC_ARROW_MM as f32,
+                ),
+                closed: false,
+                color: accent,
+                width_px: 2.5,
+            });
+            if s.sub_tool != ContactsSubTool::ExcludeBrush {
+                out.push(Overlay::Points {
+                    points: vec![center.as_vec3(), tip.as_vec3()],
+                    color: accent,
+                    radius_px: 6.0,
+                    outline: Some([1.0; 3]),
+                });
+            }
+        }
+        out
+    }
+
+    fn labels(&self) -> Vec<WorldLabel> {
+        let s = self.shared.borrow();
+        let Some(disc) = s.disc else {
+            return Vec::new();
+        };
+        let center = DVec3::from_array(disc.center);
+        let normal = DVec3::from_array(disc.normal).normalize_or_zero();
+        vec![WorldLabel {
+            anchor: center + normal * DISC_ARROW_MM,
+            text: format!("Disc \u{b7} gap {:.2} mm", disc.gap),
+        }]
     }
 
     fn meshes(&self, palette: &Palette) -> Vec<(DrawItem, Arc<MeshData>)> {
@@ -624,8 +1270,9 @@ impl Tool for ContactsTool {
             vertex_colors: true,
             clip: false,
         };
-        self.mesh
+        self.shared
             .borrow()
+            .mesh
             .clone()
             .map(|m| (item, m))
             .into_iter()
@@ -635,7 +1282,8 @@ impl Tool for ContactsTool {
 
 /// What the step needs from the app for one frame.
 pub struct StepFrame<'a> {
-    pub case: &'a Case,
+    pub case: &'a mut Case,
+    pub history: &'a mut History,
     pub objects: &'a [SceneObject],
     /// Tooth being worked on, when the step is active.
     pub tooth: Option<Fdi>,
@@ -647,13 +1295,24 @@ pub struct StepFrame<'a> {
     pub jaw: Option<(MeshId, Arc<TriMesh>)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragKind {
+    Param(ContactParam),
+    Brush,
+    Disc,
+    DiscGap,
+    DiscRadius,
+}
+
 /// The app side of the step: worker jobs, the adapted crowns and the shown distance map.
 pub struct ContactsStep {
     pub reference: MapReference,
     map_available: bool,
-    mesh: Rc<RefCell<Option<Arc<MeshData>>>>,
+    shared: Rc<RefCell<ToolShared>>,
     wanted: Option<Shown>,
     shown: Option<Shown>,
+    shown_distances: Option<Vec<f64>>,
+    shown_exclusions: Vec<ExclusionBrushDab>,
     failed: Option<Shown>,
     /// Kind of the running job: true while adapting.
     running: Option<bool>,
@@ -671,7 +1330,7 @@ pub struct ContactsStep {
     /// The opposing jaw's mesh, copied once.
     antagonist: Option<(MeshId, Arc<TriMesh>)>,
     next_group: u64,
-    drag: Option<(ContactParam, EditGroup)>,
+    drag: Option<(DragKind, EditGroup)>,
     repaint: Option<egui::Context>,
 }
 
@@ -690,11 +1349,13 @@ impl ContactsStep {
     pub fn new(repaint: Option<egui::Context>) -> Self {
         let (tx, rx) = channel();
         Self {
-            mesh: Rc::default(),
+            shared: Rc::default(),
             reference: MapReference::All,
             map_available: false,
             wanted: None,
             shown: None,
+            shown_distances: None,
+            shown_exclusions: Vec::new(),
             failed: None,
             running: None,
             tx,
@@ -718,8 +1379,36 @@ impl ContactsStep {
 
     pub fn tool(&self) -> Box<dyn Tool> {
         Box::new(ContactsTool {
-            mesh: self.mesh.clone(),
+            shared: self.shared.clone(),
         })
+    }
+
+    /// Updates whether the Shift modifier is held (inverts the exclude brush between Paint/Erase).
+    pub fn set_shift_held(&self, shift: bool) {
+        self.shared.borrow_mut().shift_held = shift;
+    }
+
+    /// Switches the active interactive sub-tool in the Contacts step.
+    pub fn set_sub_tool(&mut self, sub_tool: ContactsSubTool) {
+        let mut s = self.shared.borrow_mut();
+        s.sub_tool = sub_tool;
+        if sub_tool != ContactsSubTool::ExcludeBrush {
+            s.brush_hover = None;
+            s.last_stroke_point = None;
+        }
+    }
+
+    /// Sets whether the exclude brush erases instead of painting.
+    pub fn set_brush_erase(&mut self, erase: bool) {
+        self.shared.borrow_mut().brush_erase = erase;
+    }
+
+    /// Sets the exclude brush radius in millimetres.
+    pub fn set_brush_radius(&mut self, radius: f64) {
+        if radius.is_finite() {
+            self.shared.borrow_mut().brush_radius =
+                radius.clamp(BRUSH_MIN_RADIUS_MM, BRUSH_MAX_RADIUS_MM);
+        }
     }
 
     /// A job is running or the shown map is out of date.
@@ -735,7 +1424,7 @@ impl ContactsStep {
                 .design
                 .teeth
                 .get(&tooth)
-                .map(|t| t.contacts)
+                .map(|t| t.contacts.clone())
                 .unwrap_or_default(),
             jaw: crate::margin_step::arch_scan(objects, tooth)?,
             antagonist: antagonist_scan(objects, tooth).map(|o| o.id),
@@ -785,7 +1474,7 @@ impl ContactsStep {
             .design
             .teeth
             .get(&tooth)
-            .map(|t| t.contacts)
+            .map(|t| t.contacts.clone())
             .unwrap_or_default();
         let current_stamp = base.and_then(|b| Self::stamp(case, objects, tooth, b));
         let current = base.and_then(|b| self.current(case, objects, tooth, b));
@@ -800,6 +1489,7 @@ impl ContactsStep {
             Some(false) => Some("Measuring distances\u{2026}"),
             None => None,
         });
+        let s = self.shared.borrow();
         ContactsCard {
             reference: self.reference,
             map_available: self
@@ -809,7 +1499,13 @@ impl ContactsStep {
                 .map(|_| self.map_available),
             tooth,
             has_crown: base.is_some(),
+            mode: contacts.mode,
             values: ContactParam::ALL.map(|p| p.get(&contacts)),
+            sub_tool: s.sub_tool,
+            brush_radius: s.brush_radius,
+            brush_erase: s.brush_erase,
+            exclusion_count: contacts.exclusions.len(),
+            disc: contacts.disc,
             report: current.map(|a| a.report),
             outdated: current.is_none() && self.adapted.contains_key(&tooth),
             antagonist: antagonist_scan(objects, tooth).is_some(),
@@ -823,6 +1519,29 @@ impl ContactsStep {
         }
     }
 
+    fn drag_group(
+        &mut self,
+        kind: DragKind,
+        dragging: bool,
+        history: &mut History,
+    ) -> Option<EditGroup> {
+        if dragging {
+            match self.drag {
+                Some((k, g)) if k == kind => Some(g),
+                _ => {
+                    self.end_drag(history);
+                    self.next_group += 1;
+                    let g = EditGroup(self.next_group);
+                    self.drag = Some((kind, g));
+                    Some(g)
+                }
+            }
+        } else {
+            self.end_drag(history);
+            None
+        }
+    }
+
     /// Sets `param` of `tooth`; `dragging` merges the changes of one drag into one undo step.
     pub fn set_param(
         &mut self,
@@ -833,34 +1552,208 @@ impl ContactsStep {
         value: f64,
         dragging: bool,
     ) {
-        let group = if dragging {
-            match self.drag {
-                Some((p, g)) if p == param => Some(g),
-                _ => {
-                    self.end_drag(history);
-                    self.next_group += 1;
-                    let g = EditGroup(self.next_group);
-                    self.drag = Some((param, g));
-                    Some(g)
-                }
-            }
-        } else {
-            self.end_drag(history);
-            None
-        };
+        let group = self.drag_group(DragKind::Param(param), dragging, history);
         set_param(design, history, tooth, param, value, group);
     }
 
-    /// A slider drag ended.
+    /// Sets the adaptation mode (plain cut vs shape-preserving) for `tooth`.
+    pub fn set_mode(
+        &mut self,
+        design: &mut Design,
+        history: &mut History,
+        tooth: Fdi,
+        mode: ContactAdaptMode,
+    ) {
+        self.end_drag(history);
+        set_mode(design, history, tooth, mode);
+    }
+
+    /// Clears all painted exclusion regions on `tooth`.
+    pub fn clear_exclusions(&mut self, design: &mut Design, history: &mut History, tooth: Fdi) {
+        self.end_drag(history);
+        clear_exclusions(design, history, tooth);
+    }
+
+    /// Places an interproximal cutting disc on the mesial (`true`) or distal (`false`) side of
+    /// `tooth`'s crown, preserving the current disc's gap/radius if one already existed.
+    pub fn place_disc(
+        &mut self,
+        design: &mut Design,
+        history: &mut History,
+        tooth: Fdi,
+        crown: &TriMesh,
+        mesial: DVec3,
+        mesial_side: bool,
+    ) {
+        self.end_drag(history);
+        let existing = design.teeth.get(&tooth).and_then(|t| t.contacts.disc);
+        let gap = existing.map_or(DISC_DEFAULT_GAP_MM, |d| d.gap);
+        let radius = existing.map_or(DISC_DEFAULT_RADIUS_MM, |d| d.radius);
+        let axis = design
+            .teeth
+            .get(&tooth)
+            .and_then(|t| t.insertion_axis)
+            .unwrap_or(DVec3::ZERO);
+        if let Some(disc) = default_disc_for_crown(crown, mesial, axis, mesial_side, gap, radius) {
+            let label = if mesial_side {
+                "Place mesial cutting disc"
+            } else {
+                "Place distal cutting disc"
+            };
+            set_disc(design, history, tooth, Some(disc), label, None);
+            self.set_sub_tool(ContactsSubTool::CuttingDisc);
+        }
+    }
+
+    /// Removes the cutting disc from `tooth`.
+    pub fn remove_disc(&mut self, design: &mut Design, history: &mut History, tooth: Fdi) {
+        self.end_drag(history);
+        set_disc(design, history, tooth, None, "Remove cutting disc", None);
+    }
+
+    /// Reverses which side of the cutting disc is trimmed.
+    pub fn flip_disc(&mut self, design: &mut Design, history: &mut History, tooth: Fdi) {
+        self.end_drag(history);
+        let Some(mut disc) = design.teeth.get(&tooth).and_then(|t| t.contacts.disc) else {
+            return;
+        };
+        disc.normal = (-DVec3::from_array(disc.normal)).to_array();
+        set_disc(
+            design,
+            history,
+            tooth,
+            Some(disc),
+            "Flip cutting disc side",
+            None,
+        );
+    }
+
+    /// Aligns the cutting disc plane parallel to the tooth's insertion axis.
+    pub fn align_disc_to_axis(&mut self, design: &mut Design, history: &mut History, tooth: Fdi) {
+        self.end_drag(history);
+        let Some(mut disc) = design.teeth.get(&tooth).and_then(|t| t.contacts.disc) else {
+            return;
+        };
+        let Some(axis) = design
+            .teeth
+            .get(&tooth)
+            .and_then(|t| t.insertion_axis)
+            .and_then(|a| a.try_normalize())
+        else {
+            return;
+        };
+        let n = DVec3::from_array(disc.normal);
+        let projected = n - axis * n.dot(axis);
+        if let Some(aligned) = projected.try_normalize() {
+            disc.normal = aligned.to_array();
+            set_disc(
+                design,
+                history,
+                tooth,
+                Some(disc),
+                "Align cutting disc to insertion axis",
+                None,
+            );
+        }
+    }
+
+    /// Sets the requested clearance behind the cutting disc plane, in mm.
+    pub fn set_disc_gap(
+        &mut self,
+        design: &mut Design,
+        history: &mut History,
+        tooth: Fdi,
+        gap: f64,
+        dragging: bool,
+    ) {
+        let Some(mut disc) = design.teeth.get(&tooth).and_then(|t| t.contacts.disc) else {
+            return;
+        };
+        let gap = ((gap * 100.0).round() / 100.0).clamp(DISC_MIN_GAP_MM, DISC_MAX_GAP_MM);
+        disc.gap = gap;
+        let group = self.drag_group(DragKind::DiscGap, dragging, history);
+        set_disc(
+            design,
+            history,
+            tooth,
+            Some(disc),
+            &format!("Set disc gap {gap:.2} mm"),
+            group,
+        );
+    }
+
+    /// Sets the active radius of the cutting disc, in mm.
+    pub fn set_disc_radius(
+        &mut self,
+        design: &mut Design,
+        history: &mut History,
+        tooth: Fdi,
+        radius: f64,
+        dragging: bool,
+    ) {
+        let Some(mut disc) = design.teeth.get(&tooth).and_then(|t| t.contacts.disc) else {
+            return;
+        };
+        let radius = ((radius * 10.0).round() / 10.0).clamp(DISC_MIN_RADIUS_MM, DISC_MAX_RADIUS_MM);
+        disc.radius = radius;
+        let group = self.drag_group(DragKind::DiscRadius, dragging, history);
+        set_disc(
+            design,
+            history,
+            tooth,
+            Some(disc),
+            &format!("Set disc radius {radius:.1} mm"),
+            group,
+        );
+    }
+
+    /// A slider, brush or disc drag ended.
     pub fn end_drag(&mut self, history: &mut History) {
         if self.drag.take().is_some() {
             history.end_group();
         }
     }
 
-    /// Runs one frame: adapts the crown once per new Anatomy crown (and on request) and keeps
-    /// the distance map of the shown crown up to date.
+    /// Runs one frame: drains viewport brush/disc edits, adapts the crown once per new Anatomy
+    /// crown (and on request) and keeps the distance map of the shown crown up to date.
     pub fn update(&mut self, f: StepFrame<'_>) {
+        // Apply any interactive brush dabs or cutting disc drags emitted by ContactsTool.
+        let requests = std::mem::take(&mut self.shared.borrow_mut().requests);
+        if let Some(tooth) = f.tooth {
+            for req in requests {
+                match req {
+                    ToolRequest::BrushDab {
+                        point,
+                        radius,
+                        erase,
+                        dragging,
+                    } => {
+                        let group = self.drag_group(DragKind::Brush, dragging, f.history);
+                        apply_brush_dab(
+                            &mut f.case.design,
+                            f.history,
+                            tooth,
+                            point,
+                            radius,
+                            erase,
+                            group,
+                        );
+                    }
+                    ToolRequest::UpdateDisc { disc, dragging } => {
+                        let group = self.drag_group(DragKind::Disc, dragging, f.history);
+                        set_disc(
+                            &mut f.case.design,
+                            f.history,
+                            tooth,
+                            Some(disc),
+                            "Move cutting disc",
+                            group,
+                        );
+                    }
+                    ToolRequest::EndEdit => self.end_drag(f.history),
+                }
+            }
+        }
         while let Ok(message) = self.rx.try_recv() {
             self.running = None;
             match message {
@@ -875,7 +1768,9 @@ impl ContactsStep {
                         self.adapted.remove(&o.shown.tooth);
                         self.notes.insert(o.shown.tooth, note);
                     }
-                    *self.mesh.borrow_mut() = Some(o.mesh);
+                    self.shared.borrow_mut().mesh = Some(o.mesh);
+                    self.shown_distances = Some(o.distances);
+                    self.shown_exclusions = o.exclusions;
                     self.shown = Some(o.shown);
                 }
                 Err((tooth, shown, e)) => {
@@ -890,7 +1785,12 @@ impl ContactsStep {
         let Some(((tooth, (base, mesial)), (jaw_id, jaw))) = inputs else {
             self.wanted = None;
             self.shown = None;
-            *self.mesh.borrow_mut() = None;
+            self.shown_distances = None;
+            self.shown_exclusions.clear();
+            let mut s = self.shared.borrow_mut();
+            s.mesh = None;
+            s.disc = None;
+            s.set_pick_crown(None);
             return;
         };
         let Some(stamp) = Self::stamp(f.case, f.objects, tooth, &base) else {
@@ -912,6 +1812,11 @@ impl ContactsStep {
             .get(&tooth)
             .filter(|a| a.stamp == stamp)
             .map_or(base.clone(), |a| a.crown.clone());
+        {
+            let mut s = self.shared.borrow_mut();
+            s.set_pick_crown(Some(&crown));
+            s.disc = stamp.contacts.disc;
+        }
         let wanted = Shown {
             reference: self.reference,
             tooth,
@@ -921,13 +1826,25 @@ impl ContactsStep {
         };
         if self.shown.as_ref().is_some_and(|s| s != &wanted) {
             self.shown = None;
-            *self.mesh.borrow_mut() = None;
+            self.shown_distances = None;
+            self.shown_exclusions.clear();
+            self.shared.borrow_mut().mesh = None;
+        } else if self.shown.as_ref() == Some(&wanted)
+            && self.shown_exclusions != stamp.contacts.exclusions
+            && let Some(distances) = self.shown_distances.as_deref()
+            && let Ok(recolored) =
+                build_colored_mesh(&wanted.crown.mesh, distances, &stamp.contacts.exclusions)
+        {
+            // Immediate visual feedback while painting or erasing exclusions.
+            self.shared.borrow_mut().mesh = Some(Arc::new(recolored));
+            self.shown_exclusions = stamp.contacts.exclusions.clone();
         }
         self.wanted = Some(wanted.clone());
         if self.running.is_some() {
             return;
         }
         let auto = self.auto.get(&tooth).is_none_or(|b| !Arc::ptr_eq(b, &base));
+        let exclusions = stamp.contacts.exclusions.clone();
         let adapt = if auto || self.adapt_requested {
             let (Some(surface), Some(_)) = (f.surface.clone(), f.prep.as_ref()) else {
                 return; // The inner surface is on its way.
@@ -956,6 +1873,7 @@ impl ContactsStep {
         let job = Job {
             shown: wanted,
             adapt,
+            exclusions,
             jaw,
             antagonist,
             prep,
@@ -984,8 +1902,9 @@ impl ContactsStep {
 mod tests {
     use super::*;
     use dentcraft_design::synthetic::{ToothParams, crown_template, prepared_tooth, rounded_box};
-    use dentcraft_design::{InnerSurfaceParams, auto_placement, build_crown, inner_surface};
-    use std::f64::consts::TAU;
+    use dentcraft_design::{
+        InnerSurfaceParams, adapt_to_neighbours, auto_placement, build_crown, inner_surface,
+    };
 
     fn t(code: u8) -> Fdi {
         Fdi::new(code).unwrap()
@@ -1332,11 +2251,14 @@ mod tests {
                 map_available: true,
                 shown: shown.clone(),
                 mesh,
+                distances: vec![],
+                exclusions: vec![],
                 adapted: None,
                 note: Some((stamp.clone(), note.clone())),
             }))
             .unwrap();
         let mut case = Case::new("test");
+        let mut history = History::default();
         let objects = vec![crate::objects::SceneObject {
             id: MeshId(1),
             name: "lower.stl".to_owned(),
@@ -1353,7 +2275,8 @@ mod tests {
             })),
         }];
         step.update(StepFrame {
-            case: &case,
+            case: &mut case,
+            history: &mut history,
             objects: &objects,
             tooth: Some(t(36)),
             placed: Some((base.clone(), DVec3::X)),
@@ -1376,5 +2299,109 @@ mod tests {
             .proximal_contact = -0.05;
         let updated = step.card(&case, &objects, t(36), Some(&base), None);
         assert_eq!(updated.note, None);
+    }
+
+    #[test]
+    fn mode_exclusions_and_cutting_disc_are_undoable() {
+        let mut design = Design::default();
+        let mut history = History::default();
+        let mut step = ContactsStep::new(None);
+        let tooth = t(36);
+
+        // G6a: adaptation mode toggle.
+        step.set_mode(&mut design, &mut history, tooth, ContactAdaptMode::PlainCut);
+        assert_eq!(
+            design.teeth[&tooth].contacts.mode,
+            ContactAdaptMode::PlainCut
+        );
+        history.undo(&mut design);
+        assert!(design.teeth.is_empty());
+
+        // G6c: paint stroke merges into one undo step, erase removes touched dabs, clear empties.
+        let group = step.drag_group(DragKind::Brush, true, &mut history);
+        apply_brush_dab(
+            &mut design,
+            &mut history,
+            tooth,
+            DVec3::new(1.0, 0.0, 0.0),
+            1.5,
+            false,
+            group,
+        );
+        apply_brush_dab(
+            &mut design,
+            &mut history,
+            tooth,
+            DVec3::new(3.0, 0.0, 0.0),
+            1.5,
+            false,
+            group,
+        );
+        step.end_drag(&mut history);
+        assert_eq!(design.teeth[&tooth].contacts.exclusions.len(), 2);
+        apply_brush_dab(
+            &mut design,
+            &mut history,
+            tooth,
+            DVec3::new(1.0, 0.0, 0.0),
+            1.0,
+            true,
+            None,
+        );
+        assert_eq!(design.teeth[&tooth].contacts.exclusions.len(), 1);
+        step.clear_exclusions(&mut design, &mut history, tooth);
+        assert!(design.teeth.is_empty());
+        history.undo(&mut design);
+        assert_eq!(design.teeth[&tooth].contacts.exclusions.len(), 1);
+
+        // G6d: placing, flipping, aligning, adjusting and removing cutting disc.
+        let crown = TriMesh::new(
+            vec![
+                DVec3::new(-4.0, 0.0, 2.0),
+                DVec3::new(4.5, 0.0, 2.0),
+                DVec3::new(0.0, 3.0, 5.0),
+            ],
+            vec![[0, 1, 2]],
+        );
+        design.teeth.entry(tooth).or_default().insertion_axis = Some(DVec3::Z);
+        step.place_disc(&mut design, &mut history, tooth, &crown, DVec3::X, true);
+        let placed = design.teeth[&tooth].contacts.disc.unwrap();
+        assert_eq!(placed.center, [4.5, 0.0, 2.0]);
+        assert_eq!(placed.normal, [1.0, 0.0, 0.0]);
+        step.flip_disc(&mut design, &mut history, tooth);
+        assert_eq!(
+            design.teeth[&tooth].contacts.disc.unwrap().normal,
+            [-1.0, 0.0, 0.0]
+        );
+        step.set_disc_gap(&mut design, &mut history, tooth, 0.12, false);
+        assert!((design.teeth[&tooth].contacts.disc.unwrap().gap - 0.12).abs() < 1e-9);
+        step.set_disc_radius(&mut design, &mut history, tooth, 7.0, false);
+        assert!((design.teeth[&tooth].contacts.disc.unwrap().radius - 7.0).abs() < 1e-9);
+        step.remove_disc(&mut design, &mut history, tooth);
+        assert!(design.teeth[&tooth].contacts.disc.is_none());
+    }
+
+    #[test]
+    fn slide_along_line_tracks_ray_and_rejects_parallel() {
+        let t =
+            slide_along_line(DVec3::ZERO, DVec3::X, DVec3::new(3.0, 5.0, 0.0), -DVec3::Y).unwrap();
+        assert!((t - 3.0).abs() < 1e-9, "{t}");
+        let tilted = slide_along_line(
+            DVec3::ZERO,
+            DVec3::X,
+            DVec3::new(0.0, 5.0, 0.0),
+            DVec3::new(1.0, -1.0, 0.0),
+        )
+        .unwrap();
+        assert!((tilted - 5.0).abs() < 1e-9, "{tilted}");
+        assert!(slide_along_line(DVec3::ZERO, DVec3::X, DVec3::ZERO, DVec3::X).is_none());
+        assert!(slide_along_line(DVec3::ZERO, DVec3::ZERO, DVec3::ZERO, DVec3::Y).is_none());
+    }
+
+    #[test]
+    fn exclusion_tint_is_green_and_distinct_from_distance_map() {
+        let red = distance_color(-0.1);
+        let tinted = tint_excluded(red);
+        assert!(tinted[1] > tinted[0] && tinted[1] > tinted[2], "{tinted:?}");
     }
 }

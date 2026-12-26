@@ -7,7 +7,8 @@ mod tooth;
 
 pub use case::{Case, CaseFileError, CaseIssue, Connector, RestorationKind, Scan, ScanRole, Unit};
 pub use design::{
-    AnatomyDesign, ContactDesign, Design, InnerSurfaceOverrides, JawFrame, ToothDesign,
+    AnatomyDesign, ContactAdaptMode, ContactDesign, ContactDisc, Design, ExclusionBrushDab,
+    InnerSurfaceOverrides, JawFrame, ToothDesign,
 };
 pub use material::Material;
 pub use tooth::{Arch, Fdi, InvalidFdi, ToothType};
