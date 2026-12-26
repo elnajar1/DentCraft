@@ -48,12 +48,17 @@ section-step = Step
 ## Case setup
 
 case-setup-title = Case setup
-case-setup-intro = Choose the teeth and their restorations, the material, and the role of each scan.
+case-setup-intro = Choose the teeth, add the scans, and pick a material.
 case-setup-start = Start design
-case-setup-start-tip = Go to the design
+case-setup-start-tip = Close Case setup and go to the first unfinished design step
 case-setup-close = Close
 case-setup-close-tip = Close the case setup; the toolbar opens it again
+case-setup-missing-teeth = Choose a tooth
+case-setup-missing-jaw-scan = Add the scan of the prepared jaw
+case-setup-loading-scans = Loading scans…
 case-name-hint = Case name
+recent-cases-title = Recent cases
+recent-cases-not-found = not found
 teeth-units =
     { $count ->
         [one] { $count } unit
@@ -117,9 +122,13 @@ material-cement-gap = Cement gap
 material-min-occlusal = Min occlusal
 material-min-wall = Min wall
 material-min-connector = Min connector
+material-more = More
 
 ## Scans
 
+scans-add = Add scans…
+scans-drop-hint = Or drop STL, PLY or OBJ files onto the window.
+scans-drop-release = Release to import
 scans-import-tip = Import scans…
 scans-empty = No scans yet. Import or drop STL, PLY or OBJ files.
 scan-colour = Colour
