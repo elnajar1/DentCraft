@@ -143,3 +143,13 @@ margin-close = Cerrar margen
 margin-close-tip = Cerrar el contorno y guardar el margen trazado (Intro)
 margin-undo-point = Deshacer punto
 margin-undo-point-tip = Quitar el último punto (Ctrl+Z)
+
+## Tooth library (Anatomy step)
+
+library-crowns-from = Coronas de:
+library-parametric = Paramétrica (integrada)
+library-previous = Biblioteca dental anterior
+library-next = Biblioteca dental siguiente
+library-pick-tip = Biblioteca dental con la que se diseñan las coronas: la carpeta que usted eligió y las bibliotecas dentales junto a ella
+library-choose-tip = Elija una carpeta de biblioteca dental (una carpeta con library.json). Se recordará en el próximo inicio.
+library-choose-title = Elija una carpeta de biblioteca dental

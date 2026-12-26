@@ -44,6 +44,7 @@ use crate::step_parameters;
 use crate::theme::{self, Palette, RADIUS_LG, SIZE_SMALL, ThemeKind};
 use crate::toolbar::{self, Command, ToolbarView, WorkspaceMenu};
 use crate::tools::{self, MEASURE, Measure, Tools};
+use crate::tooth_library::{self, LibraryChoice};
 use crate::tooth_view::{self, FrameTrigger};
 use crate::viewport::Viewport;
 use crate::widgets::{Icon, icon_button, paint_icon, small_button};
@@ -194,6 +195,9 @@ pub struct DentCraftApp {
     theme: ThemeKind,
     /// Interface language, saved with the other app settings.
     language: Language,
+    /// The tooth library chosen in the app, saved with the other app settings. A library given
+    /// on the command line is used for its run without replacing this.
+    library_choice: LibraryChoice,
     case: Case,
     objects: Vec<SceneObject>,
     next_id: u64,
@@ -341,6 +345,13 @@ impl DentCraftApp {
             .and_then(|k| Language::from_key(&k));
         let language = start.language.or(stored_language).unwrap_or_default();
         i18n::set_language(language);
+        let library_choice = storage
+            .map(|s| LibraryChoice::read(|key| s.get_string(key)))
+            .unwrap_or_default();
+        let library_dir = tooth_library::startup_folder(start.tooth_library, &library_choice);
+        let library_folder = library_dir
+            .clone()
+            .or_else(|| library_choice.folder.clone());
 
         let initial_view = start.view.unwrap_or(ViewPreset::Occlusal);
         let case = Case::new(UNTITLED);
@@ -353,6 +364,7 @@ impl DentCraftApp {
         let mut app = Self {
             theme,
             language,
+            library_choice,
             session: Session::for_case(&case),
             workflow_error: None,
             expert_mode: start.expert_open,
@@ -384,10 +396,14 @@ impl DentCraftApp {
                 inner.set_section(start.section);
                 inner
             },
-            anatomy: AnatomyStep::new(
-                Some(cc.egui_ctx.clone()),
-                LibrarySource::load(start.tooth_library.as_deref()),
-            ),
+            anatomy: {
+                let mut anatomy = AnatomyStep::new(
+                    Some(cc.egui_ctx.clone()),
+                    LibrarySource::load(library_dir.as_deref()),
+                );
+                anatomy.list_libraries(library_folder.as_deref());
+                anatomy
+            },
             pontic: PonticStep::new(Some(cc.egui_ctx.clone())),
             design_objects: DesignObjects::default(),
             parts: Vec::new(),
@@ -549,6 +565,15 @@ impl DentCraftApp {
                 file: o.path.clone(),
             })
             .collect();
+    }
+
+    /// Designs from the tooth library in `dir`, or the parametric crowns for `None`, and
+    /// remembers the choice for the next start.
+    fn select_library(&mut self, dir: Option<PathBuf>) {
+        self.library_choice.select(dir.clone());
+        self.anatomy.set_library(dir);
+        self.anatomy
+            .list_libraries(self.library_choice.folder.as_deref());
     }
 
     fn fail(&mut self, message: String) {
@@ -901,6 +926,21 @@ impl DentCraftApp {
             }
             StepAction::ToggleSection => {
                 self.inner.toggle_section();
+                return;
+            }
+            StepAction::PickLibrary(index) => {
+                if let Some(entry) = self.anatomy.library_entry(index) {
+                    self.select_library(entry);
+                }
+                return;
+            }
+            StepAction::ChooseLibraryFolder => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title(tr!("library-choose-title"))
+                    .pick_folder()
+                {
+                    self.select_library(Some(dir));
+                }
                 return;
             }
             StepAction::SetSimplify(on) => {
@@ -3903,6 +3943,8 @@ impl eframe::App for DentCraftApp {
             storage.set_string(THEME_KEY, self.theme.key().to_owned());
             storage.set_string(LANGUAGE_KEY, self.language.key().to_owned());
             storage.set_string(SECTIONS_KEY, self.sections.to_key());
+            self.library_choice
+                .write(|key, value| storage.set_string(key, value));
         }
     }
 

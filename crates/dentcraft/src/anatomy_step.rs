@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -31,6 +31,7 @@ use crate::history::{EditGroup, History};
 use crate::inner_step::describe;
 use crate::theme::Palette;
 use crate::tools::{Tool, rgb};
+use crate::tooth_library;
 use crate::workflow_panel::AnatomyCard;
 
 /// Name of the anatomy tool.
@@ -280,6 +281,9 @@ struct Key {
     forward: Option<DVec3>,
     min_occlusal: f64,
     min_wall: f64,
+    /// Which loaded library the crown is built from: a crown from a library since replaced is
+    /// dropped.
+    library: u64,
 }
 
 impl PartialEq for Key {
@@ -290,6 +294,7 @@ impl PartialEq for Key {
             && self.forward == o.forward
             && self.min_occlusal == o.min_occlusal
             && self.min_wall == o.min_wall
+            && self.library == o.library
     }
 }
 
@@ -564,6 +569,8 @@ pub struct StepFrame<'a> {
 #[derive(Clone, Default)]
 pub struct LibrarySource {
     library: Option<Arc<ToothLibrary>>,
+    /// The library folder; `None` for the parametric crowns.
+    dir: Option<PathBuf>,
     /// The library folder's name; `None` for the parametric crowns.
     name: Option<String>,
     /// Why the library could not be loaded.
@@ -592,11 +599,13 @@ impl LibrarySource {
         match ToothLibrary::load(dir) {
             Ok(library) => Self {
                 library: Some(Arc::new(library)),
+                dir: Some(dir.into()),
                 name: Some(name),
                 error: None,
             },
             Err(e) => Self {
                 library: None,
+                dir: Some(dir.into()),
                 name: Some(name),
                 error: Some(format!(
                     "The tooth library {} could not be loaded: {e}",
@@ -676,6 +685,32 @@ pub struct AnatomyStep {
     notes: BTreeMap<Fdi, String>,
     /// A tooth's first crown was built since the app last asked: the view should take it in.
     new_crown: bool,
+    /// Bumped whenever another library replaces `library`.
+    library_gen: u64,
+    /// The libraries the card's drop-down offers; `None` is the parametric crowns.
+    libraries: Vec<Option<PathBuf>>,
+    loader: LibraryLoader,
+}
+
+/// Loads a tooth library chosen in the app on a worker; the latest request wins.
+struct LibraryLoader {
+    tx: Sender<(u64, LibrarySource)>,
+    rx: Receiver<(u64, LibrarySource)>,
+    request: u64,
+    /// The folder being loaded.
+    pending: Option<PathBuf>,
+}
+
+impl LibraryLoader {
+    fn new() -> Self {
+        let (tx, rx) = channel();
+        Self {
+            tx,
+            rx,
+            request: 0,
+            pending: None,
+        }
+    }
 }
 
 impl AnatomyStep {
@@ -700,7 +735,68 @@ impl AnatomyStep {
             framed: BTreeSet::new(),
             notes: BTreeMap::new(),
             new_crown: false,
+            library_gen: 0,
+            libraries: vec![None],
+            loader: LibraryLoader::new(),
         }
+    }
+
+    /// Fills the drop-down from `folder`, the folder last chosen, and its sibling libraries.
+    pub fn list_libraries(&mut self, folder: Option<&Path>) {
+        let active = self
+            .loader
+            .pending
+            .as_deref()
+            .or(self.library.dir.as_deref());
+        self.libraries = tooth_library::entries(folder, active);
+    }
+
+    /// The drop-down's entry `index`: `Some(None)` for the parametric crowns.
+    pub fn library_entry(&self, index: usize) -> Option<Option<PathBuf>> {
+        self.libraries.get(index).cloned()
+    }
+
+    /// Designs from the library in `dir`, or the parametric crowns for `None`: a folder is loaded
+    /// on a worker, then every crown is built again from it.
+    pub fn set_library(&mut self, dir: Option<PathBuf>) {
+        self.loader.request += 1;
+        self.loader.pending = None;
+        let Some(dir) = dir else {
+            self.use_library(LibrarySource::default());
+            return;
+        };
+        self.loader.pending = Some(dir.clone());
+        let request = self.loader.request;
+        let tx = self.loader.tx.clone();
+        let repaint = self.repaint.clone();
+        crate::crash::spawn_worker(
+            "tooth-library",
+            move || LibrarySource::load(Some(&dir)),
+            move |result| {
+                let source = result.unwrap_or_else(|e| LibrarySource {
+                    error: Some(format!("The tooth library could not be loaded: {e}")),
+                    ..LibrarySource::default()
+                });
+                let _ = tx.send((request, source));
+                if let Some(ctx) = repaint {
+                    ctx.request_repaint();
+                }
+            },
+        );
+    }
+
+    /// Replaces the library and forgets every crown built from the one before.
+    fn use_library(&mut self, library: LibrarySource) {
+        self.library = library;
+        self.library_gen += 1;
+        self.built.clear();
+        self.notes.clear();
+        self.wanted = None;
+        self.shown = None;
+        self.failed = None;
+        self.report = None;
+        self.error = None;
+        *self.mesh.borrow_mut() = None;
     }
 
     /// Display label for the active tooth library (folder name or parametric fallback).
@@ -768,7 +864,11 @@ impl AnatomyStep {
 
     /// Forgets the open case's crown, jobs and error.
     pub fn reset(&mut self) {
-        *self = Self::new(self.repaint.take(), self.library.clone());
+        let mut fresh = Self::new(self.repaint.take(), self.library.clone());
+        fresh.library_gen = self.library_gen;
+        fresh.libraries = std::mem::take(&mut self.libraries);
+        std::mem::swap(&mut fresh.loader, &mut self.loader);
+        *self = fresh;
     }
 
     pub fn tool(&self) -> Box<dyn Tool> {
@@ -785,7 +885,9 @@ impl AnatomyStep {
 
     /// A job is running or the shown crown is out of date.
     pub fn busy(&self) -> bool {
-        self.running || (self.wanted.is_some() && self.wanted != self.shown && !self.stuck())
+        self.running
+            || self.loader.pending.is_some()
+            || (self.wanted.is_some() && self.wanted != self.shown && !self.stuck())
     }
 
     fn stuck(&self) -> bool {
@@ -830,7 +932,21 @@ impl AnatomyStep {
                 .map(|r| (r.min_thickness, r.thickened_area)),
             busy,
             library: self.library.label(),
-            library_error: self.library.error.clone(),
+            libraries: self
+                .libraries
+                .iter()
+                .map(|e| tooth_library::label(e.as_deref()))
+                .collect(),
+            library_index: {
+                let active = self.loader.pending.as_ref().or(self.library.dir.as_ref());
+                self.libraries.iter().position(|e| e.as_ref() == active)
+            },
+            library_loading: self.loader.pending.is_some(),
+            library_error: self
+                .library
+                .error
+                .clone()
+                .filter(|_| self.loader.pending.is_none()),
             library_note: self.notes.get(&tooth).cloned(),
             error: inner_error.or_else(|| self.error.clone().filter(|_| current)),
         }
@@ -873,9 +989,18 @@ impl AnatomyStep {
 
     /// Runs one frame: follows the inner surface and the anatomy, starts and finishes jobs.
     pub fn update(&mut self, f: StepFrame<'_>) {
+        while let Ok((request, source)) = self.loader.rx.try_recv() {
+            if request == self.loader.request {
+                self.loader.pending = None;
+                self.use_library(source);
+            }
+        }
         while let Ok(message) = self.rx.try_recv() {
             self.running = false;
             match message {
+                // Built from a library since replaced.
+                Ok(Outcome { ref key, .. }) | Err((ref key, _))
+                    if key.library != self.library_gen => {}
                 Ok(o) => {
                     match &o.note {
                         Some(note) => self.notes.insert(o.key.tooth, note.clone()),
@@ -920,6 +1045,7 @@ impl AnatomyStep {
             forward: design.jaw_frame.map(|j| DVec3::from_array(j.forward)),
             min_occlusal: material.min_occlusal_thickness,
             min_wall: material.min_wall_thickness,
+            library: self.library_gen,
         });
         if wanted.as_ref().map(|k| k.tooth) != self.shown.as_ref().map(|k| k.tooth) {
             // Another tooth (or no surface): drop the other crown now.
@@ -934,7 +1060,11 @@ impl AnatomyStep {
         let Some(key) = self.wanted.clone() else {
             return;
         };
-        if self.running || self.shown.as_ref() == Some(&key) || self.stuck() {
+        if self.running
+            || self.loader.pending.is_some()
+            || self.shown.as_ref() == Some(&key)
+            || self.stuck()
+        {
             return;
         }
         self.running = true;
@@ -1252,6 +1382,84 @@ mod tests {
         assert!(err.contains("could not be loaded"), "{err}");
     }
 
+    #[test]
+    fn library_switch_to_a_broken_folder_shows_its_error_and_parametric_goes_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-anatomy-step-broken-library-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("library.json"), "not a manifest").unwrap();
+        let case = Case::new("x");
+        let frame = |case| StepFrame {
+            case,
+            tooth: None,
+            surface: None,
+        };
+        let mut step = AnatomyStep::new(None, LibrarySource::default());
+        step.list_libraries(Some(&dir));
+        step.set_library(Some(dir.clone()));
+        assert!(step.busy(), "the folder loads on a worker");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while step.busy() {
+            assert!(std::time::Instant::now() < deadline, "library load hung");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            step.update(frame(&case));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let card = step.card(&case, t(11), false, None);
+        let error = card
+            .library_error
+            .expect("a broken library shows its error");
+        assert!(error.contains("could not be loaded"), "{error}");
+        assert_eq!(card.library_index, Some(1));
+        assert_eq!(card.libraries.len(), 2);
+
+        step.set_library(None);
+        let card = step.card(&case, t(11), false, None);
+        assert_eq!(card.library_error, None);
+        assert_eq!(card.library_index, Some(0));
+        assert_eq!(card.library, PARAMETRIC_LIBRARY_LABEL);
+        assert!(!step.busy());
+    }
+
+    #[test]
+    fn library_switch_drops_a_crown_built_from_the_library_before() {
+        let case = Case::new("x");
+        let tooth = t(36);
+        let outcome = |library| {
+            let key = Key {
+                tooth,
+                surface: synthetic_inner(),
+                anatomy: AnatomyDesign::default(),
+                forward: Some(DVec3::Y),
+                min_occlusal: 1.0,
+                min_wall: 0.6,
+                library,
+            };
+            run(key, Stamp::of(&case, tooth), &LibrarySource::default()).unwrap()
+        };
+        let frame = StepFrame {
+            case: &case,
+            tooth: None,
+            surface: None,
+        };
+        let mut step = AnatomyStep::new(None, LibrarySource::default());
+        let stale = outcome(step.library_gen);
+        step.set_library(None);
+        step.tx.send(Ok(stale)).unwrap();
+        step.update(frame);
+        assert!(step.crown(&case, tooth).is_none(), "stale crown kept");
+        let current = outcome(step.library_gen);
+        step.tx.send(Ok(current)).unwrap();
+        step.update(StepFrame {
+            case: &case,
+            tooth: None,
+            surface: None,
+        });
+        assert!(step.crown(&case, tooth).is_some());
+    }
+
     fn dome_sized(rx: f64, ry: f64, height: f64) -> dentcraft_mesh::TriMesh {
         let mut m = dome();
         for p in &mut m.positions {
@@ -1390,6 +1598,7 @@ mod tests {
                 forward: Some(DVec3::Y),
                 min_occlusal: 1.0,
                 min_wall: 0.6,
+                library: 0,
             };
             let outcome = run(key, Stamp::of(&case, tooth), &lib)
                 .unwrap_or_else(|e| panic!("tooth {code} failed: {e}"));
@@ -1505,6 +1714,7 @@ mod tests {
             forward: Some(DVec3::Y),
             min_occlusal: 1.0,
             min_wall: 0.6,
+            library: 0,
         };
         assert!(
             fit(&key, &template, true).is_err(),
@@ -1569,6 +1779,7 @@ mod tests {
             forward: Some(DVec3::Y),
             min_occlusal: 1.0,
             min_wall: 0.6,
+            library: 0,
         };
         let outcome = run(key, Stamp::of(&case, tooth), &lib).unwrap();
         assert!(outcome.crown.mesh.is_closed());

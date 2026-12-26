@@ -21,6 +21,7 @@ use crate::i18n::tr;
 use crate::inner_step::InnerParam;
 use crate::pontic_step::{self, CLEARANCE_RANGE, PonticBaseCard};
 use crate::theme::{Palette, RADIUS_SM, SIZE_SMALL};
+use crate::tooth_library;
 use crate::widgets::{self, Icon, paint_icon, small_button};
 
 /// Shown on every step whose design tools are not built yet.
@@ -91,6 +92,10 @@ pub enum StepAction {
     NudgeAnatomy(usize, f64),
     /// Put the current tooth's crown back to the library shape and automatic placement.
     ResetAnatomy,
+    /// Design from the tooth library drop-down's entry `usize`.
+    PickLibrary(usize),
+    /// Choose a tooth library folder with the system's folder dialog.
+    ChooseLibraryFolder,
     /// Pick the pontic's tissue-facing base style.
     SetPonticBaseKind(PonticBaseKind),
     /// Set the pontic's gingiva clearance in millimetres; `true` while it is dragged.
@@ -135,6 +140,12 @@ pub struct AnatomyCard {
     pub busy: Option<&'static str>,
     /// Where the crowns come from: the tooth library's folder name or "DentCraft parametric".
     pub library: String,
+    /// The tooth library drop-down's entries: the parametric crowns first, then folder names.
+    pub libraries: Vec<String>,
+    /// The entry of `libraries` crowns come from.
+    pub library_index: Option<usize>,
+    /// A chosen tooth library is loading.
+    pub library_loading: bool,
     /// The tooth library could not be loaded.
     pub library_error: Option<String>,
     /// The tooth's crown uses the parametric tooth although the library serves it, and why.
@@ -1125,6 +1136,69 @@ fn inner_section(
     action
 }
 
+/// The Anatomy card's tooth library row: a drop-down of the libraries with previous/next arrows
+/// and a button to choose another folder.
+fn library_picker(ui: &mut Ui, card: &AnatomyCard, p: &Palette) -> Option<StepAction> {
+    let mut action = None;
+    let len = card.libraries.len();
+    let neighbour = |forward| {
+        card.library_index
+            .and_then(|i| tooth_library::neighbour(len, i, forward))
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(
+            RichText::new(tr!("library-crowns-from"))
+                .size(SIZE_SMALL)
+                .color(p.text_dim),
+        );
+        let previous = neighbour(false);
+        if ui
+            .add_enabled(previous.is_some(), egui::Button::new("\u{2039}").small())
+            .on_hover_text(tr!("library-previous"))
+            .clicked()
+        {
+            action = previous.map(StepAction::PickLibrary);
+        }
+        let selected = card
+            .library_index
+            .and_then(|i| card.libraries.get(i))
+            .unwrap_or(&card.library);
+        egui::ComboBox::from_id_salt("tooth_library")
+            .selected_text(RichText::new(selected).size(SIZE_SMALL))
+            .width(140.0)
+            .show_ui(ui, |ui| {
+                for (i, label) in card.libraries.iter().enumerate() {
+                    let current = card.library_index == Some(i);
+                    if ui.selectable_label(current, label).clicked() && !current {
+                        action = Some(StepAction::PickLibrary(i));
+                    }
+                }
+            })
+            .response
+            .on_hover_text(tr!("library-pick-tip"));
+        let next = neighbour(true);
+        if ui
+            .add_enabled(next.is_some(), egui::Button::new("\u{203a}").small())
+            .on_hover_text(tr!("library-next"))
+            .clicked()
+        {
+            action = next.map(StepAction::PickLibrary);
+        }
+        if ui
+            .add(egui::Button::new("\u{2026}").small())
+            .on_hover_text(tr!("library-choose-tip"))
+            .clicked()
+        {
+            action = Some(StepAction::ChooseLibraryFolder);
+        }
+        if card.library_loading {
+            ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+        }
+    });
+    action
+}
+
 /// The Anatomy step's card. `steps` are the indices of the Margin, Insertion axis and Inner
 /// surface steps for the tooth, for the buttons to a missing step.
 fn anatomy_section(
@@ -1155,11 +1229,9 @@ fn anatomy_section(
                     });
                 }
             });
-            ui.label(
-                RichText::new(format!("Crowns from: {}", card.library))
-                    .size(SIZE_SMALL)
-                    .color(p.text_dim),
-            );
+            if let Some(a) = library_picker(ui, card, p) {
+                action = Some(a);
+            }
             if let Some(error) = &card.library_error {
                 ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
             }
