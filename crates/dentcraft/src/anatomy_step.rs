@@ -622,7 +622,7 @@ impl LibrarySource {
         tooth: Fdi,
         params: &ShapeParams,
     ) -> Result<CrownTemplate, String> {
-        template_for(self, tooth, params)
+        template_for(self, tooth, params).map(|(template, _)| template)
     }
 }
 
