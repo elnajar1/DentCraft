@@ -1,5 +1,5 @@
-//! Insertion axes, undercut maps, crown intaglio surfaces and bridge connector checks. Geometry
-//! uses `f64`, distances are millimetres, and angles in the public API are degrees.
+//! Insertion axes, undercut maps, crown intaglio surfaces, pontic bases and bridge connector checks.
+//! Geometry uses `f64`, distances are millimetres, and angles in the public API are degrees.
 
 pub mod axis;
 pub mod case_export;
@@ -7,6 +7,7 @@ pub mod connector;
 pub mod crown;
 pub mod error;
 pub mod inner;
+pub mod pontic;
 pub mod synthetic;
 pub mod thickness;
 
@@ -45,6 +46,10 @@ pub use crown::{
 };
 pub use error::DesignError;
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
+pub use pontic::{
+    PONTIC_CLEARANCE_MAX_MM, PONTIC_CLEARANCE_MIN_MM, PonticBase, PonticBaseParams,
+    PonticBaseReport, PonticBaseType, SANITARY_GAP_MM, pontic_base, pontic_base_profile_relief,
+};
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
 pub use thickness::{
     CrownThicknessQuery, THICKNESS_TOLERANCE_MM, ThicknessMeasurement, ThicknessSample,
@@ -53,7 +58,10 @@ pub use thickness::{
 
 pub mod margin;
 pub mod orient;
-pub use margin::{Margin, MarginTracer, PROPOSAL_MARGIN_LENGTH_MM};
+pub use margin::{
+    Margin, MarginSection, MarginTracer, PROPOSAL_MARGIN_LENGTH_MM, RIDGE_SNAP_RADIUS_MM,
+    TraceWaypoint, margin_section,
+};
 pub use orient::{JawFrame, arch_front, jaw_frame, occlusal_direction};
 pub use synthetic::{FinishLine, ToothParams, prepared_tooth};
 
