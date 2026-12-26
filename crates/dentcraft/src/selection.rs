@@ -426,6 +426,7 @@ mod tests {
                 state: ObjectState::Ready(Box::new(Loaded {
                     bvh: Bvh::build(&mesh),
                     render: Arc::new(MeshData::from_mesh(&mesh)),
+                    collapsed_dropped: 0,
                     mesh,
                 })),
             }

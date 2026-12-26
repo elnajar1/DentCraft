@@ -3756,6 +3756,16 @@ fn object_row(ui: &mut egui::Ui, obj: &mut SceneObject, hovered: bool, p: &Palet
         .size(SIZE_SMALL)
         .color(p.text_dim),
     );
+    if let Some(dropped) = obj.loaded().map(|l| l.collapsed_dropped).filter(|&n| n > 0) {
+        ui.label(
+            RichText::new(tr!(
+                "scan-collapsed-dropped",
+                count = group_thousands(dropped)
+            ))
+            .size(SIZE_SMALL)
+            .color(p.text_dim),
+        );
+    }
     remove
 }
 
@@ -4070,6 +4080,7 @@ mod tests {
             state: ObjectState::Ready(Box::new(Loaded {
                 bvh: Bvh::build(&jaw),
                 render: Arc::new(MeshData::from_mesh(&jaw)),
+                collapsed_dropped: 0,
                 mesh: jaw,
             })),
         }];
