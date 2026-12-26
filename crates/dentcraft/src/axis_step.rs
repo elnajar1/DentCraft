@@ -907,6 +907,7 @@ mod tests {
                 pixel: glam::Vec2::ZERO,
                 hit: None,
                 ray: Some((DVec3::new(x, 0.0, 50.0), -DVec3::Z)),
+                ctrl: false,
             };
             tool.drag(0, &pointer);
             step.update(StepFrame {
@@ -923,6 +924,7 @@ mod tests {
             pixel: glam::Vec2::ZERO,
             hit: None,
             ray: None,
+            ctrl: false,
         };
         tool.drag_end(0, &pointer);
         step.update(StepFrame {

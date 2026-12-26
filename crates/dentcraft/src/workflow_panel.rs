@@ -52,6 +52,10 @@ pub enum StepAction {
     CancelAutoDesign,
     /// Trace the current tooth's margin by hand, point by point.
     TraceByHand,
+    /// Trace the current tooth's margin with magnetic curvature-ridge snapping (`G1c`).
+    MagneticTrace,
+    /// Toggle magnetic ridge snapping while tracing (`G1c`).
+    SetMagnetic(bool),
     /// Store the hand-traced margin.
     FinishTrace,
     /// Remove the last waypoint of the hand trace.
@@ -233,10 +237,19 @@ pub struct MarginCard {
     pub note: Option<String>,
     /// A waypoint of the hand trace can be removed with Undo.
     pub can_undo_point: bool,
+    /// Magnetic ridge snapping is active while tracing (`G1c`).
+    pub magnetic: bool,
+    /// Number of extra guide points placed after automatic detection (`G1b`).
+    pub guides: usize,
+    /// Clicking off the margin on the scan adds a guide point and re-runs detection (`G1b`).
+    pub can_guide: bool,
 }
 
 /// Hint shown while the margin is traced by hand.
 pub const MANUAL_HINT: &str = "Click 4\u{2013}8 points along the finish line around the tooth. The line follows the edge between them.";
+
+/// Hint shown while magnetic tracing is active (`G1c`).
+pub const MAGNETIC_HINT: &str = "Click along the finish line: each segment snaps to the sharpest ridge. Hold Ctrl to suspend snapping.";
 
 /// Hint shown until the tooth has a margin.
 pub const MARGIN_HINT: &str = "Click the top of the preparation";
@@ -752,7 +765,13 @@ fn margin_section(ui: &mut Ui, card: &MarginCard, case: &Case, p: &Palette) -> O
                 });
             });
             let hint = if card.waypoints.is_some() {
-                MANUAL_HINT
+                if card.magnetic {
+                    MAGNETIC_HINT
+                } else {
+                    MANUAL_HINT
+                }
+            } else if has_margin && card.can_guide {
+                "Drag a point along the surface. Click the scan to add a guide point, or click the line to add a handle."
             } else if has_margin {
                 "Drag a point along the surface. Click the line to add a point; Delete removes one."
             } else {
@@ -769,14 +788,39 @@ fn margin_section(ui: &mut Ui, card: &MarginCard, case: &Case, p: &Palette) -> O
             }
             if let Some(count) = card.waypoints {
                 let noun = if count == 1 { "waypoint" } else { "waypoints" };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{count} {noun}"))
+                            .size(SIZE_SMALL)
+                            .color(p.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut mag = card.magnetic;
+                        if ui
+                            .checkbox(&mut mag, "Magnetic snap")
+                            .on_hover_text(
+                                "Snap each traced segment to the strongest curvature ridge nearby (hold Ctrl to suspend)",
+                            )
+                            .changed()
+                        {
+                            action = Some(StepAction::SetMagnetic(mag));
+                        }
+                    });
+                });
+            } else if card.guides > 0 {
+                let noun = if card.guides == 1 {
+                    "guide point"
+                } else {
+                    "guide points"
+                };
                 ui.label(
-                    RichText::new(format!("{count} {noun}"))
+                    RichText::new(format!("{} {noun}", card.guides))
                         .size(SIZE_SMALL)
                         .color(p.text),
                 );
             }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                 if card.waypoints.is_some() {
                     if small_button(ui, &tr!("margin-close"), card.can_finish, true)
                         .on_hover_text(tr!("margin-close-tip"))
@@ -796,11 +840,23 @@ fn margin_section(ui: &mut Ui, card: &MarginCard, case: &Case, p: &Palette) -> O
                     {
                         action = Some(StepAction::CancelTrace);
                     }
-                } else if small_button(ui, "Trace by hand", true, false)
-                    .on_hover_text("Click points along the finish line yourself")
-                    .clicked()
-                {
-                    action = Some(StepAction::TraceByHand);
+                } else {
+                    if small_button(ui, "Magnetic trace", true, false)
+                        .on_hover_text(
+                            "Trace segments that snap to the sharpest curvature ridge (hold Ctrl to suspend)",
+                        )
+                        .clicked()
+                    {
+                        action = Some(StepAction::MagneticTrace);
+                    }
+                    if small_button(ui, "Trace by hand", true, false)
+                        .on_hover_text(
+                            "Click points along the finish line; the line follows the edge between them",
+                        )
+                        .clicked()
+                    {
+                        action = Some(StepAction::TraceByHand);
+                    }
                 }
                 if small_button(ui, "Detect again", card.can_detect_again, false)
                     .on_hover_text("Propose the margin again from the last click")

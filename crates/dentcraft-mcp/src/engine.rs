@@ -192,7 +192,9 @@ impl Engine {
         let margin = tracer.propose(seed, axis).map_err(|e| e.to_string())?;
         let output = margin_output(tooth, "detect", &margin, Some(axis));
 
-        state.case.design.teeth.entry(tooth).or_default().margin = Some(margin.points.clone());
+        let saved = state.case.design.teeth.entry(tooth).or_default();
+        saved.margin = Some(margin.points.clone());
+        saved.margin_controls.clear();
         let entry = state.teeth.entry(tooth).or_default();
         entry.margin = Some(margin);
         entry.inner_surface = None;
@@ -260,7 +262,9 @@ impl Engine {
         };
         let output = margin_output(tooth, mode, &margin, None);
 
-        state.case.design.teeth.entry(tooth).or_default().margin = Some(margin.points.clone());
+        let saved = state.case.design.teeth.entry(tooth).or_default();
+        saved.margin = Some(margin.points.clone());
+        saved.margin_controls.clear();
         let entry = state.teeth.entry(tooth).or_default();
         entry.margin = Some(margin);
         entry.inner_surface = None;
