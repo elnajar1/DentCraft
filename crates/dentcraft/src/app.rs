@@ -41,6 +41,7 @@ use crate::recovery::{self, Autosave};
 use crate::report::{self, AppReportInput};
 use crate::selection::{self, Object as SelectedObject, Selection};
 use crate::step_parameters;
+use crate::step_view;
 use crate::theme::{self, Palette, RADIUS_LG, SIZE_SMALL, ThemeKind};
 use crate::toolbar::{self, Command, ToolbarView, WorkspaceMenu};
 use crate::tools::{self, MEASURE, Measure, Tools};
@@ -281,6 +282,7 @@ pub struct DentCraftApp {
     frame_crown: bool,
     /// Frames the tooth once per (step, tooth) entry, when its margin is there.
     tooth_frame: FrameTrigger,
+    step_view: step_view::StepView,
     /// `--export DIR`, waiting for the startup chain to finish.
     pending_export: Option<PathBuf>,
     /// Step errors a screenshot run has already reported (see [`new_step_errors`]).
@@ -400,6 +402,7 @@ impl DentCraftApp {
             pending_finish: None,
             frame_crown: false,
             tooth_frame: FrameTrigger::default(),
+            step_view: step_view::StepView::new(start.hide.clone(), start.view.is_some()),
             pending_export: start.export,
             reported_errors: HashSet::new(),
             step_failures: Vec::new(),
@@ -3005,6 +3008,8 @@ impl DentCraftApp {
                 self.viewport.go_to(preset, bounds.as_ref());
             }
         }
+        let step = self.session.current().map(|s| s.id);
+        self.step_view.update(step, self.tooth, &mut self.objects);
         let options = self.palette().render_options(self.theme);
         let hidden_arch = self
             .design_objects
