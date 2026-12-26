@@ -1021,6 +1021,14 @@ impl DentCraftApp {
                 self.margin.trace_by_hand();
                 return;
             }
+            StepAction::MagneticTrace => {
+                self.margin.magnetic_trace();
+                return;
+            }
+            StepAction::SetMagnetic(on) => {
+                self.margin.set_magnetic(on);
+                return;
+            }
             StepAction::FinishTrace => {
                 self.margin.finish_trace();
                 return;
@@ -3213,6 +3221,13 @@ impl DentCraftApp {
             tooth,
             axis,
         });
+        if tooth.is_some() && self.tools.active_name() == Some(MARGIN) {
+            let bubble_axis = tooth
+                .and_then(|t| self.case.design.teeth.get(&t)?.insertion_axis)
+                .or(axis);
+            self.margin
+                .paint_section_bubble(ui, rect, &self.objects, bubble_axis);
+        }
         self.orient.update(&mut self.case.design, &mut self.history);
         let tooth = self
             .session
