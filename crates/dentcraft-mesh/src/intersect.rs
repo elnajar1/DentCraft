@@ -378,6 +378,10 @@ pub(crate) fn segment_segment_distance_sq_2d(a0: DVec2, a1: DVec2, b0: DVec2, b1
 }
 
 fn segments_cross_2d(a0: DVec2, a1: DVec2, b0: DVec2, b1: DVec2) -> bool {
+    // Separate segments on one line have only rounding noise for orientations below.
+    if a0.min(a1).cmpgt(b0.max(b1)).any() || b0.min(b1).cmpgt(a0.max(a1)).any() {
+        return false;
+    }
     let ab = a1 - a0;
     let cd = b1 - b0;
     let o1 = ab.perp_dot(b0 - a0);
@@ -441,6 +445,26 @@ mod tests {
             vec![[0, 1, 2], [2, 1, 3]],
         );
         assert!(!flat.has_self_intersections());
+    }
+
+    #[test]
+    fn separate_triangles_with_edges_on_one_line_do_not_intersect() {
+        // Two faces of one flat facet after `f32` rounding: an edge of each lies on the same line,
+        // 0.10 mm apart, so every orientation test of the two edges is rounding noise.
+        let mesh = TriMesh::new(
+            [
+                [40.998_344_f32, -22.811_756, 20.673_16],
+                [41.032_29, -22.804_455, 20.577_37],
+                [40.979_15, -22.841_39, 20.657_455],
+                [40.867_603, -22.968_48, 20.689_762],
+                [40.872_864, -22.915_262, 20.817_627],
+                [40.926_006, -22.878_326, 20.737_541],
+            ]
+            .map(|p| glam::Vec3::from(p).as_dvec3())
+            .to_vec(),
+            vec![[0, 1, 2], [3, 4, 5]],
+        );
+        assert!(!mesh.has_self_intersections());
     }
 
     #[test]
