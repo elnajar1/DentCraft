@@ -79,6 +79,7 @@ pub struct LiveUnitInput<'a> {
     pub crown_report: Option<CrownReport>,
     pub contact_report: Option<ContactReport>,
     pub contact_targets: ContactDesign,
+    pub keep_min_thickness: bool,
     pub library: Option<String>,
 }
 
@@ -93,6 +94,7 @@ pub fn unit_extras_from_live(input: LiveUnitInput<'_>) -> UnitReportExtras {
         crown_report,
         contact_report,
         contact_targets,
+        keep_min_thickness,
         library,
     } = input;
     let stats = mesh_stats_from_tri_mesh(mesh, file, file_bytes);
@@ -102,44 +104,83 @@ pub fn unit_extras_from_live(input: LiveUnitInput<'_>) -> UnitReportExtras {
     if let Some(cr) = crown_report {
         let limit = DEFAULT_MARGIN_THICKNESS_MM;
         let ok = cr.min_thickness + 1e-3 >= limit;
+        let (status, detail) = if !ok {
+            (
+                QualityStatus::Fail,
+                format!(
+                    "Minimum outer clearance {:.3} mm (ledge limit {:.2} mm; thickened area {:.1} mm\u{b2}, max thickening {:.3} mm).",
+                    cr.min_thickness, limit, cr.thickened_area, cr.max_thickening
+                ),
+            )
+        } else if !keep_min_thickness {
+            (
+                QualityStatus::Warn,
+                format!(
+                    "Minimum thickness not enforced (minimum outer clearance {:.3} mm, ledge limit {:.2} mm).",
+                    cr.min_thickness, limit
+                ),
+            )
+        } else {
+            (
+                QualityStatus::Pass,
+                format!(
+                    "Minimum outer clearance {:.3} mm (ledge limit {:.2} mm; thickened area {:.1} mm\u{b2}, max thickening {:.3} mm).",
+                    cr.min_thickness, limit, cr.thickened_area, cr.max_thickening
+                ),
+            )
+        };
         checks.push(QualityCheck {
             id: "min_thickness".into(),
             name: "Outer cap minimum clearance".into(),
-            status: if ok {
-                QualityStatus::Pass
-            } else {
-                QualityStatus::Fail
-            },
+            status,
             measured: Some(cr.min_thickness),
             limit: Some(limit),
             unit: Some("mm".into()),
-            detail: format!(
-                "Minimum outer clearance {:.3} mm (ledge limit {:.2} mm; thickened area {:.1} mm\u{b2}, max thickening {:.3} mm).",
-                cr.min_thickness, limit, cr.thickened_area, cr.max_thickening
-            ),
+            detail,
         });
     }
 
     if let Some(report) = contact_report {
-        checks.push(QualityCheck {
-            id: "contacts_thickness".into(),
-            name: "Thickness after contact adaptation".into(),
-            status: if report.thickness_ok {
-                QualityStatus::Pass
+        let (status, detail) = if !keep_min_thickness {
+            if report.thickness_ok {
+                (
+                    QualityStatus::Warn,
+                    format!(
+                        "Minimum thickness not enforced during contact adaptation ({:.1} mm\u{b2} moved).",
+                        report.moved_area
+                    ),
+                )
             } else {
-                QualityStatus::Fail
-            },
-            measured: None,
-            limit: None,
-            unit: None,
-            detail: if report.thickness_ok {
+                (
+                    QualityStatus::Fail,
+                    format!(
+                        "Crown is below the material minimum thickness after contact adaptation (minimum thickness not enforced; {:.1} mm\u{b2} moved).",
+                        report.moved_area
+                    ),
+                )
+            }
+        } else if report.thickness_ok {
+            (
+                QualityStatus::Pass,
                 format!(
                     "Material minimum thickness preserved during contact adaptation ({:.1} mm\u{b2} moved).",
                     report.moved_area
-                )
-            } else {
-                "Contact adaptation reached the material minimum thickness limit.".into()
-            },
+                ),
+            )
+        } else {
+            (
+                QualityStatus::Fail,
+                "Contact adaptation reached the material minimum thickness limit.".into(),
+            )
+        };
+        checks.push(QualityCheck {
+            id: "contacts_thickness".into(),
+            name: "Thickness after contact adaptation".into(),
+            status,
+            measured: None,
+            limit: None,
+            unit: None,
+            detail,
         });
         if let Some(v) = report.mesial {
             let warn = ContactParam::Proximal.needs_review(v, contact_targets.proximal_contact);
@@ -239,6 +280,7 @@ pub fn build_app_report(input: &AppReportInput<'_>, target_dir: &Path) -> Design
         let design = input.case.design.teeth.get(&tooth);
         let margin = design.and_then(|t| t.margin.as_deref());
         let contact_targets = design.map(|t| t.contacts).unwrap_or_default();
+        let keep_min_thickness = design.is_none_or(|t| t.anatomy.keep_min_thickness);
         let library = Some(input.anatomy.library_label_for(input.case, tooth));
 
         let anatomy_crown: Option<Arc<Crown>> = input.anatomy.crown(input.case, tooth);
@@ -269,6 +311,7 @@ pub fn build_app_report(input: &AppReportInput<'_>, target_dir: &Path) -> Design
                     crown_report,
                     contact_report,
                     contact_targets,
+                    keep_min_thickness,
                     library,
                 })
             } else {
@@ -280,6 +323,7 @@ pub fn build_app_report(input: &AppReportInput<'_>, target_dir: &Path) -> Design
                     crown_report,
                     contact_report,
                     contact_targets,
+                    keep_min_thickness,
                     library,
                 })
             }
@@ -308,8 +352,8 @@ mod tests {
     use dentcraft_case::{Material, RestorationKind};
     use dentcraft_design::synthetic::crown_template;
     use dentcraft_design::{
-        CrownParams, InnerSurfaceParams, StumpParams, auto_placement, build_crown, inner_surface,
-        prepared_stump,
+        AdaptParams, CrownParams, InnerSurfaceParams, StumpParams, adapt_to_neighbours,
+        auto_placement, build_crown, inner_surface, prepared_stump,
     };
 
     fn test_crown_and_margin() -> (Crown, Vec<DVec3>) {
@@ -371,6 +415,7 @@ mod tests {
             crown_report: Some(crown.report),
             contact_report: Some(contact_report),
             contact_targets: d.contacts,
+            keep_min_thickness: true,
             library: Some("DentCraft parametric".into()),
         });
         let mut options = ReportOptions {
@@ -672,6 +717,161 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn thin_crown_with_keep_min_thickness_off_does_not_pass_report() {
+        let die = prepared_stump(&StumpParams {
+            segments: 96,
+            ..Default::default()
+        })
+        .unwrap();
+        let inner = inner_surface(
+            &die.mesh,
+            &die.region,
+            &die.margin,
+            die.axis,
+            &InnerSurfaceParams {
+                grid_step: 0.1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (template, cervical) = crown_template(4.0, 5.5, 48, 12).unwrap();
+        let mut placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+        placement.scale.x *= 1.35;
+        placement.scale.y *= 1.35;
+        placement.scale.z *= 1.06;
+
+        let tooth = Fdi::new(36).unwrap();
+        let mut case = Case::new("Thin-Lithium-36");
+        case.material = Material::lithium_disilicate();
+        case.set_unit(tooth, RestorationKind::Crown);
+        let d = case.design.teeth.entry(tooth).or_default();
+        d.margin = Some(die.margin.clone());
+        d.insertion_axis = Some(die.axis);
+        d.anatomy.keep_min_thickness = false;
+        let contact_targets = d.contacts;
+
+        let mut params = CrownParams::new(
+            case.material.min_occlusal_thickness,
+            case.material.min_wall_thickness,
+        );
+        params.keep_min_thickness = false;
+        let mut crown = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
+        assert!(
+            crown.report.min_thickness + 1e-3 >= DEFAULT_MARGIN_THICKNESS_MM
+                && crown.report.min_thickness < case.material.min_wall_thickness - 0.1,
+            "fixture must clear the ledge while staying below lithium disilicate minimum: {:?}",
+            crown.report
+        );
+
+        let adapt = adapt_to_neighbours(
+            &mut crown,
+            &inner,
+            &params,
+            &AdaptParams::default(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !adapt.thickness_ok,
+            "thin crown below material minimum must not report thickness_ok"
+        );
+
+        let contact_report = ContactReport {
+            mesial: adapt.mesial_contact,
+            distal: adapt.distal_contact,
+            occlusal: adapt.min_occlusal_distance,
+            moved_area: adapt.moved_area,
+            thickness_ok: adapt.thickness_ok,
+        };
+        let extras = unit_extras_from_live(LiveUnitInput {
+            mesh: &crown.mesh,
+            file: None,
+            file_bytes: None,
+            margin: Some(&die.margin),
+            crown_report: Some(crown.report),
+            contact_report: Some(contact_report),
+            contact_targets,
+            keep_min_thickness: false,
+            library: Some("DentCraft parametric".into()),
+        });
+        let mut options = ReportOptions {
+            generated_at: Some("2026-12-25T13:00:00Z".into()),
+            ..Default::default()
+        };
+        options.unit_extras.insert(tooth, extras);
+
+        let report = DesignReport::from_case(&case, &options);
+        let u = &report.units[0];
+        assert!(!u.parameters.anatomy.keep_min_thickness);
+        let q = u.quality_checks.as_ref().unwrap();
+        assert_ne!(q.status, QualityStatus::Pass);
+        assert_eq!(q.status, QualityStatus::Fail);
+
+        let contacts_check = q
+            .checks
+            .iter()
+            .find(|c| c.id == "contacts_thickness")
+            .unwrap();
+        assert_eq!(contacts_check.status, QualityStatus::Fail);
+        assert!(!contacts_check.detail.contains("preserved"));
+
+        let min_check = q.checks.iter().find(|c| c.id == "min_thickness").unwrap();
+        assert_eq!(min_check.status, QualityStatus::Warn);
+
+        let parsed = DesignReport::from_json(&report.to_json()).unwrap();
+        assert!(!parsed.units[0].parameters.anatomy.keep_min_thickness);
+        let html = report.to_html();
+        assert!(html.contains("Keep minimum thickness"), "{html}");
+        assert!(html.contains(">Off<"), "{html}");
+
+        // Even when a crown happens to satisfy material minimums (thickness_ok == true) or
+        // has no contact report, keep_min_thickness == false still warns instead of passing.
+        let warn_extras = unit_extras_from_live(LiveUnitInput {
+            mesh: &crown.mesh,
+            file: None,
+            file_bytes: None,
+            margin: Some(&die.margin),
+            crown_report: Some(crown.report),
+            contact_report: Some(ContactReport {
+                thickness_ok: true,
+                ..contact_report
+            }),
+            contact_targets,
+            keep_min_thickness: false,
+            library: Some("DentCraft parametric".into()),
+        });
+        let warn_q = warn_extras.quality_checks.unwrap();
+        assert_eq!(warn_q.status, QualityStatus::Warn);
+        assert_eq!(
+            warn_q
+                .checks
+                .iter()
+                .find(|c| c.id == "contacts_thickness")
+                .unwrap()
+                .status,
+            QualityStatus::Warn
+        );
+
+        let unadapted_extras = unit_extras_from_live(LiveUnitInput {
+            mesh: &crown.mesh,
+            file: None,
+            file_bytes: None,
+            margin: Some(&die.margin),
+            crown_report: Some(crown.report),
+            contact_report: None,
+            contact_targets,
+            keep_min_thickness: false,
+            library: Some("DentCraft parametric".into()),
+        });
+        assert_eq!(
+            unadapted_extras.quality_checks.unwrap().status,
+            QualityStatus::Warn
+        );
     }
 
     #[test]

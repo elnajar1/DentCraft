@@ -249,39 +249,46 @@ impl Viewport {
         let min = Vec2::new(rect.left(), rect.top());
         let size = Vec2::new(rect.width(), rect.height());
         let px = |p: Pos2| Vec2::new(p.x, p.y);
-        let ctrl = ui.input(|i| i.modifiers.ctrl);
+        let modifiers = ui.input(|i| i.modifiers);
+        let ctrl = modifiers.ctrl;
         let additive = select_objects && ctrl && !tools.uses_ctrl();
         let selecting = select_objects && (additive || !tools.picks_surface());
 
-        // A primary drag that starts on a tool handle moves the handle instead of orbiting.
+        // A primary drag that starts on a tool handle or claimed tool surface (e.g. a crown)
+        // goes to the tool instead of orbiting the camera.
         let handles = tools.handles();
         let handle_at = |camera: &Camera, p: Pos2| {
             tools::pick_handle(camera, min, size, &handles, px(p), HANDLE_RADIUS)
         };
-        if !additive
-            && response.drag_started_by(PointerButton::Primary)
+        if response.drag_started_by(PointerButton::Primary)
             && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-            && let Some(handle) = handle_at(&self.camera, origin)
         {
             let pixel = px(origin);
-            let hit = tools::surface_hit(objects, &self.camera, pixel, min, size);
-            let ray = Some(ray_at(&self.camera, pixel, min, size));
-            tools.drag_start(
-                handle,
-                &Pointer {
-                    pixel,
-                    hit,
-                    ray,
-                    ctrl,
-                },
-            );
+            let ray = ray_at(&self.camera, pixel, min, size);
+            if !additive && let Some(handle) = handle_at(&self.camera, origin) {
+                let hit = tools::surface_hit(objects, &self.camera, pixel, min, size);
+                tools.drag_start(
+                    handle,
+                    &Pointer {
+                        pixel,
+                        hit,
+                        ray: Some(ray),
+                        ctrl,
+                    },
+                );
+            } else if tools.wants_surface_drag(ray) {
+                let ctx = drag_context(&self.camera, ray, modifiers);
+                tools.surface_drag_start(&ctx);
+            }
         }
         let handle_drag = tools.dragging().is_some();
+        let surface_drag = tools.surface_dragging();
+        let tool_drag = handle_drag || surface_drag;
 
         let delta = response.drag_delta();
         let drag = Vec2::new(delta.x, delta.y);
         let mut moved = false;
-        if response.dragged_by(PointerButton::Primary) && !handle_drag && drag != Vec2::ZERO {
+        if response.dragged_by(PointerButton::Primary) && !tool_drag && drag != Vec2::ZERO {
             self.camera.orbit(drag);
             self.preset = None;
             moved = true;
@@ -322,11 +329,22 @@ impl Viewport {
 
         // Surface picking: only when the pointer or the view changed, and not while orbiting or
         // panning. A dragged handle follows the surface under the pointer.
-        let orbiting = response.dragged() && !handle_drag;
+        let orbiting = response.dragged() && !tool_drag;
+        if surface_drag {
+            if response.dragged() {
+                if let Some(p) = response.interact_pointer_pos() {
+                    let ray = ray_at(&self.camera, px(p), min, size);
+                    let ctx = drag_context(&self.camera, ray, modifiers);
+                    tools.surface_drag(&ctx);
+                }
+            } else {
+                tools.surface_drag_end();
+            }
+        }
         let pointer = if handle_drag {
             response.interact_pointer_pos()
         } else {
-            response.hover_pos().filter(|_| !orbiting)
+            response.hover_pos().filter(|_| !orbiting && !surface_drag)
         };
         let hover_pos = (!handle_drag).then_some(pointer).flatten();
         self.hover_pixel = hover_pos;
@@ -356,7 +374,7 @@ impl Viewport {
                 ray: None,
                 ctrl,
             });
-        } else if !handle_drag
+        } else if !tool_drag
             && !selecting
             && response.clicked_by(PointerButton::Primary)
             && let Some(p) = response.interact_pointer_pos()
@@ -373,7 +391,7 @@ impl Viewport {
         }
 
         let context = response.clicked_by(PointerButton::Secondary);
-        if !handle_drag
+        if !tool_drag
             && select_objects
             && (context || (selecting && response.clicked_by(PointerButton::Primary)))
             && let Some(pixel) = response.interact_pointer_pos()
@@ -386,11 +404,14 @@ impl Viewport {
             });
         }
 
-        // Cursor: a hand over handles, a crosshair while a tool picks surfaces.
-        if tools.dragging().is_some() {
+        // Cursor: a hand over handles or draggable tool surfaces, a crosshair while a tool picks
+        // surfaces.
+        if tools.is_dragging() {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         } else if let Some(p) = response.hover_pos().filter(|_| !orbiting) {
-            if handle_at(&self.camera, p).is_some() {
+            if handle_at(&self.camera, p).is_some()
+                || tools.wants_surface_drag(ray_at(&self.camera, px(p), min, size))
+            {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
             } else if tools.picks_surface() {
                 ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
@@ -550,6 +571,21 @@ fn paint_axis_gizmo(ui: &Ui, rect: Rect, camera: &Camera) {
 fn ray_at(camera: &Camera, pixel: Vec2, min: Vec2, size: Vec2) -> (DVec3, DVec3) {
     let (origin, dir) = camera.pixel_ray(pixel, min, size);
     (origin.as_dvec3(), dir.as_dvec3())
+}
+
+fn drag_context(
+    camera: &Camera,
+    ray: (DVec3, DVec3),
+    modifiers: egui::Modifiers,
+) -> tools::DragContext {
+    tools::DragContext {
+        ray,
+        view_right: camera.right().as_dvec3(),
+        view_up: camera.up().as_dvec3(),
+        view_forward: camera.forward().as_dvec3(),
+        ctrl: modifiers.ctrl || modifiers.command,
+        shift: modifiers.shift,
+    }
 }
 
 #[cfg(test)]
@@ -831,5 +867,169 @@ mod selection_tests {
         assert_eq!(ctrl_drags.get(), 1);
         assert!(!interacted, "Ctrl+drag on handle must not orbit the view");
         assert_eq!(selections, 0);
+    }
+
+    #[test]
+    fn surface_drag_claims_primary_drag_with_modifiers_without_orbiting() {
+        use std::cell::RefCell;
+
+        struct DragTool {
+            events: Rc<RefCell<Vec<(bool, bool)>>>,
+            ended: Rc<Cell<usize>>,
+        }
+        impl crate::tools::Tool for DragTool {
+            fn name(&self) -> &'static str {
+                "surface drag"
+            }
+            fn picks_surface(&self) -> bool {
+                false
+            }
+            fn wants_surface_drag(&self, ray: (DVec3, DVec3)) -> bool {
+                // Claim only rays near the world origin (where the crown sits).
+                let t = -ray.0.dot(ray.1);
+                (ray.0 + ray.1 * t).length() < 5.0
+            }
+            fn surface_drag_start(&mut self, ctx: &crate::tools::DragContext) {
+                self.events.borrow_mut().push((ctx.ctrl, ctx.shift));
+            }
+            fn surface_drag(&mut self, ctx: &crate::tools::DragContext) {
+                self.events.borrow_mut().push((ctx.ctrl, ctx.shift));
+            }
+            fn surface_drag_end(&mut self) {
+                self.ended.set(self.ended.get() + 1);
+            }
+        }
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 600.0));
+        for (ctrl, shift) in [(false, false), (true, false), (false, true), (true, true)] {
+            let ctx = egui::Context::default();
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let ended = Rc::new(Cell::new(0));
+            let mut tools = Tools::default();
+            tools.activate(Box::new(DragTool {
+                events: events.clone(),
+                ended: ended.clone(),
+            }));
+            let mut view = Viewport::new(false, ViewPreset::Occlusal);
+            let before_rot = view.camera.rotation;
+            let start = rect.center();
+            let end = start + egui::vec2(40.0, -20.0);
+            let modifiers = egui::Modifiers {
+                ctrl,
+                shift,
+                ..Default::default()
+            };
+            for ev in [
+                vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::PointerMoved(start),
+                ],
+                vec![egui::Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                }],
+                vec![egui::Event::PointerMoved(end)],
+                vec![egui::Event::PointerButton {
+                    pos: end,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                }],
+            ] {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        events: ev,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        view.show(
+                            ui,
+                            rect,
+                            Scene {
+                                select_objects: true,
+                                objects: &[],
+                                bounds: None,
+                                options: RenderOptions::default(),
+                                parts: vec![],
+                                lines: vec![],
+                            },
+                            &mut tools,
+                        );
+                    },
+                );
+                output.textures_delta.clear();
+            }
+            assert!(
+                !events.borrow().is_empty(),
+                "drag ({ctrl}, {shift}) was not delivered"
+            );
+            assert!(
+                events.borrow().iter().all(|&m| m == (ctrl, shift)),
+                "modifiers mismatch: {:?}",
+                events.borrow()
+            );
+            assert_eq!(ended.get(), 1);
+            assert_eq!(
+                view.camera.rotation, before_rot,
+                "camera must not orbit during crown drag"
+            );
+            assert!(!tools.is_dragging());
+        }
+
+        // Dragging away from the origin still orbits the camera.
+        let ctx = egui::Context::default();
+        let mut tools = Tools::default();
+        tools.activate(Box::new(DragTool {
+            events: Rc::new(RefCell::new(Vec::new())),
+            ended: Rc::new(Cell::new(0)),
+        }));
+        let mut view = Viewport::new(false, ViewPreset::Occlusal);
+        let before_rot = view.camera.rotation;
+        let corner = Pos2::new(40.0, 40.0);
+        let moved = corner + egui::vec2(60.0, 20.0);
+        for ev in [
+            vec![egui::Event::PointerMoved(corner)],
+            vec![egui::Event::PointerButton {
+                pos: corner,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerMoved(moved)],
+            vec![egui::Event::PointerButton {
+                pos: moved,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events: ev,
+                    ..Default::default()
+                },
+                |ui| {
+                    view.show(
+                        ui,
+                        rect,
+                        Scene {
+                            select_objects: false,
+                            objects: &[],
+                            bounds: None,
+                            options: RenderOptions::default(),
+                            parts: vec![],
+                            lines: vec![],
+                        },
+                        &mut tools,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert_ne!(view.camera.rotation, before_rot, "background drag orbits");
     }
 }

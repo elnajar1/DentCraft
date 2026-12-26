@@ -14,9 +14,11 @@ use rayon::prelude::*;
 
 use crate::{DesignError, InnerSurface, geometry::unit_axis};
 
-// A child module shares the crown's private geometric certification routines.
+// Child modules share the crown's private geometric certification routines.
 #[path = "contacts.rs"]
 pub mod contacts;
+#[path = "crown_transform.rs"]
+pub mod transform;
 
 /// Template +X maps to the projected, normalized `mesial` direction, +Y to
 /// `occlusal × mesial` (facial), and +Z to normalized `occlusal`. `origin` is
@@ -44,10 +46,16 @@ pub struct CrownParams {
     /// Using the inner contact keeps the cervical target exactly at the ledge
     /// thickness, including on a horizontal shoulder.
     pub thickness_ramp: f64,
+    /// When `true` (default), pushes the outer surface outward wherever any
+    /// sample comes closer to the inner surface than the required material
+    /// thickness. When `false`, leaves the placed outer surface un-thickened
+    /// and reports its actual minimum clearance.
+    pub keep_min_thickness: bool,
 }
 
 impl CrownParams {
-    /// Material supplies occlusal and wall minima; ledge = 0.08, ramp = 1.0 mm.
+    /// Material supplies occlusal and wall minima; ledge = 0.08, ramp = 1.0 mm,
+    /// `keep_min_thickness = true`.
     pub fn new(min_occlusal: f64, min_wall: f64) -> Self {
         Self {
             min_occlusal,
@@ -83,6 +91,7 @@ impl Default for CrownParams {
             min_occlusal: 1.0,
             min_wall: 0.6,
             thickness_ramp: 1.0,
+            keep_min_thickness: true,
         }
     }
 }
@@ -1404,15 +1413,19 @@ pub fn build_crown(
     }
     check_faces(&outer, &reference, polar)?;
     let before = outer.clone();
-    let report = thicken(
-        &mut outer,
-        &locked,
-        inner,
-        &bvh,
-        &margin,
-        (polar, &reference),
-        params,
-    )?;
+    let report = if params.keep_min_thickness {
+        thicken(
+            &mut outer,
+            &locked,
+            inner,
+            &bvh,
+            &margin,
+            (polar, &reference),
+            params,
+        )?
+    } else {
+        measure_outer_thickness(&outer, inner, &bvh, polar)
+    };
     check_faces(&outer, &reference, polar)?;
     let outer_edges = validate_surface(
         &outer,
@@ -1656,6 +1669,40 @@ fn face_samples(p: [DVec3; 3]) -> impl Iterator<Item = [f64; 3]> {
             ]
         })
     }))
+}
+
+fn measure_outer_thickness(
+    outer: &TriMesh,
+    inner: &InnerSurface,
+    bvh: &Bvh,
+    polar: Polar,
+) -> CrownReport {
+    let min_thickness = outer
+        .triangles
+        .par_iter()
+        .map(|tri| {
+            let p = tri.map(|v| outer.positions[v as usize]);
+            let mut minimum = f64::INFINITY;
+            for weights in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+                .into_iter()
+                .chain(face_samples(p))
+            {
+                let point = p[0] * weights[0] + p[1] * weights[1] + p[2] * weights[2];
+                let hit = bvh.closest_point(&inner.mesh, point).unwrap();
+                let inside = bvh
+                    .raycast(&inner.mesh, point + polar.z * 1e-8, polar.z)
+                    .is_some();
+                let distance = if inside { -hit.distance } else { hit.distance };
+                minimum = minimum.min(distance);
+            }
+            minimum
+        })
+        .reduce(|| f64::INFINITY, f64::min);
+    CrownReport {
+        min_thickness,
+        thickened_area: 0.0,
+        max_thickening: 0.0,
+    }
 }
 
 fn thicken(

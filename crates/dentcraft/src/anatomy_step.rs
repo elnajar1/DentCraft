@@ -20,9 +20,11 @@ use dentcraft_case::{
     ToothType,
 };
 use dentcraft_design::{
-    Crown, CrownParams as BuildParams, CrownPlacement, CrownReport, DesignError, InnerSurface,
-    auto_placement, build_crown,
+    Crown, CrownDragMode, CrownParams as BuildParams, CrownPlacement, CrownReport, CrownTransform,
+    DesignError, DragView, InnerSurface, RotationDrag, auto_placement, build_crown, drag_transform,
+    ray_plane_intersection, view_plane_nudge,
 };
+use dentcraft_mesh::Bvh;
 use dentcraft_render::{DrawItem, MeshData, MeshId};
 use eframe::egui;
 use glam::DVec3;
@@ -30,15 +32,17 @@ use glam::DVec3;
 use crate::history::{EditGroup, History};
 use crate::inner_step::describe;
 use crate::theme::Palette;
-use crate::tools::{Tool, rgb};
+use crate::tools::{DragContext, Tool, WorldLabel, rgb};
 use crate::workflow_panel::AnatomyCard;
 
 /// Name of the anatomy tool.
 pub const ANATOMY: &str = "Anatomy";
 /// Undo label of "Reset".
 pub const RESET_LABEL: &str = "Reset crown anatomy";
-/// Distance one offset nudge moves the crown, in millimetres.
+/// Distance one panel offset nudge moves the crown, in millimetres.
 pub const NUDGE_MM: f64 = 0.1;
+/// Distance one arrow-key nudge moves the crown on the view plane, in millimetres.
+pub const ARROW_NUDGE_MM: f64 = 0.05;
 /// Renderer id of the crown mesh, clear of the scans' and the inner surface's ids.
 const MESH: MeshId = MeshId(u64::MAX - 2);
 /// First edit group of this step's drags, clear of the other steps' groups.
@@ -271,6 +275,96 @@ pub fn reset(design: &mut Design, history: &mut History, tooth: Fdi) {
     history.record(RESET_LABEL, before, design, None);
 }
 
+/// Turns "Keep minimum thickness" on or off for `tooth` and records the edit.
+pub fn set_keep_min_thickness(design: &mut Design, history: &mut History, tooth: Fdi, on: bool) {
+    let before = design.clone();
+    design
+        .teeth
+        .entry(tooth)
+        .or_default()
+        .anatomy
+        .keep_min_thickness = on;
+    prune(design, tooth);
+    let label = if on {
+        "Keep minimum thickness"
+    } else {
+        "Allow below minimum thickness"
+    };
+    history.record(label, before, design, None);
+}
+
+/// Undo label of a direct viewport crown drag in `mode`.
+pub fn drag_label(mode: CrownDragMode) -> &'static str {
+    match mode {
+        CrownDragMode::Move => "Move crown",
+        CrownDragMode::Rotate => "Rotate crown",
+        CrownDragMode::ScaleUniform => "Scale crown",
+        CrownDragMode::ScaleDirectional => "Scale crown along direction",
+    }
+}
+
+/// Applies a world-space [`CrownTransform`] (translation, rotation about the insertion axis
+/// through the crown's current position, and local-axis scale) to `start`, keeping the crown's
+/// world origin fixed when rotating and clamping to the Anatomy step's parameter limits.
+pub fn apply_transform_to_anatomy(
+    start: AnatomyDesign,
+    mesial: DVec3,
+    facial: DVec3,
+    occlusal: DVec3,
+    transform: CrownTransform,
+) -> AnatomyDesign {
+    let z = occlusal.normalize_or_zero();
+    let m_axis = mesial.normalize_or_zero();
+    let f_axis = facial.normalize_or_zero();
+    if z == DVec3::ZERO || m_axis == DVec3::ZERO || f_axis == DVec3::ZERO {
+        return start;
+    }
+    let round_mm = |v: f64| ((v * 1000.0).round() / 1000.0) + 0.0;
+    let round_deg = |v: f64| ((v * 10.0).round() / 10.0) + 0.0;
+    let new_rot =
+        round_deg((start.rotation_deg + transform.rotation_rad.to_degrees()).clamp(-90.0, 90.0));
+    let delta_rad = (new_rot - start.rotation_deg).to_radians();
+
+    let [m0, f0, o0] = start.offset;
+    let world_offset = m_axis * m0 + f_axis * f0 + z * o0 + transform.translation;
+    let m_new = rotate(m_axis, z, delta_rad);
+    let f_new = rotate(f_axis, z, delta_rad);
+    let offset = [
+        round_mm(world_offset.dot(m_new)),
+        round_mm(world_offset.dot(f_new)),
+        round_mm(world_offset.dot(z)),
+    ];
+
+    let s = transform.scale;
+    let (mesiodistal, buccolingual, height) =
+        if (s.x - s.y).abs() < 1e-12 && (s.y - s.z).abs() < 1e-12 {
+            let min_base = start.mesiodistal.min(start.buccolingual).min(start.height);
+            let max_base = start.mesiodistal.max(start.buccolingual).max(start.height);
+            let lo = if min_base > 0.0 { 0.5 / min_base } else { 1.0 };
+            let hi = if max_base > 0.0 { 2.0 / max_base } else { 1.0 };
+            let factor = if lo <= hi { s.x.clamp(lo, hi) } else { s.x };
+            (
+                round_mm((start.mesiodistal * factor).clamp(0.5, 2.0)),
+                round_mm((start.buccolingual * factor).clamp(0.5, 2.0)),
+                round_mm((start.height * factor).clamp(0.5, 2.0)),
+            )
+        } else {
+            (
+                round_mm((start.mesiodistal * s.x).clamp(0.5, 2.0)),
+                round_mm((start.buccolingual * s.y).clamp(0.5, 2.0)),
+                round_mm((start.height * s.z).clamp(0.5, 2.0)),
+            )
+        };
+    AnatomyDesign {
+        mesiodistal,
+        buccolingual,
+        height,
+        rotation_deg: new_rot,
+        offset,
+        ..start
+    }
+}
+
 /// Everything the crown depends on.
 #[derive(Clone)]
 struct Key {
@@ -325,11 +419,50 @@ impl Stamp {
     }
 }
 
+/// Placement frame of the built crown in world space, used for viewport drags and arrow nudges.
+#[derive(Clone, Copy, Debug)]
+struct CrownFrame {
+    pivot: DVec3,
+    mesial: DVec3,
+    facial: DVec3,
+    occlusal: DVec3,
+    radius: f64,
+    /// `AnatomyDesign::rotation_deg` this frame's `mesial`/`facial` axes were built for.
+    rotation_deg: f64,
+}
+
+impl CrownFrame {
+    fn rotated_by(self, delta_rad: f64, translation: DVec3) -> Self {
+        Self {
+            pivot: self.pivot + translation,
+            mesial: rotate(self.mesial, self.occlusal, delta_rad),
+            facial: rotate(self.facial, self.occlusal, delta_rad),
+            rotation_deg: self.rotation_deg + delta_rad.to_degrees(),
+            ..self
+        }
+    }
+
+    /// `(mesial, facial, occlusal)` rotated to match `rotation_deg`, so nudges and drags stay
+    /// aligned with the current design even before a pending rebuild finishes.
+    fn axes_at_rotation(self, rotation_deg: f64) -> (DVec3, DVec3, DVec3) {
+        let z = self.occlusal.normalize_or_zero();
+        let delta_rad = (rotation_deg - self.rotation_deg).to_radians();
+        (
+            rotate(self.mesial, z, delta_rad),
+            rotate(self.facial, z, delta_rad),
+            z,
+        )
+    }
+}
+
 struct Outcome {
     key: Key,
     stamp: Stamp,
     mesh: Arc<MeshData>,
     crown: Arc<Crown>,
+    bvh: Arc<Bvh>,
+    inner_vertices: usize,
+    frame: CrownFrame,
     /// The tooth's mesial direction as placed, perpendicular to the crown's occlusal axis.
     mesial: DVec3,
     /// Whether the crown was built from the loaded tooth library rather than the parametric tooth.
@@ -348,28 +481,38 @@ fn is_fit_retryable(e: &DesignError) -> bool {
     )
 }
 
-fn mesial_of(p: CrownPlacement, tooth: Fdi) -> DVec3 {
+/// The world placement frame of `built`, placed at `p`, for viewport drags and arrow nudges.
+fn frame_of(built: &Crown, p: CrownPlacement, tooth: Fdi, rotation_deg: f64) -> CrownFrame {
     let z = p.occlusal.normalize_or_zero();
-    ((p.mesial - z * p.mesial.dot(z)) * template_sign(tooth)).normalize_or_zero()
+    let template_x = (p.mesial - z * p.mesial.dot(z)).normalize_or_zero();
+    let bounds = built.mesh.bounds();
+    CrownFrame {
+        pivot: bounds.map_or(p.origin, |b| b.center()),
+        mesial: (template_x * template_sign(tooth)).normalize_or_zero(),
+        facial: z.cross(template_x).normalize_or_zero(),
+        occlusal: z,
+        radius: bounds.map_or(4.0, |b| (b.size().length() * 0.25).max(3.5)),
+        rotation_deg,
+    }
 }
 
 fn run(key: Key, stamp: Stamp, source: &LibrarySource) -> Result<Outcome, String> {
     let params = shape_params(&key.anatomy);
-    let (built, mesial, note, used_library) = if source.serves(key.tooth) {
+    let (built, frame, note, used_library) = if source.serves(key.tooth) {
         let attempt = template_for(source, key.tooth, &params).and_then(|(template, repair)| {
-            let (built, mesial, fit_note) = fit(&key, &template, true).map_err(describe)?;
+            let (built, frame, fit_note) = fit(&key, &template, true).map_err(describe)?;
             let note = match (fit_note, repair.note()) {
                 (Some(a), Some(b)) => Some(format!("{a} {b}")),
                 (a, b) => a.or(b),
             };
-            Ok((built, mesial, note, true))
+            Ok((built, frame, note, true))
         });
         match attempt {
             Ok(fitted) => fitted,
             // A library tooth whose shape the fit cannot follow on this preparation: design the
             // crown from DentCraft's parametric tooth as the last resort, and say so.
             Err(reason) => {
-                let (built, mesial, _) =
+                let (built, frame, _) =
                     fit(&key, &crown(key.tooth, &params), false).map_err(describe)?;
                 let note = format!(
                     "The library's tooth {} could not be fitted here ({}), so this crown uses \
@@ -377,17 +520,23 @@ fn run(key: Key, stamp: Stamp, source: &LibrarySource) -> Result<Outcome, String
                     key.tooth,
                     reason.trim_end_matches('.').to_lowercase()
                 );
-                (built, mesial, Some(note), false)
+                (built, frame, Some(note), false)
             }
         }
     } else {
         let (template, _) = template_for(source, key.tooth, &params)?;
-        let (built, mesial, note) = fit(&key, &template, false).map_err(describe)?;
-        (built, mesial, note, false)
+        let (built, frame, note) = fit(&key, &template, false).map_err(describe)?;
+        (built, frame, note, false)
     };
+    let bvh = Arc::new(Bvh::build(&built.mesh));
+    let inner_vertices = key.surface.mesh.positions.len();
+    let mesial = frame.mesial;
     Ok(Outcome {
         mesh: Arc::new(MeshData::from_mesh(&built.mesh)),
         crown: Arc::new(built),
+        bvh,
+        inner_vertices,
+        frame,
         mesial,
         used_library,
         note,
@@ -396,13 +545,13 @@ fn run(key: Key, stamp: Stamp, source: &LibrarySource) -> Result<Outcome, String
     })
 }
 
-/// Places `template` on the key's inner surface and builds the crown, with the tooth's mesial
-/// direction as placed.
+/// Places `template` on the key's inner surface and builds the crown, with its world placement
+/// frame.
 fn fit(
     key: &Key,
     template: &CrownTemplate,
     preserve_dimensions: bool,
-) -> Result<(Crown, DVec3, Option<String>), DesignError> {
+) -> Result<(Crown, CrownFrame, Option<String>), DesignError> {
     let inner = &*key.surface;
     let axis = inner.axis.normalize_or_zero();
     let hint = key
@@ -427,7 +576,8 @@ fn fit(
         DVec3::ZERO
     };
     let placement = adjust(rigid, key.tooth, &key.anatomy);
-    let params = BuildParams::new(key.min_occlusal, key.min_wall);
+    let mut params = BuildParams::new(key.min_occlusal, key.min_wall);
+    params.keep_min_thickness = key.anatomy.keep_min_thickness;
     let try_build = |candidate: CrownPlacement| {
         build_crown(
             inner,
@@ -436,10 +586,14 @@ fn fit(
             candidate,
             &params,
         )
+        .map(|built| {
+            let frame = frame_of(&built, candidate, key.tooth, key.anatomy.rotation_deg);
+            (built, frame)
+        })
     };
 
     let first_err = match try_build(placement) {
-        Ok(built) => return Ok((built, mesial_of(placement, key.tooth), None)),
+        Ok((built, frame)) => return Ok((built, frame, None)),
         Err(e) if !preserve_dimensions || !is_fit_retryable(&e) => return Err(e),
         Err(e) => e,
     };
@@ -452,7 +606,7 @@ fn fit(
             let mut candidate = placement;
             candidate.origin += relief * fraction;
             match try_build(candidate) {
-                Ok(built) => {
+                Ok((built, frame)) => {
                     let lift = (candidate.origin - placement.origin).dot(axis).max(0.0);
                     let note = (lift > 0.01).then(|| {
                         format!(
@@ -460,7 +614,7 @@ fn fit(
                              cervical fold; check occlusion."
                         )
                     });
-                    return Ok((built, mesial_of(candidate, key.tooth), note));
+                    return Ok((built, frame, note));
                 }
                 Err(e) if !is_fit_retryable(&e) => return Err(e),
                 Err(_) => {}
@@ -472,13 +626,13 @@ fn fit(
         let mut candidate = placement;
         candidate.origin = lift_base + axis * extra;
         match try_build(candidate) {
-            Ok(built) => {
+            Ok((built, frame)) => {
                 let lift = (candidate.origin - placement.origin).dot(axis).max(0.0);
                 let note = format!(
                     "Library dimensions retained. Raised {lift:.2} mm to avoid a cervical fold; \
                      check occlusion."
                 );
-                return Ok((built, mesial_of(candidate, key.tooth), Some(note)));
+                return Ok((built, frame, Some(note)));
             }
             Err(e) if !is_fit_retryable(&e) => return Err(e),
             Err(_) => {}
@@ -492,7 +646,7 @@ fn fit(
         candidate.origin = lift_base;
         candidate.mesial = rotate(candidate.mesial, axis, deg.to_radians());
         match try_build(candidate) {
-            Ok(built) => {
+            Ok((built, frame)) => {
                 let lift = (candidate.origin - placement.origin).dot(axis).max(0.0);
                 let note = if lift > 0.01 {
                     format!(
@@ -505,7 +659,7 @@ fn fit(
                          check alignment."
                     )
                 };
-                return Ok((built, mesial_of(candidate, key.tooth), Some(note)));
+                return Ok((built, frame, Some(note)));
             }
             Err(e) if !is_fit_retryable(&e) => return Err(e),
             Err(_) => {}
@@ -517,10 +671,67 @@ fn fit(
     Err(first_err)
 }
 
-/// The viewport tool of the Anatomy step: draws the crown.
+#[derive(Clone, Copy, Debug)]
+enum DragRequest {
+    Set {
+        anatomy: AnatomyDesign,
+        mode: CrownDragMode,
+    },
+    End,
+}
+
+struct ActiveDrag {
+    mode: CrownDragMode,
+    start_hit: DVec3,
+    rotation: Option<RotationDrag>,
+    start_anatomy: AnatomyDesign,
+    start_frame: CrownFrame,
+    preview_base: Option<(Arc<Crown>, usize)>,
+    label: Option<(DVec3, String)>,
+}
+
+fn drag_view(frame: &CrownFrame, ctx: &DragContext) -> DragView {
+    DragView {
+        pivot: frame.pivot,
+        axes: [frame.mesial, frame.facial, frame.occlusal],
+        view_right: ctx.view_right,
+        view_up: ctx.view_up,
+        view_forward: ctx.view_forward,
+        reference_radius: frame.radius,
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    mesh: Option<Arc<MeshData>>,
+    /// A colour-mapped crown drawn in place of `mesh` while a viewport colour map is on.
+    color_override: Option<Arc<MeshData>>,
+    preview: Option<Arc<MeshData>>,
+    pick: Option<(Arc<Crown>, Arc<Bvh>, usize)>,
+    frame: Option<CrownFrame>,
+    anatomy: AnatomyDesign,
+    active_drag: Option<ActiveDrag>,
+    requests: Vec<DragRequest>,
+}
+
+fn preview_mesh(
+    crown: &Crown,
+    inner_vertices: usize,
+    frame: &CrownFrame,
+    transform: CrownTransform,
+) -> Option<Arc<MeshData>> {
+    let mut mesh = crown.mesh.clone();
+    let axes = [frame.mesial, frame.facial, frame.occlusal];
+    for p in mesh.positions.iter_mut().skip(inner_vertices) {
+        *p = transform.apply_point(*p, frame.pivot, axes).ok()?;
+    }
+    Some(Arc::new(MeshData::from_mesh(&mesh)))
+}
+
+/// The viewport tool of the Anatomy step: draws the crown and lets the user move, rotate and
+/// scale it directly by dragging in the viewport.
 pub struct AnatomyTool {
-    mesh: Rc<RefCell<Option<Arc<MeshData>>>>,
-    color_override: Rc<RefCell<Option<Arc<MeshData>>>>,
+    shared: Rc<RefCell<Shared>>,
 }
 
 impl Tool for AnatomyTool {
@@ -532,11 +743,180 @@ impl Tool for AnatomyTool {
         false
     }
 
+    fn wants_surface_drag(&self, ray: (DVec3, DVec3)) -> bool {
+        let s = self.shared.borrow();
+        let Some((crown, bvh, _)) = &s.pick else {
+            return false;
+        };
+        bvh.raycast(&crown.mesh, ray.0, ray.1).is_some()
+    }
+
+    fn surface_drag_start(&mut self, ctx: &DragContext) {
+        let mut s = self.shared.borrow_mut();
+        let Some(frame) = s.frame else { return };
+        let (mesial, facial, occlusal) = frame.axes_at_rotation(s.anatomy.rotation_deg);
+        let start_frame = CrownFrame {
+            mesial,
+            facial,
+            occlusal,
+            rotation_deg: s.anatomy.rotation_deg,
+            ..frame
+        };
+        let Some(start_hit) =
+            ray_plane_intersection(ctx.ray.0, ctx.ray.1, start_frame.pivot, ctx.view_forward)
+        else {
+            return;
+        };
+        let mode = CrownDragMode::from_modifiers(ctx.ctrl, ctx.shift);
+        let view = drag_view(&start_frame, ctx);
+        let rotation = (mode == CrownDragMode::Rotate)
+            .then(|| RotationDrag::start(start_hit, &view))
+            .flatten();
+        let preview_base = s.pick.as_ref().map(|(c, _, n)| (c.clone(), *n));
+        s.active_drag = Some(ActiveDrag {
+            mode,
+            start_hit,
+            rotation,
+            start_anatomy: s.anatomy,
+            start_frame,
+            preview_base,
+            label: None,
+        });
+    }
+
+    fn surface_drag(&mut self, ctx: &DragContext) {
+        let mut guard = self.shared.borrow_mut();
+        let s = &mut *guard;
+        let current_anatomy = s.anatomy;
+        let pick_base = s.pick.as_ref().map(|(c, _, n)| (c.clone(), *n));
+        let Some(active) = s.active_drag.as_mut() else {
+            return;
+        };
+        let Some(curr_hit) = ray_plane_intersection(
+            ctx.ray.0,
+            ctx.ray.1,
+            active.start_frame.pivot,
+            ctx.view_forward,
+        ) else {
+            return;
+        };
+        let new_mode = CrownDragMode::from_modifiers(ctx.ctrl, ctx.shift);
+        if new_mode != active.mode {
+            // Re-anchor smoothly when modifiers change mid-drag.
+            let delta_rad =
+                (current_anatomy.rotation_deg - active.start_anatomy.rotation_deg).to_radians();
+            let f0 = active.start_frame;
+            let [m0, fa0, o0] = active.start_anatomy.offset;
+            let [m1, fa1, o1] = current_anatomy.offset;
+            let m_new = rotate(f0.mesial, f0.occlusal, delta_rad);
+            let fa_new = rotate(f0.facial, f0.occlusal, delta_rad);
+            let w0 = f0.mesial * m0 + f0.facial * fa0 + f0.occlusal * o0;
+            let w1 = m_new * m1 + fa_new * fa1 + f0.occlusal * o1;
+            active.start_frame = f0.rotated_by(delta_rad, w1 - w0);
+            let reanchor_hit = ray_plane_intersection(
+                ctx.ray.0,
+                ctx.ray.1,
+                active.start_frame.pivot,
+                ctx.view_forward,
+            )
+            .unwrap_or(curr_hit);
+            active.start_hit = reanchor_hit;
+            active.start_anatomy = current_anatomy;
+            active.mode = new_mode;
+            let reanchor_view = drag_view(&active.start_frame, ctx);
+            active.rotation = (new_mode == CrownDragMode::Rotate)
+                .then(|| RotationDrag::start(reanchor_hit, &reanchor_view))
+                .flatten();
+            active.preview_base = pick_base;
+            active.label = None;
+            return;
+        }
+        let view = drag_view(&active.start_frame, ctx);
+        let Ok(delta_transform) = (match active.mode {
+            CrownDragMode::Rotate => {
+                let Some(rot) = active.rotation.as_mut() else {
+                    return;
+                };
+                let Some(angle) = rot.update(curr_hit, &view) else {
+                    return;
+                };
+                CrownTransform::rotate(angle)
+            }
+            mode => drag_transform(mode, active.start_hit, curr_hit, &view),
+        }) else {
+            return;
+        };
+        let next = apply_transform_to_anatomy(
+            active.start_anatomy,
+            active.start_frame.mesial,
+            active.start_frame.facial,
+            active.start_frame.occlusal,
+            delta_transform,
+        );
+        let eff = CrownTransform {
+            translation: if active.mode == CrownDragMode::Move {
+                delta_transform.translation
+            } else {
+                DVec3::ZERO
+            },
+            rotation_rad: (next.rotation_deg - active.start_anatomy.rotation_deg).to_radians(),
+            scale: DVec3::new(
+                next.mesiodistal / active.start_anatomy.mesiodistal.max(1e-6),
+                next.buccolingual / active.start_anatomy.buccolingual.max(1e-6),
+                next.height / active.start_anatomy.height.max(1e-6),
+            ),
+        };
+        let anchor = active.start_frame.pivot + eff.translation;
+        let text = match active.mode {
+            CrownDragMode::Move => format!("Move {:.2} mm", eff.translation.length()),
+            CrownDragMode::Rotate => format!(
+                "Rotate {:+.1}\u{b0}",
+                next.rotation_deg - active.start_anatomy.rotation_deg
+            ),
+            CrownDragMode::ScaleUniform => format!("Scale {:.0}%", eff.scale.x * 100.0),
+            CrownDragMode::ScaleDirectional => {
+                let prod = eff.scale.x * eff.scale.y * eff.scale.z;
+                format!("Scale {:.0}%", prod * 100.0)
+            }
+        };
+        active.label = Some((anchor, text));
+        let preview = active
+            .preview_base
+            .as_ref()
+            .and_then(|(c, inner_n)| preview_mesh(c, *inner_n, &active.start_frame, eff));
+        let mode = active.mode;
+        s.preview = preview;
+        s.anatomy = next;
+        s.requests.push(DragRequest::Set {
+            anatomy: next,
+            mode,
+        });
+    }
+
+    fn surface_drag_end(&mut self) {
+        let mut s = self.shared.borrow_mut();
+        s.active_drag = None;
+        s.requests.push(DragRequest::End);
+    }
+
+    fn labels(&self) -> Vec<WorldLabel> {
+        self.shared
+            .borrow()
+            .active_drag
+            .as_ref()
+            .and_then(|d| d.label.clone())
+            .map(|(anchor, text)| WorldLabel { anchor, text })
+            .into_iter()
+            .collect()
+    }
+
     fn meshes(&self, palette: &Palette) -> Vec<(DrawItem, Arc<MeshData>)> {
-        let colored = self.color_override.borrow().clone();
-        let (vertex_colors, mesh) = match colored {
-            Some(m) => (true, Some(m)),
-            None => (false, self.mesh.borrow().clone()),
+        let s = self.shared.borrow();
+        // A drag preview shows the moving crown; otherwise a colour map replaces the plain crown.
+        let (vertex_colors, mesh) = match (&s.preview, &s.color_override) {
+            (Some(preview), _) => (false, Some(preview.clone())),
+            (None, Some(colored)) => (true, Some(colored.clone())),
+            (None, None) => (false, s.mesh.clone()),
         };
         let item = DrawItem {
             mesh: MESH,
@@ -552,7 +932,8 @@ impl Tool for AnatomyTool {
 
 /// What the step needs from the app for one frame.
 pub struct StepFrame<'a> {
-    pub case: &'a Case,
+    pub case: &'a mut Case,
+    pub history: &'a mut History,
     /// Tooth being worked on, when the step is active.
     pub tooth: Option<Fdi>,
     /// The tooth's current inner surface, once computed.
@@ -650,10 +1031,15 @@ fn template_for(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragKind {
+    Slider(AnatomyParam),
+    Viewport(CrownDragMode),
+}
+
 /// The app side of the Anatomy step: worker jobs, the shown crown and its report.
 pub struct AnatomyStep {
-    mesh: Rc<RefCell<Option<Arc<MeshData>>>>,
-    color_override: Rc<RefCell<Option<Arc<MeshData>>>>,
+    shared: Rc<RefCell<Shared>>,
     wanted: Option<Key>,
     shown: Option<Key>,
     /// The last job for this key failed: do not retry it.
@@ -663,8 +1049,8 @@ pub struct AnatomyStep {
     tx: Sender<Result<Outcome, (Key, String)>>,
     rx: Receiver<Result<Outcome, (Key, String)>>,
     next_group: u64,
-    /// The parameter being dragged and its edit group.
-    drag: Option<(AnatomyParam, EditGroup)>,
+    /// The active slider or viewport drag and its edit group.
+    drag: Option<(DragKind, EditGroup)>,
     error: Option<String>,
     library: LibrarySource,
     repaint: Option<egui::Context>,
@@ -682,8 +1068,7 @@ impl AnatomyStep {
     pub fn new(repaint: Option<egui::Context>, library: LibrarySource) -> Self {
         let (tx, rx) = channel();
         Self {
-            mesh: Rc::default(),
-            color_override: Rc::default(),
+            shared: Rc::default(),
             wanted: None,
             shown: None,
             failed: None,
@@ -773,14 +1158,13 @@ impl AnatomyStep {
 
     pub fn tool(&self) -> Box<dyn Tool> {
         Box::new(AnatomyTool {
-            mesh: self.mesh.clone(),
-            color_override: self.color_override.clone(),
+            shared: self.shared.clone(),
         })
     }
 
     /// Replaces the drawn crown with a colour-mapped version while a viewport colour map is on.
     pub fn set_color_override(&mut self, mesh: Option<Arc<MeshData>>) {
-        *self.color_override.borrow_mut() = mesh;
+        self.shared.borrow_mut().color_override = mesh;
     }
 
     /// A job is running or the shown crown is out of date.
@@ -823,6 +1207,7 @@ impl AnatomyStep {
             inner_failed: inner_error.is_some(),
             values: AnatomyParam::ALL.map(|p| p.get(&anatomy)),
             offset: anatomy.offset,
+            keep_min_thickness: anatomy.keep_min_thickness,
             adjusted: !anatomy.is_default(),
             report: self
                 .report
@@ -833,6 +1218,19 @@ impl AnatomyStep {
             library_error: self.library.error.clone(),
             library_note: self.notes.get(&tooth).cloned(),
             error: inner_error.or_else(|| self.error.clone().filter(|_| current)),
+        }
+    }
+
+    fn group_for(&mut self, history: &mut History, kind: DragKind) -> EditGroup {
+        match self.drag {
+            Some((k, g)) if k == kind => g,
+            _ => {
+                self.end_drag(history);
+                self.next_group += 1;
+                let g = EditGroup(self.next_group);
+                self.drag = Some((kind, g));
+                g
+            }
         }
     }
 
@@ -847,16 +1245,7 @@ impl AnatomyStep {
         dragging: bool,
     ) {
         let group = if dragging {
-            match self.drag {
-                Some((p, g)) if p == param => Some(g),
-                _ => {
-                    self.end_drag(history);
-                    self.next_group += 1;
-                    let g = EditGroup(self.next_group);
-                    self.drag = Some((param, g));
-                    Some(g)
-                }
-            }
+            Some(self.group_for(history, DragKind::Slider(param)))
         } else {
             self.end_drag(history);
             None
@@ -864,15 +1253,73 @@ impl AnatomyStep {
         set_param(design, history, tooth, param, value, group);
     }
 
-    /// A slider drag ended.
+    /// Nudges the crown of `tooth` by `(dx_steps, dy_steps)` arrow steps of [`ARROW_NUDGE_MM`]
+    /// on the camera's view plane `(view_right, view_up)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nudge_view_plane(
+        &mut self,
+        design: &mut Design,
+        history: &mut History,
+        tooth: Fdi,
+        view_right: DVec3,
+        view_up: DVec3,
+        dx_steps: f64,
+        dy_steps: f64,
+    ) {
+        let Some(frame) = self.shared.borrow().frame else {
+            return;
+        };
+        let Some(delta) = view_plane_nudge(view_right, view_up, dx_steps, dy_steps, ARROW_NUDGE_MM)
+        else {
+            return;
+        };
+        let Ok(transform) = CrownTransform::translate(delta) else {
+            return;
+        };
+        let before = design.clone();
+        let current = design
+            .teeth
+            .get(&tooth)
+            .map(|t| t.anatomy)
+            .unwrap_or_default();
+        let (mesial, facial, occlusal) = frame.axes_at_rotation(current.rotation_deg);
+        let next = apply_transform_to_anatomy(current, mesial, facial, occlusal, transform);
+        design.teeth.entry(tooth).or_default().anatomy = next;
+        prune(design, tooth);
+        history.record(
+            &format!("Nudge crown {ARROW_NUDGE_MM:.2} mm"),
+            before,
+            design,
+            None,
+        );
+    }
+
+    /// A slider or viewport drag ended.
     pub fn end_drag(&mut self, history: &mut History) {
         if self.drag.take().is_some() {
             history.end_group();
         }
     }
 
-    /// Runs one frame: follows the inner surface and the anatomy, starts and finishes jobs.
+    /// Runs one frame: drains viewport drag edits, follows the inner surface and the anatomy,
+    /// starts and finishes jobs.
     pub fn update(&mut self, f: StepFrame<'_>) {
+        let requests = std::mem::take(&mut self.shared.borrow_mut().requests);
+        for request in requests {
+            match request {
+                DragRequest::Set { anatomy, mode } => {
+                    if let Some(tooth) = f.tooth {
+                        let group = Some(self.group_for(f.history, DragKind::Viewport(mode)));
+                        let before = f.case.design.clone();
+                        f.case.design.teeth.entry(tooth).or_default().anatomy = anatomy;
+                        prune(&mut f.case.design, tooth);
+                        f.history
+                            .record(drag_label(mode), before, &f.case.design, group);
+                    }
+                }
+                DragRequest::End => self.end_drag(f.history),
+            }
+        }
         while let Ok(message) = self.rx.try_recv() {
             self.running = false;
             match message {
@@ -894,7 +1341,12 @@ impl AnatomyStep {
                     if Some(&o.key) == self.wanted.as_ref() {
                         self.new_crown |= self.framed.insert(o.key.tooth);
                         self.error = None;
-                        *self.mesh.borrow_mut() = Some(o.mesh);
+                        let mut s = self.shared.borrow_mut();
+                        s.mesh = Some(o.mesh);
+                        s.preview = None;
+                        s.pick = Some((o.crown.clone(), o.bvh, o.inner_vertices));
+                        s.frame = Some(o.frame);
+                        drop(s);
                         self.report = Some(o.crown.report);
                         self.shown = Some(o.key);
                     }
@@ -903,20 +1355,22 @@ impl AnatomyStep {
                     if Some(&key) == self.wanted.as_ref() {
                         self.error = Some(e);
                         self.failed = Some(key);
+                        self.shared.borrow_mut().preview = None;
                     }
                 }
             }
         }
         let design = &f.case.design;
         let material = &f.case.material;
+        let current_anatomy = f
+            .tooth
+            .and_then(|t| design.teeth.get(&t).map(|d| d.anatomy))
+            .unwrap_or_default();
+        self.shared.borrow_mut().anatomy = current_anatomy;
         let wanted = f.tooth.zip(f.surface).map(|(tooth, surface)| Key {
             tooth,
             surface,
-            anatomy: design
-                .teeth
-                .get(&tooth)
-                .map(|t| t.anatomy)
-                .unwrap_or_default(),
+            anatomy: current_anatomy,
             forward: design.jaw_frame.map(|j| DVec3::from_array(j.forward)),
             min_occlusal: material.min_occlusal_thickness,
             min_wall: material.min_wall_thickness,
@@ -925,11 +1379,22 @@ impl AnatomyStep {
             // Another tooth (or no surface): drop the other crown now.
             self.shown = None;
             self.report = None;
-            *self.mesh.borrow_mut() = None;
+            let mut s = self.shared.borrow_mut();
+            s.mesh = None;
+            s.preview = None;
+            s.pick = None;
+            s.frame = None;
+            s.active_drag = None;
         }
         if wanted != self.wanted {
             self.error = None;
             self.wanted = wanted;
+        }
+        if self.shown == self.wanted {
+            let mut s = self.shared.borrow_mut();
+            if s.active_drag.is_none() {
+                s.preview = None;
+            }
         }
         let Some(key) = self.wanted.clone() else {
             return;
@@ -1020,6 +1485,7 @@ mod tests {
             cusp_height: 0.8,
             rotation_deg: 12.0,
             offset: [0.1, 0.2, 0.3],
+            keep_min_thickness: true,
         };
         assert_eq!(
             shape_params(&a),
@@ -1250,6 +1716,475 @@ mod tests {
         let broken = LibrarySource::load(Some(&dir));
         let err = template_for(&broken, t(11), &params).err().unwrap();
         assert!(err.contains("could not be loaded"), "{err}");
+    }
+
+    #[test]
+    fn viewport_drags_move_rotate_scale_and_coalesce_into_one_undo_step() {
+        let tooth = t(36);
+        let mut case = Case::new("drag");
+        let mut history = History::default();
+        let mut step = AnatomyStep::new(None, LibrarySource::default());
+        let mut tool = step.tool();
+
+        let sphere = dentcraft_mesh::TriMesh::uv_sphere(4.0, 16, 8);
+        let bvh = Arc::new(Bvh::build(&sphere));
+        let crown = Arc::new(Crown {
+            mesh: sphere,
+            margin_vertices: vec![],
+            report: CrownReport {
+                min_thickness: 0.6,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+        let frame = CrownFrame {
+            pivot: DVec3::ZERO,
+            mesial: DVec3::X,
+            facial: DVec3::Y,
+            occlusal: DVec3::Z,
+            radius: 4.0,
+            rotation_deg: 0.0,
+        };
+        {
+            let mut s = step.shared.borrow_mut();
+            s.pick = Some((crown, bvh, 0));
+            s.frame = Some(frame);
+        }
+
+        // Ray-picking distinguishes hits on the crown from background rays.
+        assert!(tool.wants_surface_drag((DVec3::new(0.0, 0.0, 30.0), -DVec3::Z)));
+        assert!(!tool.wants_surface_drag((DVec3::new(20.0, 0.0, 30.0), -DVec3::Z)));
+
+        let drag_ctx = |x: f64, y: f64, ctrl: bool, shift: bool| DragContext {
+            ray: (DVec3::new(x, y, 30.0), -DVec3::Z),
+            view_right: DVec3::X,
+            view_up: DVec3::Y,
+            view_forward: -DVec3::Z,
+            ctrl,
+            shift,
+        };
+        let pump = |step: &mut AnatomyStep, case: &mut Case, history: &mut History| {
+            step.update(StepFrame {
+                case,
+                history,
+                tooth: Some(tooth),
+                surface: None,
+            });
+            // Keep synthetic frame populated because surface is None in this unit test.
+            step.shared.borrow_mut().frame = Some(frame);
+        };
+
+        // 1. Plain drag moves on the view plane as one coalesced undo step.
+        tool.surface_drag_start(&drag_ctx(0.0, 0.0, false, false));
+        tool.surface_drag(&drag_ctx(0.8, -0.2, false, false));
+        pump(&mut step, &mut case, &mut history);
+        tool.surface_drag(&drag_ctx(1.5, -0.5, false, false));
+        pump(&mut step, &mut case, &mut history);
+        tool.surface_drag_end();
+        pump(&mut step, &mut case, &mut history);
+        assert_eq!(case.design.teeth[&tooth].anatomy.offset, [1.5, -0.5, 0.0]);
+        assert_eq!(history.undo_label(), Some("Move crown"));
+        history.undo(&mut case.design);
+        assert!(
+            case.design.teeth.is_empty(),
+            "whole move drag undone at once"
+        );
+
+        // 2. Ctrl+drag rotates around the insertion axis while keeping an offset crown in place.
+        case.design.teeth.entry(tooth).or_default().anatomy.offset = [2.0, 0.0, 0.0];
+        pump(&mut step, &mut case, &mut history);
+        let base_placement = CrownPlacement {
+            origin: DVec3::ZERO,
+            occlusal: DVec3::Z,
+            mesial: DVec3::X,
+            scale: DVec3::ONE,
+        };
+        let origin_before =
+            adjust(base_placement, tooth, &case.design.teeth[&tooth].anatomy).origin;
+        tool.surface_drag_start(&drag_ctx(4.0, 0.0, true, false));
+        tool.surface_drag(&drag_ctx(0.0, 4.0, true, false));
+        pump(&mut step, &mut case, &mut history);
+        tool.surface_drag_end();
+        pump(&mut step, &mut case, &mut history);
+        let after_rot = case.design.teeth[&tooth].anatomy;
+        assert!((after_rot.rotation_deg - 90.0).abs() < 1e-6);
+        assert!(close(
+            adjust(base_placement, tooth, &after_rot).origin,
+            origin_before
+        ));
+        assert_eq!(history.undo_label(), Some("Rotate crown"));
+        history.undo(&mut case.design);
+        case.design.teeth.clear();
+        pump(&mut step, &mut case, &mut history);
+
+        // 3. Shift+drag scales uniformly.
+        tool.surface_drag_start(&drag_ctx(4.0, 0.0, false, true));
+        tool.surface_drag(&drag_ctx(5.0, 0.0, false, true));
+        pump(&mut step, &mut case, &mut history);
+        tool.surface_drag_end();
+        pump(&mut step, &mut case, &mut history);
+        let uni = case.design.teeth[&tooth].anatomy;
+        assert!(uni.mesiodistal > 1.2);
+        assert_eq!(uni.mesiodistal, uni.buccolingual);
+        assert_eq!(uni.mesiodistal, uni.height);
+        assert_eq!(history.undo_label(), Some("Scale crown"));
+        history.undo(&mut case.design);
+        pump(&mut step, &mut case, &mut history);
+
+        // 4. Ctrl+Shift+drag scales along the drag direction (+X -> mesiodistal only).
+        tool.surface_drag_start(&drag_ctx(4.0, 0.0, true, true));
+        tool.surface_drag(&drag_ctx(5.0, 0.0, true, true));
+        pump(&mut step, &mut case, &mut history);
+        tool.surface_drag_end();
+        pump(&mut step, &mut case, &mut history);
+        let dir = case.design.teeth[&tooth].anatomy;
+        assert!(dir.mesiodistal > 1.2);
+        assert_eq!(dir.buccolingual, 1.0);
+        assert_eq!(dir.height, 1.0);
+        assert_eq!(history.undo_label(), Some("Scale crown along direction"));
+    }
+
+    #[test]
+    fn ctrl_drag_rotation_past_180_degrees_does_not_flip_crown() {
+        let tooth = t(36);
+        let mut case = Case::new("rot-unwrap");
+        let mut history = History::default();
+        let mut step = AnatomyStep::new(None, LibrarySource::default());
+        let mut tool = step.tool();
+
+        let sphere = dentcraft_mesh::TriMesh::uv_sphere(4.0, 16, 8);
+        let bvh = Arc::new(Bvh::build(&sphere));
+        let crown = Arc::new(Crown {
+            mesh: sphere,
+            margin_vertices: vec![],
+            report: CrownReport {
+                min_thickness: 0.6,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+        let frame = CrownFrame {
+            pivot: DVec3::ZERO,
+            mesial: DVec3::X,
+            facial: DVec3::Y,
+            occlusal: DVec3::Z,
+            radius: 4.0,
+            rotation_deg: 0.0,
+        };
+        {
+            let mut s = step.shared.borrow_mut();
+            s.pick = Some((crown, bvh, 0));
+            s.frame = Some(frame);
+        }
+
+        let ray_at_deg = |deg: f64| {
+            let (s, c) = deg.to_radians().sin_cos();
+            DragContext {
+                ray: (DVec3::new(4.0 * c, 4.0 * s, 30.0), -DVec3::Z),
+                view_right: DVec3::X,
+                view_up: DVec3::Y,
+                view_forward: -DVec3::Z,
+                ctrl: true,
+                shift: false,
+            }
+        };
+        let pump = |step: &mut AnatomyStep, case: &mut Case, history: &mut History| {
+            step.update(StepFrame {
+                case,
+                history,
+                tooth: Some(tooth),
+                surface: None,
+            });
+            step.shared.borrow_mut().frame = Some(frame);
+        };
+
+        // Sweep CCW from 0° past 180° to 260°: crown reaches +90° and stays there.
+        tool.surface_drag_start(&ray_at_deg(0.0));
+        for deg in [45.0, 90.0, 135.0, 170.0, 190.0, 210.0, 260.0] {
+            tool.surface_drag(&ray_at_deg(deg));
+            pump(&mut step, &mut case, &mut history);
+            let expected = deg.min(90.0);
+            let actual = case.design.teeth[&tooth].anatomy.rotation_deg;
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "CCW sweep at {deg}°: expected {expected}°, got {actual}°"
+            );
+        }
+        tool.surface_drag_end();
+        pump(&mut step, &mut case, &mut history);
+
+        // Reset and sweep CW past -180° to -240°: crown reaches -90° and stays there.
+        case.design.teeth.clear();
+        pump(&mut step, &mut case, &mut history);
+        tool.surface_drag_start(&ray_at_deg(0.0));
+        for deg in [-45.0, -90.0, -150.0, -190.0, -240.0] {
+            tool.surface_drag(&ray_at_deg(deg));
+            pump(&mut step, &mut case, &mut history);
+            let expected = deg.max(-90.0);
+            let actual = case.design.teeth[&tooth].anatomy.rotation_deg;
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "CW sweep at {deg}°: expected {expected}°, got {actual}°"
+            );
+        }
+        tool.surface_drag_end();
+        pump(&mut step, &mut case, &mut history);
+    }
+
+    #[test]
+    fn arrow_nudge_moves_005_mm_on_view_plane_and_keep_min_thickness_toggles() {
+        let tooth = t(36);
+        let mut case = Case::new("nudge");
+        let mut history = History::default();
+        let mut step = AnatomyStep::new(None, LibrarySource::default());
+        step.shared.borrow_mut().frame = Some(CrownFrame {
+            pivot: DVec3::ZERO,
+            mesial: DVec3::X,
+            facial: DVec3::Y,
+            occlusal: DVec3::Z,
+            radius: 4.0,
+            rotation_deg: 0.0,
+        });
+
+        // Default keep_min_thickness is on.
+        assert!(step.card(&case, tooth, false, None).keep_min_thickness);
+
+        // Arrow keys nudge 0.05 mm on the view plane.
+        step.nudge_view_plane(
+            &mut case.design,
+            &mut history,
+            tooth,
+            DVec3::X,
+            DVec3::Z,
+            1.0,
+            -1.0,
+        );
+        assert_eq!(case.design.teeth[&tooth].anatomy.offset, [0.05, 0.0, -0.05]);
+        assert_eq!(history.undo_label(), Some("Nudge crown 0.05 mm"));
+        history.undo(&mut case.design);
+        assert!(case.design.teeth.is_empty());
+
+        // Toggle keep minimum thickness off and undo back to default on.
+        set_keep_min_thickness(&mut case.design, &mut history, tooth, false);
+        assert!(!step.card(&case, tooth, false, None).keep_min_thickness);
+        assert_eq!(history.undo_label(), Some("Allow below minimum thickness"));
+        history.undo(&mut case.design);
+        assert!(step.card(&case, tooth, false, None).keep_min_thickness);
+        assert!(case.design.teeth.is_empty());
+    }
+
+    #[test]
+    fn keep_min_thickness_toggle_reaches_built_crown() {
+        let tooth = t(36);
+        let dir = std::env::temp_dir().join(format!(
+            "dentcraft-anatomy-step-keep-min-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tooth.stl"),
+            dentcraft_io::write_stl_binary(&dome()),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("library.json"),
+            r#"{ "teeth": [ { "file": "tooth.stl", "serves": [36], "occlusal": [0, 0, 1],
+                "facial": [0, 1, 0], "cervical": [0, 4.5, 0] } ] }"#,
+        )
+        .unwrap();
+        let lib = LibrarySource::load(Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lib.error, None);
+
+        let die = dentcraft_design::prepared_stump(&dentcraft_design::StumpParams {
+            segments: 96,
+            wall_steps: 12,
+            ..Default::default()
+        })
+        .unwrap();
+        let surface = Arc::new(
+            dentcraft_design::inner_surface(
+                &die.mesh,
+                &die.region,
+                &die.margin,
+                die.axis,
+                &dentcraft_design::InnerSurfaceParams {
+                    grid_step: 0.1,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let mut case = Case::new("toggle-wiring");
+        case.material = Material::lithium_disilicate();
+        let td = case.design.teeth.entry(tooth).or_default();
+        td.margin = Some(die.margin);
+        td.insertion_axis = Some(die.axis);
+
+        let mut history = History::default();
+        let mut step = AnatomyStep::new(None, lib);
+        let pump_until_ready = |step: &mut AnatomyStep, case: &mut Case, history: &mut History| {
+            step.update(StepFrame {
+                case,
+                history,
+                tooth: Some(tooth),
+                surface: Some(surface.clone()),
+            });
+            assert!(step.busy(), "expected anatomy worker job to start");
+            let msg = step.rx.recv().expect("anatomy worker finished");
+            step.tx.send(msg).unwrap();
+            step.update(StepFrame {
+                case,
+                history,
+                tooth: Some(tooth),
+                surface: Some(surface.clone()),
+            });
+            assert!(!step.busy(), "expected anatomy worker to be idle");
+        };
+
+        // Default keep_min_thickness = true thickens the crown to Lithium disilicate minimums.
+        pump_until_ready(&mut step, &mut case, &mut history);
+        assert_eq!(step.card(&case, tooth, false, None).error, None);
+        let with_min = step
+            .crown(&case, tooth)
+            .expect("crown built with keep_min_thickness on");
+        assert!(
+            with_min.report.thickened_area > 0.0,
+            "expected thickening with keep_min_thickness on: {:?}",
+            with_min.report
+        );
+
+        // Turning keep_min_thickness off reaches build_crown and skips thickening.
+        set_keep_min_thickness(&mut case.design, &mut history, tooth, false);
+        pump_until_ready(&mut step, &mut case, &mut history);
+        assert_eq!(step.card(&case, tooth, false, None).error, None);
+        let without_min = step
+            .crown(&case, tooth)
+            .expect("crown built with keep_min_thickness off");
+        assert_eq!(without_min.report.thickened_area, 0.0);
+        assert_eq!(without_min.report.max_thickening, 0.0);
+        assert!(
+            without_min.mesh.signed_volume() < with_min.mesh.signed_volume(),
+            "un-thickened crown should have smaller volume than thickened crown"
+        );
+    }
+
+    #[test]
+    fn arrow_nudge_derives_axes_from_current_rotation_while_rebuild_pending() {
+        let base_placement = CrownPlacement {
+            origin: DVec3::ZERO,
+            occlusal: DVec3::Z,
+            mesial: DVec3::X,
+            scale: DVec3::ONE,
+        };
+
+        // 1. Crown was built at 0°, user rotated to 90° (with an existing offset), and nudges +X
+        //    before the rebuild updates `frame`.
+        let tooth = t(36);
+        let mut design = Design::default();
+        let mut history = History::default();
+        let mut step = AnatomyStep::new(None, LibrarySource::default());
+        step.shared.borrow_mut().frame = Some(CrownFrame {
+            pivot: DVec3::ZERO,
+            mesial: DVec3::X,
+            facial: DVec3::Y,
+            occlusal: DVec3::Z,
+            radius: 4.0,
+            rotation_deg: 0.0,
+        });
+        design.teeth.entry(tooth).or_default().anatomy = AnatomyDesign {
+            rotation_deg: 90.0,
+            offset: [1.0, 0.0, 0.0],
+            ..AnatomyDesign::default()
+        };
+        let before = adjust(base_placement, tooth, &design.teeth[&tooth].anatomy).origin;
+        step.nudge_view_plane(
+            &mut design,
+            &mut history,
+            tooth,
+            DVec3::X,
+            DVec3::Y,
+            1.0,
+            0.0,
+        );
+        let after = adjust(base_placement, tooth, &design.teeth[&tooth].anatomy).origin;
+        assert!(
+            close(after - before, DVec3::new(ARROW_NUDGE_MM, 0.0, 0.0)),
+            "expected +{ARROW_NUDGE_MM} along +X, got {:?}",
+            after - before
+        );
+
+        // 2. Crown was built at 90°, user undid back to 0°, and nudges +X before rebuild finishes.
+        let mut design = Design::default();
+        step.shared.borrow_mut().frame = Some(CrownFrame {
+            pivot: DVec3::ZERO,
+            mesial: DVec3::Y,
+            facial: -DVec3::X,
+            occlusal: DVec3::Z,
+            radius: 4.0,
+            rotation_deg: 90.0,
+        });
+        let before = adjust(base_placement, tooth, &AnatomyDesign::default()).origin;
+        step.nudge_view_plane(
+            &mut design,
+            &mut history,
+            tooth,
+            DVec3::X,
+            DVec3::Y,
+            1.0,
+            0.0,
+        );
+        let after = adjust(base_placement, tooth, &design.teeth[&tooth].anatomy).origin;
+        assert!(
+            close(after - before, DVec3::new(ARROW_NUDGE_MM, 0.0, 0.0)),
+            "after undo, expected +{ARROW_NUDGE_MM} along +X, got {:?}",
+            after - before
+        );
+
+        // 3. Mirrored quadrant (46): built at 0° (mesial = -X, facial = +Y), rotated to 90°.
+        let mirrored_tooth = t(46);
+        let mut design = Design::default();
+        step.shared.borrow_mut().frame = Some(CrownFrame {
+            pivot: DVec3::ZERO,
+            mesial: -DVec3::X,
+            facial: DVec3::Y,
+            occlusal: DVec3::Z,
+            radius: 4.0,
+            rotation_deg: 0.0,
+        });
+        design
+            .teeth
+            .entry(mirrored_tooth)
+            .or_default()
+            .anatomy
+            .rotation_deg = 90.0;
+        let before = adjust(
+            base_placement,
+            mirrored_tooth,
+            &design.teeth[&mirrored_tooth].anatomy,
+        )
+        .origin;
+        step.nudge_view_plane(
+            &mut design,
+            &mut history,
+            mirrored_tooth,
+            DVec3::X,
+            DVec3::Y,
+            1.0,
+            0.0,
+        );
+        let after = adjust(
+            base_placement,
+            mirrored_tooth,
+            &design.teeth[&mirrored_tooth].anatomy,
+        )
+        .origin;
+        assert!(
+            close(after - before, DVec3::new(ARROW_NUDGE_MM, 0.0, 0.0)),
+            "mirrored quadrant expected +{ARROW_NUDGE_MM} along +X, got {:?}",
+            after - before
+        );
     }
 
     fn dome_sized(rx: f64, ry: f64, height: f64) -> dentcraft_mesh::TriMesh {

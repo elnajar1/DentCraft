@@ -992,6 +992,220 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn design_crown_respects_keep_min_thickness_off_and_adapts_contacts() {
+        use dentcraft_case::{Case, Fdi, Material, RestorationKind, Scan, ScanRole};
+        use dentcraft_mesh::TriMesh;
+        use glam::DVec3;
+
+        let dir = temp_dir("keep-min-thickness");
+        let lib_dir = dir.join("lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let (rows, cols) = (10, 40);
+        let mut dome_pos = Vec::new();
+        for r in 0..rows {
+            let phi = std::f64::consts::FRAC_PI_2 * r as f64 / rows as f64;
+            for c in 0..cols {
+                let th = std::f64::consts::TAU * c as f64 / cols as f64;
+                dome_pos.push(DVec3::new(
+                    3.5 * phi.cos() * th.cos(),
+                    4.5 * phi.cos() * th.sin(),
+                    7.0 * phi.sin(),
+                ));
+            }
+        }
+        let top_v = dome_pos.len() as u32;
+        dome_pos.push(DVec3::new(0.0, 0.0, 7.0));
+        let v = |r: usize, c: usize| (r * cols + c % cols) as u32;
+        let mut dome_tris = Vec::new();
+        for c in 0..cols {
+            for r in 0..rows - 1 {
+                dome_tris.push([v(r, c), v(r, c + 1), v(r + 1, c + 1)]);
+                dome_tris.push([v(r, c), v(r + 1, c + 1), v(r + 1, c)]);
+            }
+            dome_tris.push([v(rows - 1, c), v(rows - 1, c + 1), top_v]);
+        }
+        save_mesh(
+            &lib_dir.join("tooth.stl"),
+            &TriMesh::new(dome_pos, dome_tris),
+        )
+        .unwrap();
+        std::fs::write(
+            lib_dir.join("library.json"),
+            r#"{ "teeth": [ { "file": "tooth.stl", "serves": [36], "occlusal": [0, 0, 1],
+                "facial": [0, 1, 0], "cervical": [0, 4.5, 0] } ] }"#,
+        )
+        .unwrap();
+
+        let stump = prepared_stump(&StumpParams {
+            segments: 96,
+            wall_steps: 12,
+            ..Default::default()
+        })
+        .unwrap();
+        let lower_path = dir.join("lower.stl");
+        save_mesh(&lower_path, &stump.mesh).unwrap();
+
+        let tooth = Fdi::new(36).unwrap();
+        let make_case = |keep_min: bool, upper: Option<&std::path::Path>| {
+            let mut case = Case::new("keep-min-test");
+            case.material = Material::lithium_disilicate();
+            case.set_unit(tooth, RestorationKind::Crown);
+            case.scans.push(Scan {
+                role: ScanRole::Lower,
+                file: lower_path.clone(),
+            });
+            if let Some(u) = upper {
+                case.scans.push(Scan {
+                    role: ScanRole::Upper,
+                    file: u.to_path_buf(),
+                });
+            }
+            let td = case.design.teeth.entry(tooth).or_default();
+            td.margin = Some(stump.margin.clone());
+            td.insertion_axis = Some(DVec3::Z);
+            td.anatomy.keep_min_thickness = keep_min;
+            case
+        };
+
+        // 1. With keep_min_thickness = true, Lithium disilicate minimums trigger thickening.
+        let on_path = dir.join("on.dentcraft");
+        make_case(true, None).save(&on_path).unwrap();
+        let server = DentCraftMcp::new();
+        let open_on = server
+            .open_case(Parameters(OpenCaseArgs {
+                case_file: Some(on_path.display().to_string()),
+                tooth_library: Some(lib_dir.display().to_string()),
+                ..OpenCaseArgs::default()
+            }))
+            .await
+            .unwrap();
+        assert_ne!(open_on.is_error, Some(true), "{open_on:?}");
+        let built_on = server
+            .design_crown(Parameters(DesignCrownArgs {
+                tooth: 36,
+                insertion_axis: Some([0.0, 0.0, 1.0]),
+                prep_seed_mm: None,
+                adapt_contacts: Some(false),
+                grid_step_mm: Some(0.1),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(built_on.is_error, Some(true), "{built_on:?}");
+        let on_json = extract_json(&built_on);
+        assert_eq!(on_json["template_source"], "library");
+        assert!(
+            on_json["thickened_area_mm2"].as_f64().unwrap() > 0.0,
+            "expected thickening with keep_min_thickness on: {on_json}"
+        );
+
+        // 2. With keep_min_thickness = false, thickening is skipped (thickened_area == 0).
+        let off_path = dir.join("off.dentcraft");
+        make_case(false, None).save(&off_path).unwrap();
+        let open_off = server
+            .open_case(Parameters(OpenCaseArgs {
+                case_file: Some(off_path.display().to_string()),
+                tooth_library: Some(lib_dir.display().to_string()),
+                ..OpenCaseArgs::default()
+            }))
+            .await
+            .unwrap();
+        assert_ne!(open_off.is_error, Some(true), "{open_off:?}");
+        let built_off = server
+            .design_crown(Parameters(DesignCrownArgs {
+                tooth: 36,
+                insertion_axis: Some([0.0, 0.0, 1.0]),
+                prep_seed_mm: None,
+                adapt_contacts: Some(false),
+                grid_step_mm: Some(0.1),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(built_off.is_error, Some(true), "{built_off:?}");
+        let off_json = extract_json(&built_off);
+        assert_eq!(off_json["template_source"], "library");
+        assert_eq!(off_json["thickened_area_mm2"].as_f64().unwrap(), 0.0);
+        assert_eq!(off_json["max_thickening_mm"].as_f64().unwrap(), 0.0);
+        assert!(
+            off_json["volume_mm3"].as_f64().unwrap() < on_json["volume_mm3"].as_f64().unwrap(),
+            "un-thickened crown should have smaller volume than thickened crown: off={off_json}, on={on_json}"
+        );
+
+        // 3. With keep_min_thickness = false AND an opposing antagonist, contact adaptation
+        //    succeeds instead of skipping with CrownThickness.
+        let measured = extract_json(
+            &server
+                .measure(Parameters(MeasureArgs {
+                    target: Some("crown".into()),
+                    tooth: Some(36),
+                    ..MeasureArgs::default()
+                }))
+                .await
+                .unwrap(),
+        );
+        let top_z = measured["bounds_max_mm"][2].as_f64().unwrap();
+        let ant_z = top_z - 0.15;
+        let half = 20.0;
+        // Outward normal pointing -Z (toward the lower crown).
+        let antagonist = TriMesh::new(
+            vec![
+                DVec3::new(-half, -half, ant_z),
+                DVec3::new(-half, half, ant_z),
+                DVec3::new(half, half, ant_z),
+                DVec3::new(half, -half, ant_z),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let upper_path = dir.join("upper.stl");
+        save_mesh(&upper_path, &antagonist).unwrap();
+
+        let adapt_path = dir.join("off_adapt.dentcraft");
+        make_case(false, Some(&upper_path))
+            .save(&adapt_path)
+            .unwrap();
+        let open_adapt = server
+            .open_case(Parameters(OpenCaseArgs {
+                case_file: Some(adapt_path.display().to_string()),
+                tooth_library: Some(lib_dir.display().to_string()),
+                ..OpenCaseArgs::default()
+            }))
+            .await
+            .unwrap();
+        assert_ne!(open_adapt.is_error, Some(true), "{open_adapt:?}");
+        let built_adapt = server
+            .design_crown(Parameters(DesignCrownArgs {
+                tooth: 36,
+                insertion_axis: Some([0.0, 0.0, 1.0]),
+                prep_seed_mm: None,
+                adapt_contacts: Some(true),
+                grid_step_mm: Some(0.1),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(built_adapt.is_error, Some(true), "{built_adapt:?}");
+        let adapt_json = extract_json(&built_adapt);
+        assert_eq!(adapt_json["template_source"], "library");
+        assert_eq!(adapt_json["thickened_area_mm2"].as_f64().unwrap(), 0.0);
+        assert_eq!(
+            adapt_json["contacts"]["adapted"].as_bool(),
+            Some(true),
+            "thin crown should adapt to antagonist instead of failing: {adapt_json}"
+        );
+        assert!(
+            adapt_json["contacts"]["moved_area_mm2"].as_f64().unwrap() > 0.0,
+            "{adapt_json}"
+        );
+        assert!(
+            adapt_json["contacts"]["min_occlusal_distance_mm"]
+                .as_f64()
+                .unwrap()
+                >= -0.001,
+            "{adapt_json}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A case file can carry a material thinner than the default 0.08 mm cervical ledge (or
     /// the 0.04 mm floor of a ledge override). Building its crown must cap the ledge instead of
     /// panicking in `f64::clamp` or rejecting the thicknesses.
