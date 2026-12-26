@@ -28,14 +28,19 @@ impl Stage {
         }
     }
 
-    /// Short live status line shown in the wizard while this stage runs.
-    pub fn label(self) -> &'static str {
+    /// Fluent message id for this stage's live status line.
+    pub fn message_id(self) -> &'static str {
         match self {
-            Self::Axis => "Finding insertion axis\u{2026}",
-            Self::Inner => "Building inner surface\u{2026}",
-            Self::Anatomy => "Placing crown anatomy\u{2026}",
-            Self::Contacts => "Adapting contacts & occlusion\u{2026}",
+            Self::Axis => "auto-stage-axis",
+            Self::Inner => "auto-stage-inner",
+            Self::Anatomy => "auto-stage-anatomy",
+            Self::Contacts => "auto-stage-contacts",
         }
+    }
+
+    /// Live status line in the current interface language.
+    pub fn label(self) -> String {
+        crate::i18n::message(self.message_id())
     }
 }
 
@@ -90,8 +95,8 @@ impl AutoDesign {
         }
     }
 
-    /// Live status label for the wizard banner.
-    pub fn label(&self) -> &'static str {
+    /// Live status label in the current interface language.
+    pub fn label(&self) -> String {
         self.stage.label()
     }
 

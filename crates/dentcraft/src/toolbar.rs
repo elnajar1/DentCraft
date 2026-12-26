@@ -16,6 +16,7 @@ use crate::anatomy_step::ANATOMY;
 use crate::axis_step::AXIS;
 use crate::color_maps::ColorMapKind;
 use crate::contacts_step::CONTACTS;
+use crate::i18n::tr;
 use crate::inner_step::INNER;
 use crate::margin_step::MARGIN;
 use crate::orient_step::ORIENT;
@@ -40,6 +41,8 @@ const DIVIDER: f32 = 9.0;
 const SWITCHER_WIDTH: f32 = 44.0;
 /// Width of the Design and Tools menu buttons.
 const MENU_BUTTON_WIDTH: f32 = 74.0;
+/// Width of the Guided / Expert segmented switch.
+const MODE_SWITCH_WIDTH: f32 = 128.0;
 /// Distance of the floating panels from the viewport edges.
 pub const INSET: f32 = 10.0;
 /// Height of the toolbar panel.
@@ -115,13 +118,22 @@ pub enum Command {
 
 /// Label of the command that completes the active step.
 pub fn next_label(session: &Session) -> &'static str {
-    let (done, total) = session.progress();
-    if done + 1 == total {
+    let (done, total) = session.working_progress();
+    if total > 0 && done + 1 == total {
         "Finish"
-    } else if session.current_index() == 0 {
+    } else if session.working_index() == Some(0) {
         "Start"
     } else {
         "Next"
+    }
+}
+
+/// Localized label of the command that completes the active step.
+pub fn next_label_localized(session: &Session) -> String {
+    match next_label(session) {
+        "Finish" => tr!("workflow-finish"),
+        "Start" => tr!("workflow-start"),
+        _ => tr!("workflow-next"),
     }
 }
 
@@ -148,7 +160,7 @@ const SLOTS: [(Slot, f32, bool); 10] = [
     (Slot::Save, BUTTON, false),
     (Slot::Import, BUTTON, false),
     (Slot::CaseSetup, BUTTON, true),
-    (Slot::Mode, MENU_BUTTON_WIDTH, true),
+    (Slot::Mode, MODE_SWITCH_WIDTH, true),
     (Slot::DesignMenu, MENU_BUTTON_WIDTH, false),
     (Slot::ToolsMenu, MENU_BUTTON_WIDTH, false),
     (Slot::MapsMenu, MENU_BUTTON_WIDTH, false),
@@ -284,11 +296,7 @@ impl ToolbarView<'_> {
                     }
                 }
                 Slot::Mode => {
-                    let label = if self.expert { "Wizard" } else { "Expert" };
-                    if menu_button(ui, rect, label, false)
-                        .on_hover_text("Switch Wizard / Expert mode. In Expert mode, click objects to select; Ctrl-click adds or removes objects without drawing with the active tool.")
-                        .clicked()
-                    {
+                    if mode_switch(ui, rect, self.expert) {
                         command = Some(Command::ToggleExpert);
                     }
                 }
@@ -346,9 +354,9 @@ impl ToolbarView<'_> {
         if menu_item(
             ui,
             Icon::Back,
-            "Back",
+            &tr!("workflow-back"),
             "",
-            session.current_index() > 0,
+            session.previous_working_index().is_some(),
             false,
         )
         .on_hover_text("Re-open the previous step")
@@ -359,7 +367,14 @@ impl ToolbarView<'_> {
         let blocker =
             step.and_then(|s| workflow_panel::blocker(s.id, self.has_jaw_scan, self.has_units));
         let ready = step.is_some() && blocker.is_none();
-        let next = menu_item(ui, Icon::Next, next_label(session), "", ready, false);
+        let next = menu_item(
+            ui,
+            Icon::Next,
+            &next_label_localized(session),
+            "",
+            ready,
+            false,
+        );
         let next = match step {
             Some(_) => next
                 .on_hover_text("Complete this step")
@@ -370,7 +385,7 @@ impl ToolbarView<'_> {
             *command = Some(Command::Step(StepAction::Next));
         }
         let optional = step.is_some_and(|s| s.id.is_optional());
-        if menu_item(ui, Icon::Skip, "Skip", "", optional, false)
+        if menu_item(ui, Icon::Skip, &tr!("workflow-skip"), "", optional, false)
             .on_hover_text("Leave this step out")
             .on_disabled_hover_text("Only optional steps can be skipped")
             .clicked()
@@ -630,15 +645,21 @@ pub fn expert_strip(
                             .steps()
                             .iter()
                             .enumerate()
-                            .find(|(i, _)| {
-                                !matches!(
-                                    session.status(*i),
-                                    dentcraft_workflow::StepStatus::Done
-                                        | dentcraft_workflow::StepStatus::Skipped
-                                )
+                            .find(|(i, s)| {
+                                s.id.has_tools()
+                                    && !matches!(
+                                        session.status(*i),
+                                        dentcraft_workflow::StepStatus::Done
+                                            | dentcraft_workflow::StepStatus::Skipped
+                                    )
                             })
                             .map(|(i, _)| i);
-                        for (index, step) in session.steps().iter().enumerate() {
+                        for (index, step) in session
+                            .steps()
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, step)| step.id.has_tools())
+                        {
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(BUTTON), Sense::hover());
                             // Include the index: some planned steps share an icon.
@@ -693,11 +714,16 @@ pub fn context_menu(
             command = Some(action);
         }
         ui.separator();
-        for (index, step) in session.steps().iter().enumerate() {
+        for (index, step) in session
+            .steps()
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.id.has_tools())
+        {
             if ui
                 .add_enabled(
                     workflow_panel::reachable(session, index),
-                    egui::Button::new(step.id.title()),
+                    egui::Button::new(workflow_panel::step_title(step.id)),
                 )
                 .clicked()
             {
@@ -765,6 +791,71 @@ fn tool_button(ui: &mut Ui, rect: Rect, icon: Icon, enabled: bool, selected: boo
         response.on_hover_cursor(CursorIcon::PointingHand)
     } else {
         response
+    }
+}
+
+/// Segmented Guided / Expert switch at `rect`. Returns `true` when the user clicked the
+/// inactive side (or activated the switch without a pointer position) to switch modes.
+fn mode_switch(ui: &mut Ui, rect: Rect, expert: bool) -> bool {
+    let p = widgets::palette(ui);
+    let response = ui
+        .interact(rect, ui.scope_id().with("mode_switch"), Sense::click())
+        .on_hover_text(tr!("mode-switch-tip"))
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let mid_x = rect.center().x;
+    let left_rect = Rect::from_min_max(rect.min, pos2(mid_x, rect.bottom())).shrink(2.0);
+    let right_rect = Rect::from_min_max(pos2(mid_x, rect.top()), rect.max).shrink(2.0);
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(RADIUS_SM),
+            p.panel_header,
+            Stroke::new(1.0, p.border),
+            StrokeKind::Inside,
+        );
+        let hover_pos = ui.input(|i| i.pointer.hover_pos());
+        for (seg_rect, label, active) in [
+            (left_rect, tr!("mode-guided"), !expert),
+            (right_rect, tr!("mode-expert"), expert),
+        ] {
+            let hovered = !active && hover_pos.is_some_and(|pos| seg_rect.contains(pos));
+            let (fill, ink) = if active {
+                (p.accent_soft, p.selected_ink)
+            } else if hovered {
+                (p.hover, p.text)
+            } else {
+                (Color32::TRANSPARENT, p.text_dim)
+            };
+            if fill != Color32::TRANSPARENT {
+                painter.rect_filled(seg_rect, CornerRadius::same(RADIUS_SM - 1), fill);
+            }
+            if active {
+                painter.rect_stroke(
+                    seg_rect,
+                    CornerRadius::same(RADIUS_SM - 1),
+                    Stroke::new(1.0, p.accent.gamma_multiply(0.75)),
+                    StrokeKind::Inside,
+                );
+            }
+            let galley = painter.layout_no_wrap(label, FontId::proportional(SIZE_SMALL), ink);
+            painter.galley(seg_rect.center() - galley.size() * 0.5, galley, ink);
+        }
+    }
+
+    if !response.clicked() {
+        return false;
+    }
+    match response.interact_pointer_pos() {
+        Some(pos) => {
+            if expert {
+                pos.x <= mid_x
+            } else {
+                pos.x >= mid_x
+            }
+        }
+        None => true,
     }
 }
 
@@ -1111,6 +1202,10 @@ mod tests {
     /// Clicks the point `target` picks in the viewport in a headless frame sequence, with the
     /// viewport's own click area below the panels as in the app.
     fn click_at(target: impl Fn(Rect) -> Pos2) -> Clicked {
+        click_at_with_mode(target, false)
+    }
+
+    fn click_at_with_mode(target: impl Fn(Rect) -> Pos2, expert: bool) -> Clicked {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
         let viewport = viewports()[0];
@@ -1159,7 +1254,7 @@ mod tests {
                     upper_visible: None,
                     lower_visible: None,
                     active_tool: None,
-                    expert: false,
+                    expert,
                     active_map: None,
                     maps_available: false,
                 }
@@ -1199,6 +1294,32 @@ mod tests {
             Some(Command::CaseSetup)
         );
         assert_eq!(click(slot_centre(Slot::Mode)), Some(Command::ToggleExpert));
+    }
+
+    #[test]
+    fn guided_expert_switch_toggles_only_when_clicking_the_inactive_side() {
+        let guided_pos = |viewport| {
+            let (_, slots) = toolbar_layout(viewport);
+            let r = slots.iter().find(|s| s.0 == Slot::Mode).unwrap().1;
+            pos2(r.left() + r.width() * 0.25, r.center().y)
+        };
+        let expert_pos = |viewport| {
+            let (_, slots) = toolbar_layout(viewport);
+            let r = slots.iter().find(|s| s.0 == Slot::Mode).unwrap().1;
+            pos2(r.left() + r.width() * 0.75, r.center().y)
+        };
+        // In Guided mode: clicking Guided is a no-op; clicking Expert switches to Expert.
+        assert_eq!(click_at_with_mode(guided_pos, false).command, None);
+        assert_eq!(
+            click_at_with_mode(expert_pos, false).command,
+            Some(Command::ToggleExpert)
+        );
+        // In Expert mode: clicking Expert is a no-op; clicking Guided switches to Guided.
+        assert_eq!(click_at_with_mode(expert_pos, true).command, None);
+        assert_eq!(
+            click_at_with_mode(guided_pos, true).command,
+            Some(Command::ToggleExpert)
+        );
     }
 
     #[test]

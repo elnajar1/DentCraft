@@ -325,6 +325,10 @@ mod tests {
         // Variables some messages need; a missing one is a formatting error.
         let a = args(&[
             ("count", 3.into()),
+            ("current", 2.into()),
+            ("total", 4.into()),
+            ("stage", "Margin".into()),
+            ("reason", "empty mesh".into()),
             ("tooth", "16".into()),
             ("a", "14".into()),
             ("b", "15".into()),
@@ -448,5 +452,37 @@ mod tests {
         }
         assert_eq!(Language::from_key("xx"), None);
         assert_eq!(Language::default(), Language::English);
+    }
+
+    #[test]
+    fn guided_mode_and_term_messages_exist_in_spanish() {
+        let spanish = ids(Language::Spanish.source());
+        for required in [
+            "mode-guided",
+            "mode-expert",
+            "mode-switch-tip",
+            "guided-stage-scans",
+            "guided-stage-margin",
+            "guided-stage-auto",
+            "guided-stage-check",
+            "auto-design-start-guided",
+            "workflow-more",
+            "contact-proximal",
+            "contact-occlusal",
+            "term-margin-line-tip",
+            "term-insertion-axis-tip",
+            "term-undercut-tip",
+            "term-draft-tip",
+            "term-cement-gap-tip",
+            "term-seal-tip",
+            "term-antagonist-tip",
+            "term-proximal-contact-tip",
+            "term-occlusal-clearance-tip",
+        ] {
+            assert!(
+                spanish.iter().any(|id| id == required),
+                "es.ftl is missing `{required}`"
+            );
+        }
     }
 }

@@ -14,6 +14,38 @@ use crate::theme::ThemeKind;
 pub const THEME_KEY: &str = "theme";
 pub const LANGUAGE_KEY: &str = "language";
 pub const RECENT_CASES_KEY: &str = "recent_cases";
+pub const DESIGN_MODE_KEY: &str = "design_mode";
+pub const EXPERT_PINNED_KEY: &str = "expert_pinned";
+
+/// Which interface mode the workflow panel and toolbar show. Both modes work on the exact same
+/// steps and case file; Guided only hides advanced controls and folds numeric parameters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DesignMode {
+    #[default]
+    Guided,
+    Expert,
+}
+
+impl DesignMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Guided => "guided",
+            Self::Expert => "expert",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "guided" | "wizard" => Some(Self::Guided),
+            "expert" => Some(Self::Expert),
+            _ => None,
+        }
+    }
+
+    pub fn is_expert(self) -> bool {
+        self == Self::Expert
+    }
+}
 
 /// Maximum number of recent case paths kept in settings.
 pub const MAX_RECENT: usize = 5;
@@ -102,22 +134,25 @@ pub fn is_empty_and_untouched(case: &Case, doc: &Document, objects: &[SceneObjec
         && !doc.is_dirty(case)
 }
 
-/// Moves `session` to the first unfinished design step when leaving Case setup via "Start design".
-/// When `Scans` is still active (the initial state now satisfied by Case setup), it is completed
-/// so design starts at the next unfinished step.
+/// Moves `session` to the first unfinished working design step when leaving Case setup via
+/// "Start design". When `Scans` is still active (the initial state now satisfied by Case setup),
+/// it is completed so design starts at the next unfinished step that has tools.
 pub fn advance_to_first_unfinished(session: &mut Session) {
     if session.current().is_some_and(|s| s.id == StepId::Scans) {
-        let _ = session.complete();
+        let _ = session.complete_working();
     } else if let Some(index) = first_unfinished_index(session)
         && session.current_index() != index
     {
-        let _ = session.go_to(index);
+        let _ = session.go_to_working(index);
     }
+    session.advance_to_working_step();
 }
 
 fn first_unfinished_index(session: &Session) -> Option<usize> {
-    (0..session.steps().len())
-        .find(|&i| !matches!(session.status(i), StepStatus::Done | StepStatus::Skipped))
+    (0..session.steps().len()).find(|&i| {
+        session.steps()[i].id.has_tools()
+            && !matches!(session.status(i), StepStatus::Done | StepStatus::Skipped)
+    })
 }
 
 /// One row of the Recent cases list.
@@ -218,12 +253,27 @@ pub struct StoredSettings {
     pub language: Option<Language>,
     pub sections: Sections,
     pub recent_cases: RecentCases,
+    pub mode: DesignMode,
+    pub expert_pinned: bool,
 }
 
 impl StoredSettings {
     /// Reads all app settings through `get`; missing keys fall back to defaults so older saved
-    /// settings continue to load cleanly.
+    /// settings continue to load cleanly. A new user starts in Guided mode; saved settings that
+    /// had the Expert strip open start in Expert mode.
     pub fn load(mut get: impl FnMut(&str) -> Option<String>) -> Self {
+        let expert_pinned = parse_bool_flag(get(EXPERT_PINNED_KEY).as_deref())
+            .or_else(|| parse_bool_flag(get("expert_strip").as_deref()))
+            .unwrap_or(false);
+        let legacy_expert =
+            expert_pinned || parse_bool_flag(get("expert_mode").as_deref()).unwrap_or(false);
+        let mode = get(DESIGN_MODE_KEY)
+            .and_then(|k| DesignMode::from_key(&k))
+            .unwrap_or(if legacy_expert {
+                DesignMode::Expert
+            } else {
+                DesignMode::Guided
+            });
         Self {
             theme: get(THEME_KEY).and_then(|k| ThemeKind::from_key(&k)),
             language: get(LANGUAGE_KEY).and_then(|k| Language::from_key(&k)),
@@ -231,7 +281,17 @@ impl StoredSettings {
                 .map(|k| Sections::from_key(&k))
                 .unwrap_or_default(),
             recent_cases: RecentCases::from_storage(get(RECENT_CASES_KEY).as_deref()),
+            mode,
+            expert_pinned,
         }
+    }
+}
+
+fn parse_bool_flag(raw: Option<&str>) -> Option<bool> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "open" | "pinned" => Some(true),
+        "false" | "0" | "no" | "closed" => Some(false),
+        _ => None,
     }
 }
 
@@ -604,5 +664,46 @@ mod tests {
         assert!(!is_empty_and_untouched(&case, &opened, &[]));
         let recovered = Document::recovered(&case);
         assert!(!is_empty_and_untouched(&case, &recovered, &[]));
+    }
+
+    #[test]
+    fn mode_defaults_to_guided_for_new_users_and_expert_when_expert_strip_was_open() {
+        // New user (no saved settings) starts in Guided.
+        let fresh = StoredSettings::load(|_| None);
+        assert_eq!(fresh.mode, DesignMode::Guided);
+        assert!(!fresh.expert_pinned);
+
+        // Existing saved settings without the Expert strip open start in Guided.
+        let mut existing: HashMap<&str, String> = HashMap::new();
+        existing.insert(THEME_KEY, "dark".to_owned());
+        existing.insert(LANGUAGE_KEY, "en".to_owned());
+        let loaded = StoredSettings::load(|k| existing.get(k).cloned());
+        assert_eq!(loaded.mode, DesignMode::Guided);
+        assert!(!loaded.expert_pinned);
+
+        // Saved settings that had the Expert strip open start in Expert.
+        let mut with_pinned: HashMap<&str, String> = HashMap::new();
+        with_pinned.insert(EXPERT_PINNED_KEY, "true".to_owned());
+        let loaded = StoredSettings::load(|k| with_pinned.get(k).cloned());
+        assert_eq!(loaded.mode, DesignMode::Expert);
+        assert!(loaded.expert_pinned);
+
+        let mut with_strip: HashMap<&str, String> = HashMap::new();
+        with_strip.insert("expert_strip", "open".to_owned());
+        let loaded = StoredSettings::load(|k| with_strip.get(k).cloned());
+        assert_eq!(loaded.mode, DesignMode::Expert);
+        assert!(loaded.expert_pinned);
+
+        // Explicit design_mode setting is respected and round-trips.
+        let mut explicit_guided: HashMap<&str, String> = HashMap::new();
+        explicit_guided.insert(DESIGN_MODE_KEY, DesignMode::Guided.key().to_owned());
+        explicit_guided.insert(EXPERT_PINNED_KEY, "true".to_owned());
+        let loaded = StoredSettings::load(|k| explicit_guided.get(k).cloned());
+        assert_eq!(loaded.mode, DesignMode::Guided);
+
+        let mut explicit_expert: HashMap<&str, String> = HashMap::new();
+        explicit_expert.insert(DESIGN_MODE_KEY, DesignMode::Expert.key().to_owned());
+        let loaded = StoredSettings::load(|k| explicit_expert.get(k).cloned());
+        assert_eq!(loaded.mode, DesignMode::Expert);
     }
 }

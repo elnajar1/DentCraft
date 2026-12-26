@@ -21,7 +21,8 @@ use crate::axis_step::{self, AXIS, AxisStep};
 use crate::brand::{self, BrandAsset};
 use crate::browser::{self, SECTIONS_KEY, Section, Sections};
 use crate::case_setup::{
-    self, LANGUAGE_KEY, RECENT_CASES_KEY, RecentCases, RecentEntry, StoredSettings, THEME_KEY,
+    self, DESIGN_MODE_KEY, DesignMode, EXPERT_PINNED_KEY, LANGUAGE_KEY, RECENT_CASES_KEY,
+    RecentCases, RecentEntry, StoredSettings, THEME_KEY,
 };
 use crate::chart::{self, ChartEdit};
 use crate::color_maps::{self, ColorMaps, HoverReadout, ToothInput};
@@ -342,6 +343,8 @@ impl DentCraftApp {
 
         let initial_view = start.view.unwrap_or(ViewPreset::Occlusal);
         let case = Case::new(UNTITLED);
+        let expert_mode = start.expert_open || stored.mode.is_expert();
+        let expert_pinned = start.expert_open || stored.expert_pinned;
         let recovery_prompt = start
             .restore
             .as_deref()
@@ -353,8 +356,8 @@ impl DentCraftApp {
             language,
             session: Session::for_case(&case),
             workflow_error: None,
-            expert_mode: start.expert_open,
-            expert_pinned: start.expert_open,
+            expert_mode,
+            expert_pinned,
             selection: Selection::default(),
             doc: Document::untitled(&case),
             history: History::default(),
@@ -449,6 +452,14 @@ impl DentCraftApp {
 
     fn palette(&self) -> Palette {
         self.theme.palette()
+    }
+
+    fn design_mode(&self) -> DesignMode {
+        if self.expert_mode {
+            DesignMode::Expert
+        } else {
+            DesignMode::Guided
+        }
     }
 
     fn import(&mut self, paths: Vec<PathBuf>) {
@@ -585,6 +596,7 @@ impl DentCraftApp {
     /// Re-plans the workflow after the units or connectors changed, keeping finished steps.
     fn replan(&mut self) {
         self.session = self.session.replan(plan(&self.case));
+        self.session.advance_to_working_step();
         self.workflow_error = None;
     }
 
@@ -678,28 +690,28 @@ impl DentCraftApp {
                             self.workflow_error = Some(why.to_owned());
                             return;
                         }
-                        _ => (self.session.complete(), None),
+                        _ => (self.session.complete_working(), None),
                     }
                 } else {
-                    let result = self.session.back();
+                    let result = self.session.back_working();
                     let last = self.session.current().and_then(|s| s.teeth.last().copied());
                     (result, last)
                 }
             }
             StepAction::Skip => {
                 self.auto_design = None;
-                (self.session.skip(), None)
+                (self.session.skip_working(), None)
             }
             StepAction::GoTo(index) => {
                 self.auto_design = None;
-                (self.session.go_to(index), None)
+                (self.session.go_to_working(index), None)
             }
             StepAction::Tooth(index, tooth) => {
                 self.auto_design = None;
                 let result = if index == self.session.current_index() {
                     Ok(())
                 } else {
-                    self.session.go_to(index)
+                    self.session.go_to_working(index)
                 };
                 (result, Some(tooth))
             }
@@ -1045,6 +1057,7 @@ impl DentCraftApp {
         } else if target_idx < self.session.current_index() {
             let _ = self.session.go_to(target_idx);
         }
+        self.session.advance_to_working_step();
         self.enter_step(tooth);
     }
 
@@ -1169,7 +1182,21 @@ impl DentCraftApp {
                 self.auto_design = Some(run);
                 self.go_to_step(step, Some(tooth));
             }
-            crate::auto_design::Decision::Finish | crate::auto_design::Decision::Abort => {
+            crate::auto_design::Decision::Finish => {
+                self.auto_design = None;
+                if !self.expert_mode {
+                    while self.session.current().is_some_and(|s| {
+                        workflow_panel::stage_for_step(s.id)
+                            != workflow_panel::GuidedStage::CheckAndExport
+                    }) {
+                        if self.session.complete_working().is_err() {
+                            break;
+                        }
+                    }
+                    self.enter_step(Some(tooth));
+                }
+            }
+            crate::auto_design::Decision::Abort => {
                 self.auto_design = None;
             }
         }
@@ -1354,6 +1381,7 @@ impl DentCraftApp {
         self.hovered_row = None;
         self.auto_fit = true;
         self.session = Session::for_case(&case);
+        self.session.advance_to_working_step();
         self.workflow_error = None;
         self.history.clear();
         self.margin.reset();
@@ -2922,9 +2950,11 @@ impl DentCraftApp {
                         .get(&t)
                         .is_some_and(|d| d.margin.is_some())
             });
+        let auto_design_label = self.auto_design.as_ref().map(|r| r.label());
         let action = WorkflowView {
             session: &self.session,
             case: &self.case,
+            guided: !self.expert_mode,
             has_jaw_scan,
             error: self.workflow_error.as_deref(),
             tooth: self.tooth,
@@ -2966,7 +2996,7 @@ impl DentCraftApp {
             }),
             connectors,
             export,
-            auto_design: self.auto_design.as_ref().map(|r| r.label()),
+            auto_design: auto_design_label.as_deref(),
             can_auto_design,
         }
         .show(ui, viewport);
@@ -4112,6 +4142,11 @@ impl eframe::App for DentCraftApp {
             storage.set_string(LANGUAGE_KEY, self.language.key().to_owned());
             storage.set_string(SECTIONS_KEY, self.sections.to_key());
             storage.set_string(RECENT_CASES_KEY, self.recent_cases.to_storage());
+            storage.set_string(DESIGN_MODE_KEY, self.design_mode().key().to_owned());
+            storage.set_string(
+                EXPERT_PINNED_KEY,
+                if self.expert_pinned { "true" } else { "false" }.to_owned(),
+            );
         }
     }
 

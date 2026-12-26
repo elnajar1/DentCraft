@@ -65,16 +65,16 @@ impl AnatomyParam {
         Self::Rotation,
     ];
 
-    /// Panel label.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Width => "Width (MD)",
-            Self::Depth => "Depth (BL)",
-            Self::Height => "Height",
-            Self::CuspHeight => "Cusp height",
-            Self::Wear => "Wear",
-            Self::Rotation => "Rotation",
-        }
+    /// Panel label in the current interface language.
+    pub fn name(self) -> String {
+        crate::i18n::message(match self {
+            Self::Width => "anatomy-width",
+            Self::Depth => "anatomy-depth",
+            Self::Height => "anatomy-height",
+            Self::CuspHeight => "anatomy-cusp-height",
+            Self::Wear => "anatomy-wear",
+            Self::Rotation => "anatomy-rotation",
+        })
     }
 
     /// Unit shown after the value.

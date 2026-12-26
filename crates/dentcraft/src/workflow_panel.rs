@@ -14,20 +14,437 @@ use crate::connectors_step::{
     ConnectorRowState, ConnectorsCard, RED_SUMMARY_NOTE, status_color, status_label,
 };
 use crate::contacts_step::{
-    ContactParam, ContactsCard, MAP_MAX_MM, MAP_MIN_MM, NO_ANTAGONIST, THIN_WARNING, distance_color,
+    ContactParam, ContactsCard, MAP_MAX_MM, MAP_MIN_MM, THIN_WARNING, distance_color,
 };
 use crate::export_step::{ExportCard, format_bytes};
 use crate::i18n::tr;
 use crate::inner_step::InnerParam;
 use crate::pontic_step::{self, CLEARANCE_RANGE, PonticBaseCard};
 use crate::theme::{Palette, RADIUS_SM, SIZE_SMALL};
-use crate::widgets::{self, Icon, paint_icon, small_button};
+use crate::widgets::{self, Icon, compact_button, paint_icon, small_button};
 
-/// Shown on every step whose design tools are not built yet.
-pub const NOT_YET_NOTE: &str = "Design tools for this step arrive in DentCraft 0.2.";
 /// Why the Scans step cannot be completed yet.
 pub const NEEDS_RESTORATION: &str = "Add a restoration in the tooth chart to continue.";
 pub const NEEDS_JAW_SCAN: &str = "Import an upper or lower jaw scan to continue.";
+
+/// The four high-level stages shown in Guided mode over the existing workflow steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GuidedStage {
+    Scans,
+    Margin,
+    AutoDesign,
+    CheckAndExport,
+}
+
+impl GuidedStage {
+    pub const ALL: [Self; 4] = [
+        Self::Scans,
+        Self::Margin,
+        Self::AutoDesign,
+        Self::CheckAndExport,
+    ];
+
+    /// 0-based stage index (`0..4`).
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Fluent message id for the stage's display title.
+    pub fn title_id(self) -> &'static str {
+        match self {
+            Self::Scans => "guided-stage-scans",
+            Self::Margin => "guided-stage-margin",
+            Self::AutoDesign => "guided-stage-auto",
+            Self::CheckAndExport => "guided-stage-check",
+        }
+    }
+
+    /// Stage title in the current interface language.
+    pub fn title(self) -> String {
+        crate::i18n::message(self.title_id())
+    }
+}
+
+/// Maps every workflow step to one of the four Guided mode stages.
+pub fn stage_for_step(step: StepId) -> GuidedStage {
+    match step {
+        StepId::Scans | StepId::Orient => GuidedStage::Scans,
+        StepId::Margin => GuidedStage::Margin,
+        StepId::InsertionAxis
+        | StepId::InnerSurface
+        | StepId::Anatomy
+        | StepId::PonticBase
+        | StepId::Sculpt => GuidedStage::AutoDesign,
+        StepId::Occlusion | StepId::Connectors | StepId::Thickness | StepId::Finish => {
+            GuidedStage::CheckAndExport
+        }
+    }
+}
+
+/// Current Guided stage for `view`: while automatic design is running, stays on
+/// [`GuidedStage::AutoDesign`] until it finishes and lands on [`GuidedStage::CheckAndExport`].
+pub fn stage_for_view(view: &WorkflowView<'_>, active: Option<StepId>) -> Option<GuidedStage> {
+    if view.auto_design.is_some() {
+        Some(GuidedStage::AutoDesign)
+    } else {
+        active.map(stage_for_step)
+    }
+}
+
+/// The single primary (filled) button shown in Guided mode at any moment; all other buttons are
+/// secondary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuidedPrimary {
+    /// Footer Next / Start / Finish button.
+    FooterNext,
+    /// Orientation step's "Auto orient" button before the jaw is oriented.
+    AutoOrient,
+    /// Margin step's "Close margin" button while tracing by hand.
+    CloseMargin,
+    /// One-click "Design automatically" button (runs `auto_design`).
+    DesignAutomatically,
+    /// Cancel button while automatic design is running.
+    CancelAutoDesign,
+    /// Jump to a missing prerequisite step (Margin / Insertion axis / Anatomy).
+    GoToPrerequisite,
+    /// Contacts step's "Adapt" button when the adaptation is outdated.
+    AdaptContacts,
+    /// Finish & export step's "Export STL…" button before files have been exported.
+    ExportStl,
+}
+
+/// Technical dental CAD terms given a single plain-language tooltip sentence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TechnicalTerm {
+    MarginLine,
+    InsertionAxis,
+    Undercut,
+    Draft,
+    CementGap,
+    Seal,
+    Antagonist,
+    ProximalContact,
+    OcclusalClearance,
+}
+
+impl TechnicalTerm {
+    #[cfg(test)]
+    pub const ALL: [Self; 9] = [
+        Self::MarginLine,
+        Self::InsertionAxis,
+        Self::Undercut,
+        Self::Draft,
+        Self::CementGap,
+        Self::Seal,
+        Self::Antagonist,
+        Self::ProximalContact,
+        Self::OcclusalClearance,
+    ];
+
+    pub fn tooltip_id(self) -> &'static str {
+        match self {
+            Self::MarginLine => "term-margin-line-tip",
+            Self::InsertionAxis => "term-insertion-axis-tip",
+            Self::Undercut => "term-undercut-tip",
+            Self::Draft => "term-draft-tip",
+            Self::CementGap => "term-cement-gap-tip",
+            Self::Seal => "term-seal-tip",
+            Self::Antagonist => "term-antagonist-tip",
+            Self::ProximalContact => "term-proximal-contact-tip",
+            Self::OcclusalClearance => "term-occlusal-clearance-tip",
+        }
+    }
+
+    pub fn tooltip(self) -> String {
+        crate::i18n::message(self.tooltip_id())
+    }
+}
+
+/// Localized title of `id` in the current interface language.
+pub fn step_title(id: StepId) -> String {
+    match id {
+        StepId::Scans => tr!("step-title-scans"),
+        StepId::Orient => tr!("step-title-orient"),
+        StepId::Margin => tr!("step-title-margin"),
+        StepId::InsertionAxis => tr!("step-title-axis"),
+        StepId::InnerSurface => tr!("step-title-inner"),
+        StepId::Anatomy => tr!("step-title-anatomy"),
+        StepId::PonticBase => tr!("step-title-pontic"),
+        StepId::Occlusion => tr!("step-title-occlusion"),
+        StepId::Connectors => tr!("step-title-connectors"),
+        StepId::Finish => tr!("step-title-finish"),
+        StepId::Sculpt | StepId::Thickness => id.title().to_owned(),
+    }
+}
+
+fn step_summary(id: StepId) -> String {
+    match id {
+        StepId::Scans => tr!("step-summary-scans"),
+        StepId::Orient => tr!("step-summary-orient"),
+        StepId::Margin => tr!("step-summary-margin"),
+        StepId::InsertionAxis => tr!("step-summary-axis"),
+        StepId::InnerSurface => tr!("step-summary-inner"),
+        StepId::Anatomy => tr!("step-summary-anatomy"),
+        StepId::PonticBase => tr!("step-summary-pontic"),
+        StepId::Occlusion => tr!("step-summary-occlusion"),
+        StepId::Connectors => tr!("step-summary-connectors"),
+        StepId::Finish => tr!("step-summary-finish"),
+        StepId::Sculpt | StepId::Thickness => id.summary().to_owned(),
+    }
+}
+
+fn step_term(id: StepId) -> Option<TechnicalTerm> {
+    match id {
+        StepId::Margin => Some(TechnicalTerm::MarginLine),
+        StepId::InsertionAxis => Some(TechnicalTerm::InsertionAxis),
+        StepId::InnerSurface => Some(TechnicalTerm::CementGap),
+        StepId::Occlusion => Some(TechnicalTerm::Antagonist),
+        _ => None,
+    }
+}
+
+fn localized_blocker(msg: &'static str) -> String {
+    if msg == NEEDS_JAW_SCAN {
+        tr!("workflow-needs-jaw-scan")
+    } else if msg == NEEDS_RESTORATION {
+        tr!("workflow-needs-restoration")
+    } else {
+        msg.to_owned()
+    }
+}
+
+/// The active working step for `session`: the current step if it has tools, or the next
+/// working step after it (so a saved session that was on an unimplemented step opens cleanly on
+/// the next step that works).
+fn effective_step(session: &Session) -> Option<(usize, &dentcraft_workflow::PlannedStep)> {
+    let current = session.current()?;
+    if current.id.has_tools() {
+        return Some((session.current_index(), current));
+    }
+    session
+        .steps()
+        .iter()
+        .enumerate()
+        .skip(session.current_index() + 1)
+        .find(|(_, s)| s.id.has_tools())
+}
+
+fn can_show_auto_design(view: &WorkflowView<'_>, id: StepId) -> bool {
+    view.auto_design.is_none()
+        && view.can_auto_design
+        && matches!(
+            id,
+            StepId::Margin | StepId::InsertionAxis | StepId::InnerSurface | StepId::Anatomy
+        )
+        && !(id == StepId::Margin && view.margin.as_ref().is_some_and(|c| c.waypoints.is_some()))
+}
+
+/// Which single button is the primary (filled) action in Guided mode for `view` on `step`.
+pub fn guided_primary(view: &WorkflowView<'_>, step: StepId) -> GuidedPrimary {
+    if view.auto_design.is_some() {
+        return GuidedPrimary::CancelAutoDesign;
+    }
+    if can_show_auto_design(view, step) {
+        return GuidedPrimary::DesignAutomatically;
+    }
+    match step {
+        StepId::Scans
+        | StepId::PonticBase
+        | StepId::Connectors
+        | StepId::Sculpt
+        | StepId::Thickness => GuidedPrimary::FooterNext,
+        StepId::Orient => {
+            if view.orient.as_ref().is_some_and(|c| !c.has_frame) {
+                GuidedPrimary::AutoOrient
+            } else {
+                GuidedPrimary::FooterNext
+            }
+        }
+        StepId::Margin => {
+            if view.margin.as_ref().is_some_and(|c| c.waypoints.is_some()) {
+                GuidedPrimary::CloseMargin
+            } else {
+                GuidedPrimary::FooterNext
+            }
+        }
+        StepId::InsertionAxis => {
+            let missing_with_jump = view.axis.as_ref().is_some_and(|c| {
+                !c.has_margin
+                    && view
+                        .session
+                        .steps()
+                        .iter()
+                        .any(|s| s.id == StepId::Margin && s.teeth.contains(&c.tooth))
+            });
+            if missing_with_jump {
+                GuidedPrimary::GoToPrerequisite
+            } else {
+                GuidedPrimary::FooterNext
+            }
+        }
+        StepId::InnerSurface => {
+            let missing_with_jump = view.inner.as_ref().is_some_and(|c| {
+                let want = if !c.has_margin {
+                    Some(StepId::Margin)
+                } else if !c.has_axis {
+                    Some(StepId::InsertionAxis)
+                } else {
+                    None
+                };
+                want.is_some_and(|w| {
+                    view.session
+                        .steps()
+                        .iter()
+                        .any(|s| s.id == w && s.teeth.contains(&c.tooth))
+                })
+            });
+            if missing_with_jump {
+                GuidedPrimary::GoToPrerequisite
+            } else {
+                GuidedPrimary::FooterNext
+            }
+        }
+        StepId::Anatomy => {
+            let missing_with_jump = view.anatomy.as_ref().is_some_and(|c| {
+                if c.pontic {
+                    return false;
+                }
+                let want = if !c.has_margin {
+                    Some(StepId::Margin)
+                } else if !c.has_axis {
+                    Some(StepId::InsertionAxis)
+                } else {
+                    None
+                };
+                want.is_some_and(|w| {
+                    view.session
+                        .steps()
+                        .iter()
+                        .any(|s| s.id == w && s.teeth.contains(&c.tooth))
+                })
+            });
+            if missing_with_jump {
+                GuidedPrimary::GoToPrerequisite
+            } else {
+                GuidedPrimary::FooterNext
+            }
+        }
+        StepId::Occlusion => {
+            if let Some(card) = &view.contacts {
+                if !card.has_crown {
+                    let has_anatomy = view
+                        .session
+                        .steps()
+                        .iter()
+                        .any(|s| s.id == StepId::Anatomy && s.teeth.contains(&card.tooth));
+                    if has_anatomy {
+                        return GuidedPrimary::GoToPrerequisite;
+                    }
+                } else if card.outdated {
+                    return GuidedPrimary::AdaptContacts;
+                }
+            }
+            GuidedPrimary::FooterNext
+        }
+        StepId::Finish => {
+            if view.export.as_ref().is_some_and(|c| c.summary.is_none()) {
+                GuidedPrimary::ExportStl
+            } else {
+                GuidedPrimary::FooterNext
+            }
+        }
+    }
+}
+
+struct RenderCtx<'a> {
+    p: &'a Palette,
+    guided: bool,
+    primary: Option<GuidedPrimary>,
+    primary_count: &'a mut usize,
+}
+
+impl RenderCtx<'_> {
+    fn is_primary(&self, slot: GuidedPrimary, expert_default: bool) -> bool {
+        if self.guided {
+            self.primary == Some(slot)
+        } else {
+            expert_default
+        }
+    }
+
+    fn button(&mut self, ui: &mut Ui, text: &str, enabled: bool, primary: bool) -> egui::Response {
+        if primary {
+            *self.primary_count += 1;
+        }
+        if self.guided {
+            widgets::filled_button(ui, text, enabled, primary)
+        } else {
+            small_button(ui, text, enabled, primary)
+        }
+    }
+}
+
+/// Collapses numeric parameters under a closed "More" section in Guided mode; renders directly in
+/// Expert mode.
+fn more_section(
+    ui: &mut Ui,
+    id_salt: impl egui::AsIdSalt,
+    guided: bool,
+    p: &Palette,
+    add: impl FnOnce(&mut Ui),
+) {
+    if guided {
+        egui::CollapsingHeader::new(
+            RichText::new(tr!("workflow-more"))
+                .size(SIZE_SMALL)
+                .color(p.text_dim),
+        )
+        .id_salt(id_salt)
+        .default_open(false)
+        .show(ui, add);
+    } else {
+        add(ui);
+    }
+}
+
+struct SliderSpec<'a> {
+    label: &'a str,
+    tooltip: Option<String>,
+    range: std::ops::RangeInclusive<f64>,
+    step_by: f64,
+    decimals: usize,
+    suffix: &'a str,
+}
+
+/// Stacked two-line slider row: full-width label above a full-width slider and value box so
+/// labels never clip or collide with the slider at 1200×760 in either language.
+fn slider_row(
+    ui: &mut Ui,
+    spec: SliderSpec<'_>,
+    value: f64,
+    p: &Palette,
+) -> (f64, bool, bool, bool) {
+    let mut lbl = ui.label(RichText::new(spec.label).size(SIZE_SMALL).color(p.text_dim));
+    if let Some(tip) = &spec.tooltip {
+        lbl = lbl.on_hover_text(tip);
+    }
+    let _ = lbl;
+    let mut v = value;
+    let avail = ui.available_width();
+    let prev = ui.spacing().slider_width;
+    ui.spacing_mut().slider_width = (avail - 92.0).max(70.0);
+    let mut resp = ui.add(
+        egui::Slider::new(&mut v, spec.range)
+            .step_by(spec.step_by)
+            .fixed_decimals(spec.decimals)
+            .suffix(spec.suffix),
+    );
+    if let Some(tip) = spec.tooltip {
+        resp = resp.on_hover_text(tip);
+    }
+    ui.spacing_mut().slider_width = prev;
+    (v, resp.changed(), resp.dragged(), resp.drag_stopped())
+}
 
 /// What the user asked the session to do.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -249,9 +666,6 @@ pub const MAGNETIC_HINT: &str = "Click along the finish line: each segment snaps
 /// Hint shown until the tooth has a margin.
 pub const MARGIN_HINT: &str = "Click the top of the preparation";
 
-/// Call to action shown while the case has no restoration.
-pub const ADD_RESTORATION: &str = "Add a restoration in Case setup from the toolbar.";
-
 /// Why the active step cannot be completed yet: the Scans step needs a jaw scan and a
 /// restoration to design.
 pub fn blocker(step: StepId, has_jaw_scan: bool, has_units: bool) -> Option<&'static str> {
@@ -269,6 +683,8 @@ pub fn blocker(step: StepId, has_jaw_scan: bool, has_units: bool) -> Option<&'st
 pub struct WorkflowView<'a> {
     pub session: &'a Session,
     pub case: &'a Case,
+    /// Show the simplified four-stage Guided panel instead of the full Expert step panel.
+    pub guided: bool,
     pub has_jaw_scan: bool,
     pub error: Option<&'a str>,
     /// Tooth the per-tooth step works on.
@@ -310,21 +726,61 @@ pub fn wizard_rect(viewport: Rect) -> Rect {
 
 impl WorkflowView<'_> {
     pub fn show(self, ui: &mut Ui, viewport: Rect) -> Option<StepAction> {
+        self.show_inner(ui, viewport).0
+    }
+
+    #[cfg(test)]
+    fn show_counting(&self, ui: &mut Ui, viewport: Rect) -> (Option<StepAction>, usize) {
+        self.show_inner(ui, viewport)
+    }
+
+    fn show_inner(&self, ui: &mut Ui, viewport: Rect) -> (Option<StepAction>, usize) {
         let panel = wizard_rect(viewport);
         crate::toolbar::floating_panel(ui, panel, ui.scope_id().with("wizard_panel"));
         let p = widgets::palette(ui);
         let content = panel.shrink(12.0);
         let mut action = None;
+        let mut primary_count = 0usize;
+        let active = effective_step(self.session);
+        let active_id = active.map(|(_, s)| s.id);
+        let primary = if self.guided {
+            active_id.map(|id| guided_primary(self, id))
+        } else {
+            None
+        };
+        let mut ctx = RenderCtx {
+            p: &p,
+            guided: self.guided,
+            primary,
+            primary_count: &mut primary_count,
+        };
+        let (done, total) = self.session.working_progress();
         ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
             ui.set_clip_rect(content);
-            let (done, total) = self.session.progress();
-            let label = if self.session.is_finished() {
-                format!("{total} of {total} steps complete")
+            if ctx.guided {
+                let stage = stage_for_view(self, active_id);
+                guided_stage_header(ui, stage, ctx.p);
             } else {
-                format!("Step {} of {total}", self.session.current_index() + 1)
-            };
-            ui.label(RichText::new(label).size(SIZE_SMALL).color(p.text_dim));
-            progress_bar(ui, done as f32 / total.max(1) as f32, &p);
+                let label = if let Some((idx, _)) = active {
+                    let current_pos = self
+                        .session
+                        .steps()
+                        .iter()
+                        .take(idx)
+                        .filter(|s| s.id.has_tools())
+                        .count()
+                        + 1;
+                    tr!(
+                        "workflow-step-progress",
+                        current = current_pos,
+                        total = total
+                    )
+                } else {
+                    tr!("workflow-steps-complete", total = total)
+                };
+                ui.label(RichText::new(label).size(SIZE_SMALL).color(ctx.p.text_dim));
+                progress_bar(ui, done as f32 / total.max(1) as f32, ctx.p);
+            }
             ui.add_space(8.0);
             let body_height = (content.bottom() - 42.0 - ui.cursor().top()).max(1.0);
             egui::ScrollArea::vertical()
@@ -332,17 +788,15 @@ impl WorkflowView<'_> {
                 .max_height(body_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if let Some(step) = self.session.current() {
-                        action = active_card(
-                            ui,
-                            &self,
-                            self.session.current_index(),
-                            step.id,
-                            &step.teeth,
-                            &p,
-                        );
+                    if let Some((index, step)) = active {
+                        action = active_card(ui, self, index, step.id, &step.teeth, &mut ctx);
                     } else {
-                        finished_card(ui, total, &p);
+                        let count = if ctx.guided {
+                            GuidedStage::ALL.len()
+                        } else {
+                            total
+                        };
+                        finished_card(ui, count, ctx.guided, ctx.p);
                     }
                 });
         });
@@ -352,16 +806,17 @@ impl WorkflowView<'_> {
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(footer), |ui| {
             ui.set_clip_rect(footer);
-            if let Some(a) = navigation(
+            if let Some(a) = navigation_with(
                 ui,
                 self.session,
                 self.has_jaw_scan,
                 !self.case.units.is_empty(),
+                &mut ctx,
             ) {
                 action = Some(a);
             }
         });
-        action
+        (action, primary_count)
     }
 }
 
@@ -372,33 +827,117 @@ pub fn navigation(
     has_jaw_scan: bool,
     has_units: bool,
 ) -> Option<StepAction> {
+    let p = widgets::palette(ui);
+    let mut ignored = 0;
+    let mut ctx = RenderCtx {
+        p: &p,
+        guided: false,
+        primary: None,
+        primary_count: &mut ignored,
+    };
+    navigation_with(ui, session, has_jaw_scan, has_units, &mut ctx)
+}
+
+fn navigation_with(
+    ui: &mut Ui,
+    session: &Session,
+    has_jaw_scan: bool,
+    has_units: bool,
+    ctx: &mut RenderCtx<'_>,
+) -> Option<StepAction> {
     let mut action = None;
+    let active = effective_step(session);
     ui.horizontal(|ui| {
-        if small_button(ui, "Back", session.current_index() > 0, false).clicked() {
+        if ctx
+            .button(
+                ui,
+                &tr!("workflow-back"),
+                session.previous_working_index().is_some(),
+                false,
+            )
+            .clicked()
+        {
             action = Some(StepAction::Back);
         }
-        let step = session.current();
-        if step.is_some_and(|s| s.id.is_optional())
-            && small_button(ui, "Skip", true, false).clicked()
+        if active.is_some_and(|(_, s)| s.id.is_optional())
+            && ctx.button(ui, &tr!("workflow-skip"), true, false).clicked()
         {
             action = Some(StepAction::Skip);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let why = step.and_then(|s| blocker(s.id, has_jaw_scan, has_units));
-            if small_button(
-                ui,
-                crate::toolbar::next_label(session),
-                step.is_some() && why.is_none(),
-                true,
-            )
-            .on_disabled_hover_text(why.unwrap_or("Every step is done"))
-            .clicked()
+            let why = active.and_then(|(_, s)| blocker(s.id, has_jaw_scan, has_units));
+            let next_primary = active.is_some() && ctx.is_primary(GuidedPrimary::FooterNext, true);
+            let disabled_tip = why
+                .map(localized_blocker)
+                .unwrap_or_else(|| tr!("workflow-all-done"));
+            if ctx
+                .button(
+                    ui,
+                    &crate::toolbar::next_label_localized(session),
+                    active.is_some() && why.is_none(),
+                    next_primary,
+                )
+                .on_disabled_hover_text(disabled_tip)
+                .clicked()
             {
                 action = Some(StepAction::Next);
             }
         });
     });
     action
+}
+
+fn guided_stage_header(ui: &mut Ui, stage: Option<GuidedStage>, p: &Palette) {
+    let total = GuidedStage::ALL.len();
+    let label = match stage {
+        Some(s) => tr!(
+            "guided-stage-progress",
+            current = s.index() + 1,
+            total = total,
+            stage = s.title()
+        ),
+        None => tr!("guided-stages-complete", total = total),
+    };
+    ui.label(RichText::new(label).size(SIZE_SMALL).color(p.text_dim));
+    let (bar_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    let gap = 4.0;
+    let seg_w = ((bar_rect.width() - gap * (total - 1) as f32) / total as f32).max(4.0);
+    let radius = CornerRadius::same(3);
+    for s in GuidedStage::ALL {
+        let i = s.index();
+        let x = bar_rect.left() + i as f32 * (seg_w + gap);
+        let seg = Rect::from_min_size(egui::pos2(x, bar_rect.top()), vec2(seg_w, 6.0));
+        let reached = stage.is_none_or(|cur| i <= cur.index());
+        ui.painter()
+            .rect_filled(seg, radius, if reached { p.accent } else { p.border });
+    }
+    ui.add_space(4.0);
+    let col_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+    for row in GuidedStage::ALL.chunks(2) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for &s in row {
+                let is_current = stage == Some(s);
+                let is_done = stage.is_none_or(|cur| s.index() < cur.index());
+                let text = format!("{}. {}", s.index() + 1, s.title());
+                let rt = RichText::new(text).size(SIZE_SMALL);
+                let rt = if is_current {
+                    rt.color(p.accent).strong()
+                } else if is_done {
+                    rt.color(p.text)
+                } else {
+                    rt.color(p.text_dim)
+                };
+                ui.allocate_ui_with_layout(
+                    vec2(col_w, 15.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(rt);
+                    },
+                );
+            }
+        });
+    }
 }
 
 pub fn reachable(session: &Session, index: usize) -> bool {
@@ -539,24 +1078,42 @@ fn active_card(
     index: usize,
     id: StepId,
     teeth: &[Fdi],
-    p: &Palette,
+    ctx: &mut RenderCtx<'_>,
 ) -> Option<StepAction> {
+    let p = ctx.p;
     let session = view.session;
     let mut action = None;
+    let term_tip = step_term(id).map(TechnicalTerm::tooltip);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(id.title()).heading().color(p.text));
+        let mut title = ui.label(RichText::new(step_title(id)).heading().color(p.text));
+        if let Some(tip) = &term_tip {
+            title = title.on_hover_text(tip);
+        }
+        let _ = title;
         if id.is_optional() {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("Optional").size(SIZE_SMALL).color(p.text_dim));
+                ui.label(
+                    RichText::new(tr!("workflow-optional"))
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
             });
         }
     });
-    ui.label(RichText::new(id.summary()).color(p.text_dim));
+    let mut summary = ui.label(RichText::new(step_summary(id)).color(p.text_dim));
+    if let Some(tip) = &term_tip {
+        summary = summary.on_hover_text(tip);
+    }
+    let _ = summary;
     if !teeth.is_empty() {
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-            ui.label(RichText::new("Teeth").size(SIZE_SMALL).color(p.text_dim));
+            ui.label(
+                RichText::new(tr!("workflow-teeth"))
+                    .size(SIZE_SMALL)
+                    .color(p.text_dim),
+            );
             ui.add_space(2.0);
             for &tooth in teeth {
                 let mark = chip_mark(
@@ -576,15 +1133,19 @@ fn active_card(
     ui.add_space(4.0);
     let has_units = !view.case.units.is_empty();
     if !has_units {
-        ui.label(RichText::new(ADD_RESTORATION).color(p.accent).strong());
+        ui.label(
+            RichText::new(tr!("workflow-add-restoration"))
+                .color(p.accent)
+                .strong(),
+        );
         ui.add_space(4.0);
     }
     if let Some(card) = view.margin.as_ref().filter(|_| id == StepId::Margin) {
-        if let Some(a) = margin_section(ui, card, view.case, p) {
+        if let Some(a) = margin_section(ui, card, view.case, ctx) {
             action = Some(a);
         }
     } else if let Some(card) = view.orient.as_ref().filter(|_| id == StepId::Orient) {
-        if let Some(a) = orient_section(ui, card, p) {
+        if let Some(a) = orient_section(ui, card, ctx) {
             action = Some(a);
         }
     } else if let Some(card) = view.axis.as_ref().filter(|_| id == StepId::InsertionAxis) {
@@ -592,7 +1153,7 @@ fn active_card(
             .steps()
             .iter()
             .position(|s| s.id == StepId::Margin && s.teeth.contains(&card.tooth));
-        if let Some(a) = axis_section(ui, card, margin_step, p) {
+        if let Some(a) = axis_section(ui, card, margin_step, ctx) {
             action = Some(a);
         }
     } else if let Some(card) = view.inner.as_ref().filter(|_| id == StepId::InnerSurface) {
@@ -603,7 +1164,7 @@ fn active_card(
                 .position(|s| s.id == want && s.teeth.contains(&card.tooth))
         };
         let (margin_step, axis_step) = (step(StepId::Margin), step(StepId::InsertionAxis));
-        if let Some(a) = inner_section(ui, card, margin_step, axis_step, p) {
+        if let Some(a) = inner_section(ui, card, margin_step, axis_step, ctx) {
             action = Some(a);
         }
     } else if let Some(card) = view.anatomy.as_ref().filter(|_| id == StepId::Anatomy) {
@@ -618,11 +1179,11 @@ fn active_card(
             step(StepId::InsertionAxis),
             step(StepId::InnerSurface),
         ];
-        if let Some(a) = anatomy_section(ui, card, steps, p) {
+        if let Some(a) = anatomy_section(ui, card, steps, ctx) {
             action = Some(a);
         }
     } else if let Some(card) = view.pontic.as_ref().filter(|_| id == StepId::PonticBase) {
-        if let Some(a) = pontic_base_section(ui, card, p) {
+        if let Some(a) = pontic_base_section(ui, card, ctx) {
             action = Some(a);
         }
     } else if let Some(card) = view.contacts.as_ref().filter(|_| id == StepId::Occlusion) {
@@ -630,7 +1191,7 @@ fn active_card(
             .steps()
             .iter()
             .position(|s| s.id == StepId::Anatomy && s.teeth.contains(&card.tooth));
-        if let Some(a) = contacts_section(ui, card, anatomy_step, p) {
+        if let Some(a) = contacts_section(ui, card, anatomy_step, ctx) {
             action = Some(a);
         }
     } else if let Some(card) = view
@@ -640,20 +1201,16 @@ fn active_card(
     {
         connectors_section(ui, card, p);
     } else if let Some(card) = view.export.as_ref().filter(|_| id == StepId::Finish) {
-        if let Some(a) = export_section(ui, card, p) {
+        if let Some(a) = export_section(ui, card, ctx) {
             action = Some(a);
         }
-    } else {
-        let note = if id == StepId::Scans {
-            if view.has_jaw_scan {
-                "Jaw scan loaded. Check each scan's role in Case setup (toolbar)."
-            } else {
-                NEEDS_JAW_SCAN
-            }
+    } else if id == StepId::Scans {
+        let note = if view.has_jaw_scan {
+            tr!("workflow-scans-ready")
         } else {
-            NOT_YET_NOTE
+            tr!("workflow-needs-jaw-scan")
         };
-        note_box(ui, note, p);
+        note_box(ui, &note, p);
     }
     if let Some(stage) = view.auto_design {
         ui.add_space(6.0);
@@ -664,53 +1221,72 @@ fn active_card(
             .inner_margin(Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let banner = if ctx.guided {
+                    tr!("auto-design-running-guided", stage = stage)
+                } else {
+                    tr!("auto-design-running-expert", stage = stage)
+                };
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-                    ui.label(
-                        RichText::new(format!("Design with defaults: {stage}"))
-                            .size(SIZE_SMALL)
-                            .color(p.text)
-                            .strong(),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(banner)
+                                .size(SIZE_SMALL)
+                                .color(p.text)
+                                .strong(),
+                        )
+                        .wrap(),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small_button(ui, "Cancel", true, false)
-                            .on_hover_text("Stop automatic design and keep work completed so far")
-                            .clicked()
-                        {
-                            action = Some(StepAction::CancelAutoDesign);
-                        }
-                    });
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let is_primary = ctx.is_primary(GuidedPrimary::CancelAutoDesign, false);
+                    if ctx
+                        .button(ui, &tr!("auto-design-cancel"), true, is_primary)
+                        .on_hover_text(tr!("auto-design-cancel-tip"))
+                        .clicked()
+                    {
+                        action = Some(StepAction::CancelAutoDesign);
+                    }
                 });
             });
-    } else if view.can_auto_design {
+    } else if can_show_auto_design(view, id) {
         ui.add_space(6.0);
-        if small_button(ui, "Design with defaults", true, true)
-            .on_hover_text(
-                "Run insertion axis, inner surface, anatomy and contacts using the active material's defaults",
-            )
+        let label = if ctx.guided {
+            tr!("auto-design-start-guided")
+        } else {
+            tr!("auto-design-start-expert")
+        };
+        let is_primary = ctx.is_primary(GuidedPrimary::DesignAutomatically, true);
+        if ctx
+            .button(ui, &label, true, is_primary)
+            .on_hover_text(tr!("auto-design-tip"))
             .clicked()
         {
             action = Some(StepAction::DesignWithDefaults);
         }
     }
-    let targets = crate::step_parameters::targets(view.case, session, view.tooth, None);
-    if !targets.is_empty() {
-        ui.add_space(6.0);
-        if small_button(
-            ui,
-            &format!("Apply to {} other teeth", targets.len()),
-            true,
-            false,
-        )
-        .on_hover_text(format!(
-                "Copy {} from the current tooth, then review changed teeth with Next. Undo reverts the whole group.",
-            crate::step_parameters::label(id).unwrap_or("settings")
-        ))
-        .clicked()
-        {
-            action = Some(StepAction::ApplyParameters(
-                crate::step_parameters::Scope::Step,
-            ));
+    if !ctx.guided {
+        let targets = crate::step_parameters::targets(view.case, session, view.tooth, None);
+        if !targets.is_empty() {
+            ui.add_space(6.0);
+            if ctx
+                .button(
+                    ui,
+                    &format!("Apply to {} other teeth", targets.len()),
+                    true,
+                    false,
+                )
+                .on_hover_text(format!(
+                    "Copy {} from the current tooth, then review changed teeth with Next. Undo reverts the whole group.",
+                    crate::step_parameters::label(id).unwrap_or("settings")
+                ))
+                .clicked()
+            {
+                action = Some(StepAction::ApplyParameters(
+                    crate::step_parameters::Scope::Step,
+                ));
+            }
         }
     }
     if let Some(error) = view.error {
@@ -725,7 +1301,13 @@ fn active_card(
 }
 
 /// The Margin step's tooth, hint, length, busy state, error and commands.
-fn margin_section(ui: &mut Ui, card: &MarginCard, case: &Case, p: &Palette) -> Option<StepAction> {
+fn margin_section(
+    ui: &mut Ui,
+    card: &MarginCard,
+    case: &Case,
+    ctx: &mut RenderCtx<'_>,
+) -> Option<StepAction> {
+    let p = ctx.p;
     let mut action = None;
     let has_margin = case
         .design
@@ -755,7 +1337,8 @@ fn margin_section(ui: &mut Ui, card: &MarginCard, case: &Case, p: &Palette) -> O
                                 .color(p.text)
                                 .strong(),
                         );
-                        ui.label(RichText::new("Length").size(SIZE_SMALL).color(p.text_dim));
+                        ui.label(RichText::new("Length").size(SIZE_SMALL).color(p.text_dim))
+                            .on_hover_text(TechnicalTerm::MarginLine.tooltip());
                     }
                 });
             });
@@ -817,26 +1400,31 @@ fn margin_section(ui: &mut Ui, card: &MarginCard, case: &Case, p: &Palette) -> O
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                 if card.waypoints.is_some() {
-                    if small_button(ui, &tr!("margin-close"), card.can_finish, true)
+                    let close_primary = ctx.is_primary(GuidedPrimary::CloseMargin, true);
+                    if ctx
+                        .button(ui, &tr!("margin-close"), card.can_finish, close_primary)
                         .on_hover_text(tr!("margin-close-tip"))
                         .clicked()
                     {
                         action = Some(StepAction::FinishTrace);
                     }
-                    if small_button(ui, &tr!("margin-undo-point"), card.can_undo_point, false)
+                    if ctx
+                        .button(ui, &tr!("margin-undo-point"), card.can_undo_point, false)
                         .on_hover_text(tr!("margin-undo-point-tip"))
                         .clicked()
                     {
                         action = Some(StepAction::UndoPoint);
                     }
-                    if small_button(ui, "Cancel", true, false)
+                    if ctx
+                        .button(ui, &tr!("auto-design-cancel"), true, false)
                         .on_hover_text("Drop the trace (Escape)")
                         .clicked()
                     {
                         action = Some(StepAction::CancelTrace);
                     }
                 } else {
-                    if small_button(ui, "Magnetic trace", true, false)
+                    if ctx
+                        .button(ui, &tr!("margin-magnetic-trace"), true, false)
                         .on_hover_text(
                             "Trace segments that snap to the sharpest curvature ridge (hold Ctrl to suspend)",
                         )
@@ -844,7 +1432,8 @@ fn margin_section(ui: &mut Ui, card: &MarginCard, case: &Case, p: &Palette) -> O
                     {
                         action = Some(StepAction::MagneticTrace);
                     }
-                    if small_button(ui, "Trace by hand", true, false)
+                    if ctx
+                        .button(ui, &tr!("margin-trace-hand"), true, false)
                         .on_hover_text(
                             "Click points along the finish line; the line follows the edge between them",
                         )
@@ -853,14 +1442,16 @@ fn margin_section(ui: &mut Ui, card: &MarginCard, case: &Case, p: &Palette) -> O
                         action = Some(StepAction::TraceByHand);
                     }
                 }
-                if small_button(ui, "Detect again", card.can_detect_again, false)
+                if ctx
+                    .button(ui, &tr!("margin-detect-again"), card.can_detect_again, false)
                     .on_hover_text("Propose the margin again from the last click")
                     .on_disabled_hover_text(MARGIN_HINT)
                     .clicked()
                 {
                     action = Some(StepAction::DetectAgain);
                 }
-                if small_button(ui, "Clear", has_margin, false)
+                if ctx
+                    .button(ui, &tr!("margin-clear"), has_margin, false)
                     .on_hover_text("Remove this tooth's margin")
                     .clicked()
                 {
@@ -868,26 +1459,31 @@ fn margin_section(ui: &mut Ui, card: &MarginCard, case: &Case, p: &Palette) -> O
                 }
             });
             if has_margin && card.waypoints.is_none() {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        RichText::new("Shift line")
-                            .size(SIZE_SMALL)
-                            .color(p.text_dim),
-                    );
-                    let step = crate::margin_step::MARGIN_NUDGE_MM;
-                    if small_button(ui, "\u{2212}0.05 mm", card.busy.is_none(), false)
-                        .on_hover_text("Move the whole margin down 0.05 mm (-)")
-                        .clicked()
-                    {
-                        action = Some(StepAction::NudgeMargin(-step));
-                    }
-                    if small_button(ui, "+0.05 mm", card.busy.is_none(), false)
-                        .on_hover_text("Move the whole margin up 0.05 mm (+)")
-                        .clicked()
-                    {
-                        action = Some(StepAction::NudgeMargin(step));
-                    }
+                more_section(ui, ("margin_more", card.tooth), ctx.guided, p, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        ui.label(
+                            RichText::new(tr!("margin-shift-line"))
+                                .size(SIZE_SMALL)
+                                .color(p.text_dim),
+                        )
+                        .on_hover_text(TechnicalTerm::MarginLine.tooltip());
+                        let step = crate::margin_step::MARGIN_NUDGE_MM;
+                        if ctx
+                            .button(ui, "\u{2212}0.05 mm", card.busy.is_none(), false)
+                            .on_hover_text("Move the whole margin down 0.05 mm (-)")
+                            .clicked()
+                        {
+                            action = Some(StepAction::NudgeMargin(-step));
+                        }
+                        if ctx
+                            .button(ui, "+0.05 mm", card.busy.is_none(), false)
+                            .on_hover_text("Move the whole margin up 0.05 mm (+)")
+                            .clicked()
+                        {
+                            action = Some(StepAction::NudgeMargin(step));
+                        }
+                    });
                 });
             }
         });
@@ -899,8 +1495,9 @@ fn axis_section(
     ui: &mut Ui,
     card: &AxisCard,
     margin_step: Option<usize>,
-    p: &Palette,
+    ctx: &mut RenderCtx<'_>,
 ) -> Option<StepAction> {
+    let p = ctx.p;
     let mut action = None;
     egui::Frame::new()
         .fill(p.panel)
@@ -927,75 +1524,99 @@ fn axis_section(
                     RichText::new(AXIS_NEEDS_MARGIN)
                         .size(SIZE_SMALL)
                         .color(p.text_dim),
-                );
-                if let Some(index) = margin_step
-                    && small_button(ui, "Margin step", true, true)
-                        .on_hover_text("Open the Margin step on this tooth")
+                )
+                .on_hover_text(TechnicalTerm::MarginLine.tooltip());
+                if let Some(index) = margin_step {
+                    let is_primary = ctx.is_primary(GuidedPrimary::GoToPrerequisite, true);
+                    if ctx
+                        .button(ui, &tr!("axis-margin-step"), true, is_primary)
+                        .on_hover_text(TechnicalTerm::MarginLine.tooltip())
                         .clicked()
-                {
-                    action = Some(StepAction::Tooth(index, card.tooth));
+                    {
+                        action = Some(StepAction::Tooth(index, card.tooth));
+                    }
                 }
                 return;
             }
-            let value = |ui: &mut Ui, name: &str, text: Option<String>| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let text = text.unwrap_or_else(|| "\u{2013}".to_owned());
-                        ui.label(RichText::new(text).color(p.text).strong());
-                    });
-                });
-            };
-            let degrees = |d: f64| format!("{}\u{b0}", widgets::fmt_mm(d, 1));
-            value(ui, "Tilt from occlusal", card.tilt_deg.map(degrees));
-            value(
-                ui,
-                "Undercut area",
-                card.undercut_mm2
-                    .map(|a| format!("{} mm\u{b2}", widgets::fmt_mm(a, 2))),
-            );
-            value(ui, "Min draft", card.min_draft_deg.map(degrees));
             undercut_legend(ui, p);
             if card.is_clear() {
                 ui.label(
-                    RichText::new("No undercuts inside the margin \u{2014} ready to continue.")
+                    RichText::new(tr!("axis-clear-note"))
                         .size(SIZE_SMALL)
                         .color(p.accent)
                         .strong(),
-                );
+                )
+                .on_hover_text(TechnicalTerm::Undercut.tooltip());
             }
             ui.label(
-                RichText::new("Drag the arrow tip to tilt the axis.")
+                RichText::new(tr!("axis-drag-hint"))
                     .size(SIZE_SMALL)
                     .color(p.text_dim),
-            );
+            )
+            .on_hover_text(TechnicalTerm::InsertionAxis.tooltip());
             if let Some(error) = &card.error {
                 ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
             }
-            if card.bridge_abutments >= 2 {
-                let mut shared = card.bridge_common;
-                if ui
-                    .checkbox(
-                        &mut shared,
-                        format!("One axis for bridge ({} abutments)", card.bridge_abutments),
-                    )
-                    .on_hover_text(
-                        "Share one insertion axis across all abutments (uncheck for 5-axis milling or printing)",
-                    )
-                    .changed()
-                {
-                    action = Some(StepAction::SetBridgeCommonAxis(shared));
+            more_section(ui, ("axis_more", card.tooth), ctx.guided, p, |ui| {
+                let value = |ui: &mut Ui, name: String, tip: String, text: Option<String>| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim))
+                            .on_hover_text(&tip);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let text = text.unwrap_or_else(|| "\u{2013}".to_owned());
+                            ui.label(RichText::new(text).size(SIZE_SMALL).color(p.text).strong())
+                                .on_hover_text(&tip);
+                        });
+                    });
+                };
+                let degrees = |d: f64| format!("{}\u{b0}", widgets::fmt_mm(d, 1));
+                value(
+                    ui,
+                    tr!("axis-tilt"),
+                    TechnicalTerm::InsertionAxis.tooltip(),
+                    card.tilt_deg.map(degrees),
+                );
+                value(
+                    ui,
+                    tr!("axis-undercut-area"),
+                    TechnicalTerm::Undercut.tooltip(),
+                    card.undercut_mm2
+                        .map(|a| format!("{} mm\u{b2}", widgets::fmt_mm(a, 2))),
+                );
+                value(
+                    ui,
+                    tr!("axis-min-draft"),
+                    TechnicalTerm::Draft.tooltip(),
+                    card.min_draft_deg.map(degrees),
+                );
+                if card.bridge_abutments >= 2 {
+                    let mut shared = card.bridge_common;
+                    if ui
+                        .checkbox(
+                            &mut shared,
+                            format!("One axis for bridge ({} abutments)", card.bridge_abutments),
+                        )
+                        .on_hover_text(
+                            "Share one insertion axis across all abutments (uncheck for 5-axis milling or printing)",
+                        )
+                        .changed()
+                    {
+                        action = Some(StepAction::SetBridgeCommonAxis(shared));
+                    }
                 }
-            }
+            });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if small_button(ui, "Best axis", card.busy.is_none(), true)
+                let best_primary = !ctx.guided;
+                if ctx
+                    .button(ui, &tr!("axis-best"), card.busy.is_none(), best_primary)
                     .on_hover_text("Find the axis with the least undercut and the most draft")
                     .clicked()
                 {
                     action = Some(StepAction::BestAxis);
                 }
-                if small_button(ui, "From view", true, false)
+                if ctx
+                    .button(ui, &tr!("axis-from-view"), true, false)
                     .on_hover_text("Insert along the direction you are looking from")
                     .clicked()
                 {
@@ -1012,8 +1633,9 @@ fn inner_section(
     card: &InnerCard,
     margin_step: Option<usize>,
     axis_step: Option<usize>,
-    p: &Palette,
+    ctx: &mut RenderCtx<'_>,
 ) -> Option<StepAction> {
+    let p = ctx.p;
     let mut action = None;
     egui::Frame::new()
         .fill(p.panel)
@@ -1036,91 +1658,101 @@ fn inner_section(
                 }
             });
             let missing = if !card.has_margin {
-                Some((AXIS_NEEDS_MARGIN, "Margin step", margin_step))
+                Some((AXIS_NEEDS_MARGIN, tr!("axis-margin-step"), margin_step))
             } else if !card.has_axis {
-                Some((INNER_NEEDS_AXIS, "Insertion axis step", axis_step))
+                Some((INNER_NEEDS_AXIS, tr!("inner-axis-step"), axis_step))
             } else {
                 None
             };
             if let Some((hint, button, index)) = missing {
                 ui.label(RichText::new(hint).size(SIZE_SMALL).color(p.text_dim));
-                if let Some(index) = index
-                    && small_button(ui, button, true, true).clicked()
-                {
-                    action = Some(StepAction::Tooth(index, card.tooth));
+                if let Some(index) = index {
+                    let is_primary = ctx.is_primary(GuidedPrimary::GoToPrerequisite, true);
+                    if ctx.button(ui, &button, true, is_primary).clicked() {
+                        action = Some(StepAction::Tooth(index, card.tooth));
+                    }
                 }
                 return;
             }
-            for (idx, (param, &value)) in InnerParam::ALL.into_iter().zip(&card.values).enumerate()
-            {
-                let edited = card.param_overridden[idx];
-                ui.horizontal(|ui| {
-                    let label = if edited {
-                        RichText::new(format!("• {}", param.name()))
-                            .size(SIZE_SMALL)
-                            .color(p.accent)
-                            .strong()
-                    } else {
-                        RichText::new(param.name())
-                            .size(SIZE_SMALL)
-                            .color(p.text_dim)
+            more_section(ui, ("inner_more", card.tooth), ctx.guided, p, |ui| {
+                for (idx, (param, &value)) in
+                    InnerParam::ALL.into_iter().zip(&card.values).enumerate()
+                {
+                    let edited = card.param_overridden[idx];
+                    let tip = match param {
+                        InnerParam::CementGap => TechnicalTerm::CementGap.tooltip(),
+                        InnerParam::SealGap
+                        | InnerParam::SealWidth
+                        | InnerParam::TransitionWidth => TechnicalTerm::Seal.tooltip(),
                     };
-                    ui.label(label);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if edited
-                            && small_button(ui, "\u{21ba}", true, false)
-                                .on_hover_text(format!(
-                                    "Reset {} to material default",
-                                    param.name().to_lowercase()
-                                ))
-                                .clicked()
-                        {
-                            action = Some(StepAction::ResetInnerParam(param));
-                        }
-                        let mut v = value;
-                        let step = 10f64.powi(-(param.decimals() as i32));
-                        let r = ui.add(
-                            egui::DragValue::new(&mut v)
-                                .range(card.ranges[idx].clone())
-                                .speed(step)
-                                .fixed_decimals(param.decimals())
-                                .suffix(" mm"),
-                        );
-                        if r.changed() {
-                            action = Some(StepAction::SetInner(param, v, r.dragged()));
-                        } else if r.drag_stopped() {
-                            action = Some(StepAction::EndInnerDrag);
-                        }
+                    let display = param.label();
+                    ui.horizontal(|ui| {
+                        let label = if edited {
+                            RichText::new(format!("• {display}"))
+                                .size(SIZE_SMALL)
+                                .color(p.accent)
+                                .strong()
+                        } else {
+                            RichText::new(&display).size(SIZE_SMALL).color(p.text_dim)
+                        };
+                        ui.label(label).on_hover_text(&tip);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if edited
+                                && compact_button(ui, "\u{21ba}", true)
+                                    .on_hover_text(format!(
+                                        "Reset {} to material default",
+                                        param.name().to_lowercase()
+                                    ))
+                                    .clicked()
+                            {
+                                action = Some(StepAction::ResetInnerParam(param));
+                            }
+                            let mut v = value;
+                            let step = 10f64.powi(-(param.decimals() as i32));
+                            let r = ui
+                                .add(
+                                    egui::DragValue::new(&mut v)
+                                        .range(card.ranges[idx].clone())
+                                        .speed(step)
+                                        .fixed_decimals(param.decimals())
+                                        .suffix(" mm"),
+                                )
+                                .on_hover_text(&tip);
+                            if r.changed() {
+                                action = Some(StepAction::SetInner(param, v, r.dragged()));
+                            } else if r.drag_stopped() {
+                                action = Some(StepAction::EndInnerDrag);
+                            }
+                        });
                     });
-                });
-            }
+                }
+                if ctx
+                    .button(ui, &tr!("inner-reset"), card.overridden, false)
+                    .on_hover_text("Use the material's cement gap and seal")
+                    .clicked()
+                {
+                    action = Some(StepAction::ResetInner);
+                }
+            });
             if let Some(error) = &card.error {
                 ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
                 if let Some(index) = axis_step
-                    && small_button(ui, "Insertion axis step", true, false)
+                    && ctx
+                        .button(ui, &tr!("inner-axis-step"), true, false)
                         .on_hover_text("Open the Insertion axis step on this tooth")
                         .clicked()
                 {
                     action = Some(StepAction::Tooth(index, card.tooth));
                 }
             }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if small_button(ui, "Reset to material", card.overridden, false)
-                    .on_hover_text("Use the material's cement gap and seal")
-                    .clicked()
-                {
-                    action = Some(StepAction::ResetInner);
-                }
-                let mut on = card.section;
-                if ui
-                    .checkbox(&mut on, "Section")
-                    .on_hover_text("Cut the view through the preparation along the axis")
-                    .changed()
-                {
-                    action = Some(StepAction::ToggleSection);
-                }
-            });
+            let mut on = card.section;
+            if ui
+                .checkbox(&mut on, tr!("inner-section"))
+                .on_hover_text("Cut the view through the preparation along the axis")
+                .changed()
+            {
+                action = Some(StepAction::ToggleSection);
+            }
         });
     action
 }
@@ -1131,8 +1763,9 @@ fn anatomy_section(
     ui: &mut Ui,
     card: &AnatomyCard,
     steps: [Option<usize>; 3],
-    p: &Palette,
+    ctx: &mut RenderCtx<'_>,
 ) -> Option<StepAction> {
+    let p = ctx.p;
     let mut action = None;
     let [margin_step, axis_step, inner_step] = steps;
     egui::Frame::new()
@@ -1175,86 +1808,30 @@ fn anatomy_section(
                 return;
             }
             let missing = if !card.has_margin {
-                Some((AXIS_NEEDS_MARGIN, "Margin step", margin_step))
+                Some((AXIS_NEEDS_MARGIN, tr!("axis-margin-step"), margin_step))
             } else if !card.has_axis {
-                Some((INNER_NEEDS_AXIS, "Insertion axis step", axis_step))
+                Some((INNER_NEEDS_AXIS, tr!("inner-axis-step"), axis_step))
             } else {
                 None
             };
             if let Some((hint, button, index)) = missing {
                 ui.label(RichText::new(hint).size(SIZE_SMALL).color(p.text_dim));
-                if let Some(index) = index
-                    && small_button(ui, button, true, true).clicked()
-                {
-                    action = Some(StepAction::Tooth(index, card.tooth));
+                if let Some(index) = index {
+                    let is_primary = ctx.is_primary(GuidedPrimary::GoToPrerequisite, true);
+                    if ctx.button(ui, &button, true, is_primary).clicked() {
+                        action = Some(StepAction::Tooth(index, card.tooth));
+                    }
                 }
                 return;
-            }
-            ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(60.0);
-            for (param, &value) in AnatomyParam::ALL.into_iter().zip(&card.values) {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(param.name())
-                            .size(SIZE_SMALL)
-                            .color(p.text_dim),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mut v = value;
-                        let r = ui.add(
-                            egui::Slider::new(&mut v, param.range())
-                                .step_by(1.0)
-                                .fixed_decimals(0)
-                                .suffix(param.unit()),
-                        );
-                        if r.changed() {
-                            action = Some(StepAction::SetAnatomy(param, v, r.dragged()));
-                        } else if r.drag_stopped() {
-                            action = Some(StepAction::EndAnatomyDrag);
-                        }
-                    });
-                });
-            }
-            let axes = [
-                ("Mesial", "Distal", "Mesial"),
-                ("Facial", "Lingual", "Facial"),
-                ("Occlusal", "Cervical", "Occlusal"),
-            ];
-            for (axis, ((name, minus, plus), &value)) in axes.iter().zip(&card.offset).enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("{name} offset"))
-                            .size(SIZE_SMALL)
-                            .color(p.text_dim),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small_button(ui, "+", true, false)
-                            .on_hover_text(format!("{plus} {NUDGE_MM:.1} mm"))
-                            .clicked()
-                        {
-                            action = Some(StepAction::NudgeAnatomy(axis, NUDGE_MM));
-                        }
-                        ui.label(
-                            RichText::new(format!("{} mm", widgets::fmt_signed(value, 1)))
-                                .size(SIZE_SMALL)
-                                .color(p.text),
-                        );
-                        if small_button(ui, "\u{2212}", true, false)
-                            .on_hover_text(format!("{minus} {NUDGE_MM:.1} mm"))
-                            .clicked()
-                        {
-                            action = Some(StepAction::NudgeAnatomy(axis, -NUDGE_MM));
-                        }
-                    });
-                });
             }
             if let Some((thickness, area)) = card.report {
                 let rows = [
                     (
-                        "Min thickness",
+                        tr!("anatomy-min-thickness"),
                         format!("{} mm", widgets::fmt_mm(thickness, 3)),
                     ),
                     (
-                        "Thickened",
+                        tr!("anatomy-thickened"),
                         format!("{} mm\u{b2}", widgets::fmt_mm(area, 1)),
                     ),
                 ];
@@ -1262,34 +1839,95 @@ fn anatomy_section(
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(text).color(p.text).strong());
+                            ui.label(RichText::new(text).size(SIZE_SMALL).color(p.text).strong());
                         });
                     });
                 }
             }
+            more_section(ui, ("anatomy_more", card.tooth), ctx.guided, p, |ui| {
+                for (param, &value) in AnatomyParam::ALL.into_iter().zip(&card.values) {
+                    let name = param.name();
+                    let (v, changed, dragged, stopped) = slider_row(
+                        ui,
+                        SliderSpec {
+                            label: &name,
+                            tooltip: None,
+                            range: param.range(),
+                            step_by: 1.0,
+                            decimals: 0,
+                            suffix: param.unit(),
+                        },
+                        value,
+                        p,
+                    );
+                    if changed {
+                        action = Some(StepAction::SetAnatomy(param, v, dragged));
+                    } else if stopped {
+                        action = Some(StepAction::EndAnatomyDrag);
+                    }
+                }
+                let axes = [
+                    (tr!("anatomy-offset-mesial"), "Distal", "Mesial"),
+                    (tr!("anatomy-offset-facial"), "Lingual", "Facial"),
+                    (tr!("anatomy-offset-occlusal"), "Cervical", "Occlusal"),
+                ];
+                for (axis, ((name, minus, plus), &value)) in
+                    axes.iter().zip(&card.offset).enumerate()
+                {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if compact_button(ui, "+", true)
+                                .on_hover_text(format!("{plus} {NUDGE_MM:.1} mm"))
+                                .clicked()
+                            {
+                                action = Some(StepAction::NudgeAnatomy(axis, NUDGE_MM));
+                            }
+                            ui.label(
+                                RichText::new(format!("{} mm", widgets::fmt_signed(value, 1)))
+                                    .size(SIZE_SMALL)
+                                    .color(p.text),
+                            );
+                            if compact_button(ui, "\u{2212}", true)
+                                .on_hover_text(format!("{minus} {NUDGE_MM:.1} mm"))
+                                .clicked()
+                            {
+                                action = Some(StepAction::NudgeAnatomy(axis, -NUDGE_MM));
+                            }
+                        });
+                    });
+                }
+                if ctx
+                    .button(ui, &tr!("anatomy-reset"), card.adjusted, false)
+                    .on_hover_text("Back to the library shape and the automatic placement")
+                    .clicked()
+                {
+                    action = Some(StepAction::ResetAnatomy);
+                }
+            });
             if let Some(error) = &card.error {
                 ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
                 if card.inner_failed
                     && let Some(index) = inner_step
-                    && small_button(ui, "Inner surface step", true, false)
+                    && ctx
+                        .button(ui, &tr!("anatomy-inner-step"), true, false)
                         .on_hover_text("Open the Inner surface step on this tooth")
                         .clicked()
                 {
                     action = Some(StepAction::Tooth(index, card.tooth));
                 }
             }
-            if small_button(ui, "Reset", card.adjusted, false)
-                .on_hover_text("Back to the library shape and the automatic placement")
-                .clicked()
-            {
-                action = Some(StepAction::ResetAnatomy);
-            }
         });
     action
 }
 
 /// The Pontic base step's card: base type, gingiva clearance, measured distances and Reset.
-fn pontic_base_section(ui: &mut Ui, card: &PonticBaseCard, p: &Palette) -> Option<StepAction> {
+fn pontic_base_section(
+    ui: &mut Ui,
+    card: &PonticBaseCard,
+    ctx: &mut RenderCtx<'_>,
+) -> Option<StepAction> {
+    let p = ctx.p;
     let mut action = None;
     egui::Frame::new()
         .fill(p.panel)
@@ -1312,11 +1950,15 @@ fn pontic_base_section(ui: &mut Ui, card: &PonticBaseCard, p: &Palette) -> Optio
                 }
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Base type").size(SIZE_SMALL).color(p.text_dim));
+                ui.label(
+                    RichText::new(tr!("pontic-base-type"))
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     egui::ComboBox::from_id_salt(("pontic_base_type", card.tooth))
                         .selected_text(card.kind.label())
-                        .width(150.0)
+                        .width(146.0)
                         .show_ui(ui, |ui| {
                             for kind in PonticBaseKind::ALL {
                                 if ui
@@ -1334,76 +1976,89 @@ fn pontic_base_section(ui: &mut Ui, card: &PonticBaseCard, p: &Palette) -> Optio
                     .size(SIZE_SMALL)
                     .color(p.text_dim),
             );
-            ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(60.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Gingiva clearance")
-                        .size(SIZE_SMALL)
-                        .color(p.text_dim),
+            more_section(ui, ("pontic_more", card.tooth), ctx.guided, p, |ui| {
+                let label = tr!("pontic-gingiva-clearance");
+                let (v, changed, dragged, stopped) = slider_row(
+                    ui,
+                    SliderSpec {
+                        label: &label,
+                        tooltip: Some(
+                            "Signed distance to the gingiva: negative presses slightly into tissue, positive leaves a gap".to_owned(),
+                        ),
+                        range: CLEARANCE_RANGE,
+                        step_by: 0.01,
+                        decimals: 2,
+                        suffix: " mm",
+                    },
+                    card.clearance,
+                    p,
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let mut v = card.clearance;
-                    let r = ui
-                        .add(
-                            egui::Slider::new(&mut v, CLEARANCE_RANGE)
-                                .step_by(0.01)
-                                .fixed_decimals(2)
-                                .suffix(" mm"),
-                        )
-                        .on_hover_text(
-                            "Signed distance to the gingiva: negative presses slightly into tissue, positive leaves a gap",
-                        );
-                    if r.changed() {
-                        action = Some(StepAction::SetPonticClearance(v, r.dragged()));
-                    } else if r.drag_stopped() {
-                        action = Some(StepAction::EndPonticDrag);
-                    }
-                });
-            });
-            if card.kind == PonticBaseKind::Sanitary {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Target gap").size(SIZE_SMALL).color(p.text_dim));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("{} mm", widgets::fmt_mm(card.target_gap, 2)))
-                                .color(p.text)
-                                .strong(),
-                        );
-                    });
-                });
-            }
-            if let Some(report) = &card.report {
-                let mean_label = if card.kind == PonticBaseKind::Sanitary {
-                    "Underside mean"
-                } else {
-                    "Contact mean"
-                };
-                for (name, val) in [
-                    ("Min distance", report.min_distance),
-                    (mean_label, report.mean_contact_distance),
-                ] {
+                if changed {
+                    action = Some(StepAction::SetPonticClearance(v, dragged));
+                } else if stopped {
+                    action = Some(StepAction::EndPonticDrag);
+                }
+                if card.kind == PonticBaseKind::Sanitary {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim));
+                        ui.label(
+                            RichText::new(tr!("pontic-target-gap"))
+                                .size(SIZE_SMALL)
+                                .color(p.text_dim),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
-                                RichText::new(format!("{} mm", widgets::fmt_signed(val, 3)))
-                                    .color(p.text)
-                                    .strong(),
+                                RichText::new(format!(
+                                    "{} mm",
+                                    widgets::fmt_mm(card.target_gap, 2)
+                                ))
+                                .size(SIZE_SMALL)
+                                .color(p.text)
+                                .strong(),
                             );
                         });
                     });
                 }
-                if report.max_shortfall > 0.05 {
-                    ui.label(
-                        RichText::new(format!(
-                            "Shortfall: {} mm below target",
-                            widgets::fmt_mm(report.max_shortfall, 2)
-                        ))
-                        .size(SIZE_SMALL)
-                        .color(p.danger),
-                    );
+                if let Some(report) = &card.report {
+                    let mean_label = if card.kind == PonticBaseKind::Sanitary {
+                        "Underside mean"
+                    } else {
+                        "Contact mean"
+                    };
+                    for (name, val) in [
+                        ("Min distance", report.min_distance),
+                        (mean_label, report.mean_contact_distance),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{} mm", widgets::fmt_signed(val, 3)))
+                                        .size(SIZE_SMALL)
+                                        .color(p.text)
+                                        .strong(),
+                                );
+                            });
+                        });
+                    }
+                    if report.max_shortfall > 0.05 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Shortfall: {} mm below target",
+                                widgets::fmt_mm(report.max_shortfall, 2)
+                            ))
+                            .size(SIZE_SMALL)
+                            .color(p.danger),
+                        );
+                    }
                 }
-            }
+                if ctx
+                    .button(ui, &tr!("pontic-reset"), card.adjusted, false)
+                    .on_hover_text("Back to default pontic base type and 0.00 mm clearance")
+                    .clicked()
+                {
+                    action = Some(StepAction::ResetPonticBase);
+                }
+            });
             if !card.has_jaw_scan {
                 ui.label(
                     RichText::new("Load a jaw scan for this arch to shape the pontic base.")
@@ -1413,12 +2068,6 @@ fn pontic_base_section(ui: &mut Ui, card: &PonticBaseCard, p: &Palette) -> Optio
             }
             if let Some(error) = &card.error {
                 ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
-            }
-            if small_button(ui, "Reset", card.adjusted, false)
-                .on_hover_text("Back to default pontic base type and 0.00 mm clearance")
-                .clicked()
-            {
-                action = Some(StepAction::ResetPonticBase);
             }
         });
     action
@@ -1430,8 +2079,9 @@ fn contacts_section(
     ui: &mut Ui,
     card: &ContactsCard,
     anatomy_step: Option<usize>,
-    p: &Palette,
+    ctx: &mut RenderCtx<'_>,
 ) -> Option<StepAction> {
+    let p = ctx.p;
     let mut action = None;
     egui::Frame::new()
         .fill(p.panel)
@@ -1459,58 +2109,71 @@ fn contacts_section(
                         .size(SIZE_SMALL)
                         .color(p.text_dim),
                 );
-                if let Some(index) = anatomy_step
-                    && small_button(ui, "Anatomy step", true, true).clicked()
-                {
-                    action = Some(StepAction::Tooth(index, card.tooth));
+                if let Some(index) = anatomy_step {
+                    let is_primary = ctx.is_primary(GuidedPrimary::GoToPrerequisite, true);
+                    if ctx
+                        .button(ui, &tr!("contact-anatomy-step"), true, is_primary)
+                        .clicked()
+                    {
+                        action = Some(StepAction::Tooth(index, card.tooth));
+                    }
                 }
                 return;
             }
-            ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(60.0);
-            for (param, &value) in ContactParam::ALL.into_iter().zip(&card.values) {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(param.name())
-                            .size(SIZE_SMALL)
-                            .color(p.text_dim),
+            more_section(ui, ("contacts_more", card.tooth), ctx.guided, p, |ui| {
+                for (param, &value) in ContactParam::ALL.into_iter().zip(&card.values) {
+                    let name = param.label();
+                    let tip = match param {
+                        ContactParam::Proximal => TechnicalTerm::ProximalContact.tooltip(),
+                        ContactParam::Occlusal => TechnicalTerm::OcclusalClearance.tooltip(),
+                    };
+                    let (v, changed, dragged, stopped) = slider_row(
+                        ui,
+                        SliderSpec {
+                            label: &name,
+                            tooltip: Some(tip),
+                            range: param.range(),
+                            step_by: 0.01,
+                            decimals: 2,
+                            suffix: " mm",
+                        },
+                        value,
+                        p,
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mut v = value;
-                        let r = ui.add(
-                            egui::Slider::new(&mut v, param.range())
-                                .step_by(0.01)
-                                .fixed_decimals(2)
-                                .suffix(" mm"),
-                        );
-                        if r.changed() {
-                            action = Some(StepAction::SetContact(param, v, r.dragged()));
-                        } else if r.drag_stopped() {
-                            action = Some(StepAction::EndContactDrag);
-                        }
-                    });
-                });
-            }
+                    if changed {
+                        action = Some(StepAction::SetContact(param, v, dragged));
+                    } else if stopped {
+                        action = Some(StepAction::EndContactDrag);
+                    }
+                }
+            });
             if !card.antagonist {
                 ui.label(
-                    RichText::new(NO_ANTAGONIST)
+                    RichText::new(tr!("contact-no-antagonist-note"))
                         .size(SIZE_SMALL)
                         .color(p.text_dim),
-                );
+                )
+                .on_hover_text(TechnicalTerm::Antagonist.tooltip());
             }
-            if small_button(ui, "Adapt", card.busy.is_none(), true)
-                .on_hover_text("Adapt the crown to its neighbours and the antagonist")
+            let adapt_primary = ctx.is_primary(GuidedPrimary::AdaptContacts, true);
+            if ctx
+                .button(ui, &tr!("contact-adapt"), card.busy.is_none(), adapt_primary)
+                .on_hover_text(tr!("contact-adapt-tip"))
                 .clicked()
             {
                 action = Some(StepAction::AdaptContacts);
             }
             if card.outdated {
                 ui.label(
-                    RichText::new("Outdated \u{2014} press Adapt")
+                    RichText::new(tr!("contact-outdated"))
                         .size(SIZE_SMALL)
                         .color(p.accent),
                 );
             }
             if let Some(report) = &card.report {
+                let no_neighbour = tr!("contact-no-neighbour");
+                let no_antagonist = tr!("contact-no-antagonist");
+                let review_word = tr!("contact-review");
                 let mm = |v: Option<f64>, none: &str| {
                     v.map_or_else(
                         || none.to_owned(),
@@ -1518,28 +2181,61 @@ fn contacts_section(
                     )
                 };
                 let rows = [
-                    ("Mesial contact", mm(report.mesial, "no neighbour"), report.mesial.is_some_and(|v| ContactParam::Proximal.needs_review(v, card.values[0]))),
-                    ("Distal contact", mm(report.distal, "no neighbour"), report.distal.is_some_and(|v| ContactParam::Proximal.needs_review(v, card.values[0]))),
                     (
-                        "Min occlusal distance",
-                        mm(report.occlusal, "no antagonist"),
-                        report.occlusal.is_some_and(|v| ContactParam::Occlusal.needs_review(v, card.values[1])),
+                        tr!("contact-mesial"),
+                        Some(TechnicalTerm::ProximalContact.tooltip()),
+                        mm(report.mesial, &no_neighbour),
+                        report
+                            .mesial
+                            .is_some_and(|v| ContactParam::Proximal.needs_review(v, card.values[0])),
                     ),
                     (
-                        "Moved area",
+                        tr!("contact-distal"),
+                        Some(TechnicalTerm::ProximalContact.tooltip()),
+                        mm(report.distal, &no_neighbour),
+                        report
+                            .distal
+                            .is_some_and(|v| ContactParam::Proximal.needs_review(v, card.values[0])),
+                    ),
+                    (
+                        tr!("contact-min-occlusal"),
+                        Some(TechnicalTerm::OcclusalClearance.tooltip()),
+                        mm(report.occlusal, &no_antagonist),
+                        report
+                            .occlusal
+                            .is_some_and(|v| ContactParam::Occlusal.needs_review(v, card.values[1])),
+                    ),
+                    (
+                        tr!("contact-moved-area"),
+                        None,
                         format!("{} mm\u{b2}", widgets::fmt_mm(report.moved_area, 1)),
                         false,
                     ),
                 ];
-                for (name, text, review) in rows {
+                for (name, tip, text, review) in rows {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim));
+                        let mut lbl = ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim));
+                        if let Some(t) = &tip {
+                            lbl = lbl.on_hover_text(t);
+                        }
+                        let _ = lbl;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if review {
-                                ui.label(RichText::new(format!("Review · {text}")).color(p.danger).strong())
-                                    .on_hover_text("The measured distance is outside the selected target. Inspect this surface in the distance map.");
+                                ui.label(
+                                    RichText::new(format!("{review_word} · {text}"))
+                                        .size(SIZE_SMALL)
+                                        .color(p.danger)
+                                        .strong(),
+                                )
+                                .on_hover_text("The measured distance is outside the selected target. Inspect this surface in the distance map.");
                             } else {
-                                ui.label(RichText::new(text).color(p.text).strong());
+                                let mut val = ui.label(
+                                    RichText::new(text).size(SIZE_SMALL).color(p.text).strong(),
+                                );
+                                if let Some(t) = &tip {
+                                    val = val.on_hover_text(t);
+                                }
+                                let _ = val;
                             }
                         });
                     });
@@ -1548,14 +2244,27 @@ fn contacts_section(
                     ui.label(RichText::new(THIN_WARNING).size(SIZE_SMALL).color(p.danger));
                 }
             }
-            egui::ComboBox::from_label("Map reference")
+            ui.label(
+                RichText::new(tr!("contact-map-ref"))
+                    .size(SIZE_SMALL)
+                    .color(p.text_dim),
+            )
+            .on_hover_text(TechnicalTerm::Antagonist.tooltip());
+            egui::ComboBox::from_id_salt(("contacts_map_ref", card.tooth))
                 .selected_text(card.reference.label())
+                .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for reference in crate::contacts_step::MapReference::OPTIONS {
-                        if ui
-                            .selectable_label(reference == card.reference, reference.label())
-                            .clicked()
-                        {
+                        let resp = ui.selectable_label(
+                            reference == card.reference,
+                            reference.label(),
+                        );
+                        let resp = if reference == crate::contacts_step::MapReference::Antagonist {
+                            resp.on_hover_text(TechnicalTerm::Antagonist.tooltip())
+                        } else {
+                            resp
+                        };
+                        if resp.clicked() {
                             action = Some(StepAction::MapReference(reference));
                         }
                     }
@@ -1745,7 +2454,8 @@ fn connectors_section(ui: &mut Ui, card: &ConnectorsCard, p: &Palette) {
 }
 
 /// The Finish & export step's card: every unit's crown, the options and the export.
-fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAction> {
+fn export_section(ui: &mut Ui, card: &ExportCard, ctx: &mut RenderCtx<'_>) -> Option<StepAction> {
+    let p = ctx.p;
     let mut action = None;
     let busy = card.busy.is_some();
     egui::Frame::new()
@@ -1797,7 +2507,8 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
                     }
                     None => {
                         if let Some(index) = row.anatomy_step
-                            && small_button(ui, "Anatomy step", true, false)
+                            && ctx
+                                .button(ui, &tr!("contact-anatomy-step"), true, false)
                                 .on_hover_text("Build this tooth's crown in the Anatomy step")
                                 .clicked()
                         {
@@ -1810,20 +2521,24 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
                 }
             }
             ui.add_space(2.0);
-            let mut simplify = card.simplify;
-            if ui
-                .add_enabled(
-                    !busy,
-                    egui::Checkbox::new(&mut simplify, "Simplify (max error 0.002 mm)"),
-                )
-                .on_hover_text("Fewer triangles; the margin stays exactly where it is")
-                .changed()
-            {
-                action = Some(StepAction::SetSimplify(simplify));
-            }
+            more_section(ui, "export_more", ctx.guided, p, |ui| {
+                let mut simplify = card.simplify;
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Checkbox::new(&mut simplify, tr!("export-simplify")),
+                    )
+                    .on_hover_text("Fewer triangles; the margin stays exactly where it is")
+                    .changed()
+                {
+                    action = Some(StepAction::SetSimplify(simplify));
+                }
+            });
             let ready = card.rows.iter().any(|r| r.crown.is_some());
+            let export_primary = ctx.is_primary(GuidedPrimary::ExportStl, true);
             ui.horizontal(|ui| {
-                if small_button(ui, "Export STL\u{2026}", ready && !busy, true)
+                if ctx
+                    .button(ui, &tr!("export-stl"), ready && !busy, export_primary)
                     .on_hover_text("Choose a folder and write one STL per crown")
                     .on_disabled_hover_text("No crown is built yet")
                     .clicked()
@@ -1838,7 +2553,8 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
             if let Some(summary) = &card.summary {
                 ui.label(RichText::new(summary).size(SIZE_SMALL).color(p.text));
                 if card.folder.is_some()
-                    && small_button(ui, "Open folder", true, false)
+                    && ctx
+                        .button(ui, &tr!("export-open-folder"), true, false)
                         .on_hover_text("Show the files in the file browser")
                         .clicked()
                 {
@@ -1857,7 +2573,8 @@ fn undercut_legend(ui: &mut Ui, p: &Palette) {
             RichText::new(format!("Undercut 0 \u{2013} {MAX_UNDERCUT_MM} mm"))
                 .size(SIZE_SMALL)
                 .color(p.text_dim),
-        );
+        )
+        .on_hover_text(TechnicalTerm::Undercut.tooltip());
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
         let steps = 24;
         for i in 0..steps {
@@ -1911,7 +2628,8 @@ fn distance_legend(ui: &mut Ui, p: &Palette) {
 }
 
 /// The Orientation step's hint, busy state, error and commands.
-fn orient_section(ui: &mut Ui, card: &OrientCard, p: &Palette) -> Option<StepAction> {
+fn orient_section(ui: &mut Ui, card: &OrientCard, ctx: &mut RenderCtx<'_>) -> Option<StepAction> {
+    let p = ctx.p;
     let mut action = None;
     egui::Frame::new()
         .fill(p.panel)
@@ -1941,13 +2659,16 @@ fn orient_section(ui: &mut Ui, card: &OrientCard, p: &Palette) -> Option<StepAct
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if small_button(ui, "Auto orient", card.busy.is_none(), true)
+                let auto_primary = ctx.is_primary(GuidedPrimary::AutoOrient, true);
+                if ctx
+                    .button(ui, &tr!("orient-auto"), card.busy.is_none(), auto_primary)
                     .on_hover_text("Find the occlusal plane and midline from the jaw scan")
                     .clicked()
                 {
                     action = Some(StepAction::AutoOrient);
                 }
-                if small_button(ui, "Reset", card.has_frame, false)
+                if ctx
+                    .button(ui, &tr!("orient-reset"), card.has_frame, false)
                     .on_hover_text("Remove the orientation")
                     .clicked()
                 {
@@ -1969,7 +2690,7 @@ fn note_box(ui: &mut Ui, text: &str, p: &Palette) {
         });
 }
 
-fn finished_card(ui: &mut Ui, total: usize, p: &Palette) {
+fn finished_card(ui: &mut Ui, total: usize, guided: bool, p: &Palette) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
         ui.painter().circle_filled(rect.center(), 14.0, p.accent);
@@ -1979,14 +2700,18 @@ fn finished_card(ui: &mut Ui, total: usize, p: &Palette) {
             Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
             p.on_primary,
         );
-        ui.label(RichText::new("Design complete").heading().color(p.text));
+        ui.label(
+            RichText::new(tr!("workflow-complete-title"))
+                .heading()
+                .color(p.text),
+        );
     });
-    ui.label(
-        RichText::new(format!(
-            "All {total} steps are done or skipped. Use Expert mode to revisit a step."
-        ))
-        .color(p.text_dim),
-    );
+    let body = if guided {
+        tr!("workflow-complete-body-guided", total = total)
+    } else {
+        tr!("workflow-complete-body", total = total)
+    };
+    ui.label(RichText::new(body).color(p.text_dim));
 }
 
 #[cfg(test)]
@@ -2083,6 +2808,7 @@ mod tests {
                         action = action.or(WorkflowView {
                             session: &session,
                             case: &case,
+                            guided: false,
                             has_jaw_scan: true,
                             error: Some(&error),
                             tooth: None,
@@ -2183,6 +2909,7 @@ mod tests {
                 WorkflowView {
                     session: &session,
                     case: &case,
+                    guided: false,
                     has_jaw_scan: false,
                     error: None,
                     tooth: Some(pontic),
@@ -2279,6 +3006,7 @@ mod tests {
                     action = action.or(WorkflowView {
                         session: &session,
                         case: &case,
+                        guided: false,
                         has_jaw_scan: true,
                         error: None,
                         tooth: None,
@@ -2301,5 +3029,610 @@ mod tests {
             output.textures_delta.clear();
         }
         assert_eq!(action, Some(StepAction::Next));
+    }
+
+    #[test]
+    fn stage_mapping_covers_every_step_and_auto_design_lands_on_check() {
+        use dentcraft_case::RestorationKind;
+
+        // Every StepId maps to one of the four stages, and all four stages are covered.
+        let mut seen = std::collections::HashSet::new();
+        for step in StepId::ALL {
+            let stage = stage_for_step(step);
+            seen.insert(stage);
+            match step {
+                StepId::Scans | StepId::Orient => assert_eq!(stage, GuidedStage::Scans),
+                StepId::Margin => assert_eq!(stage, GuidedStage::Margin),
+                StepId::InsertionAxis
+                | StepId::InnerSurface
+                | StepId::Anatomy
+                | StepId::PonticBase
+                | StepId::Sculpt => assert_eq!(stage, GuidedStage::AutoDesign),
+                StepId::Occlusion | StepId::Connectors | StepId::Thickness | StepId::Finish => {
+                    assert_eq!(stage, GuidedStage::CheckAndExport)
+                }
+            }
+        }
+        assert_eq!(seen.len(), GuidedStage::ALL.len());
+
+        // While auto-design is running (even on Occlusion), Guided mode stays on AutoDesign;
+        // once it finishes, it lands on CheckAndExport.
+        let mut case = Case::new("crown");
+        let tooth = Fdi::new(36).unwrap();
+        case.set_unit(tooth, RestorationKind::Crown);
+        let mut session = Session::for_case(&case);
+        while session.current().unwrap().id != StepId::Occlusion {
+            session.complete().unwrap();
+        }
+        let running = WorkflowView {
+            session: &session,
+            case: &case,
+            guided: true,
+            has_jaw_scan: true,
+            error: None,
+            tooth: Some(tooth),
+            margin: None,
+            needs_trace: &[],
+            orient: None,
+            axis: None,
+            inner: None,
+            anatomy: None,
+            pontic: None,
+            contacts: None,
+            connectors: None,
+            export: None,
+            auto_design: Some("Adapting contacts & occlusion…"),
+            can_auto_design: false,
+        };
+        assert_eq!(
+            stage_for_view(&running, Some(StepId::Occlusion)),
+            Some(GuidedStage::AutoDesign)
+        );
+        let landed = WorkflowView {
+            auto_design: None,
+            ..running
+        };
+        assert_eq!(
+            stage_for_view(&landed, Some(StepId::Occlusion)),
+            Some(GuidedStage::CheckAndExport)
+        );
+    }
+
+    #[test]
+    fn guided_mode_has_exactly_one_primary_button_per_stage() {
+        use dentcraft_case::RestorationKind;
+
+        let tooth = Fdi::new(36).unwrap();
+        let mut case = Case::new("crown");
+        case.set_unit(tooth, RestorationKind::Crown);
+        let viewport = Rect::from_min_size(egui::pos2(0.0, 32.0), vec2(1200.0, 706.0));
+
+        let render = |view: WorkflowView<'_>| -> usize {
+            let ctx = egui::Context::default();
+            let mut count = 0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    count = view.show_counting(ui, viewport).1;
+                },
+            );
+            output.textures_delta.clear();
+            count
+        };
+
+        let make_session = |target: StepId| {
+            let mut s = Session::for_case(&case);
+            while s.current().unwrap().id != target {
+                s.complete().unwrap();
+            }
+            s
+        };
+
+        // Stage 1: Scans (Scans + Orient before & after frame).
+        let s_scans = make_session(StepId::Scans);
+        fn base_view<'a>(session: &'a Session, case: &'a Case, tooth: Fdi) -> WorkflowView<'a> {
+            WorkflowView {
+                session,
+                case,
+                guided: true,
+                has_jaw_scan: true,
+                error: None,
+                tooth: Some(tooth),
+                margin: None,
+                needs_trace: &[],
+                orient: None,
+                axis: None,
+                inner: None,
+                anatomy: None,
+                pontic: None,
+                contacts: None,
+                connectors: None,
+                export: None,
+                auto_design: None,
+                can_auto_design: false,
+            }
+        }
+        assert_eq!(
+            guided_primary(&base_view(&s_scans, &case, tooth), StepId::Scans),
+            GuidedPrimary::FooterNext
+        );
+        assert_eq!(render(base_view(&s_scans, &case, tooth)), 1, "Scans stage");
+
+        let s_orient = make_session(StepId::Orient);
+        let orient_unframed = WorkflowView {
+            orient: Some(OrientCard {
+                busy: None,
+                error: None,
+                note: None,
+                has_frame: false,
+            }),
+            ..base_view(&s_orient, &case, tooth)
+        };
+        assert_eq!(
+            guided_primary(&orient_unframed, StepId::Orient),
+            GuidedPrimary::AutoOrient
+        );
+        assert_eq!(render(orient_unframed), 1, "Orient before framing");
+
+        let orient_framed = WorkflowView {
+            orient: Some(OrientCard {
+                busy: None,
+                error: None,
+                note: None,
+                has_frame: true,
+            }),
+            ..base_view(&s_orient, &case, tooth)
+        };
+        assert_eq!(
+            guided_primary(&orient_framed, StepId::Orient),
+            GuidedPrimary::FooterNext
+        );
+        assert_eq!(render(orient_framed), 1, "Orient after framing");
+
+        // Stage 2: Margin (before margin, hand trace, and after margin -> "Design automatically").
+        let s_margin = make_session(StepId::Margin);
+        let margin_card = |waypoints: Option<usize>| MarginCard {
+            tooth,
+            length_mm: Some(24.0),
+            busy: None,
+            error: None,
+            can_detect_again: true,
+            waypoints,
+            can_finish: waypoints.is_some(),
+            note: None,
+            can_undo_point: false,
+            magnetic: false,
+            guides: 0,
+            can_guide: false,
+        };
+        let margin_tracing = WorkflowView {
+            margin: Some(margin_card(Some(5))),
+            ..base_view(&s_margin, &case, tooth)
+        };
+        assert_eq!(
+            guided_primary(&margin_tracing, StepId::Margin),
+            GuidedPrimary::CloseMargin
+        );
+        assert_eq!(render(margin_tracing), 1, "Margin hand trace");
+
+        let mut case_with_margin = case.clone();
+        case_with_margin
+            .design
+            .teeth
+            .entry(tooth)
+            .or_default()
+            .margin = Some(vec![glam::DVec3::ZERO, glam::DVec3::X, glam::DVec3::Y]);
+        let margin_ready = WorkflowView {
+            margin: Some(margin_card(None)),
+            can_auto_design: true,
+            ..base_view(&s_margin, &case_with_margin, tooth)
+        };
+        assert_eq!(
+            guided_primary(&margin_ready, StepId::Margin),
+            GuidedPrimary::DesignAutomatically
+        );
+        assert_eq!(render(margin_ready), 1, "Margin ready for automatic design");
+
+        // Stage 3: Automatic design (running + individual steps).
+        let s_axis = make_session(StepId::InsertionAxis);
+        let axis_running = WorkflowView {
+            axis: Some(AxisCard {
+                tooth,
+                has_margin: true,
+                bridge_abutments: 0,
+                bridge_common: false,
+                tilt_deg: Some(2.0),
+                undercut_mm2: Some(0.0),
+                min_draft_deg: Some(6.0),
+                busy: None,
+                error: None,
+            }),
+            auto_design: Some("Finding insertion axis…"),
+            ..base_view(&s_axis, &case, tooth)
+        };
+        assert_eq!(
+            guided_primary(&axis_running, StepId::InsertionAxis),
+            GuidedPrimary::CancelAutoDesign
+        );
+        assert_eq!(render(axis_running), 1, "AutoDesign running");
+
+        let axis_idle = WorkflowView {
+            axis: Some(AxisCard {
+                tooth,
+                has_margin: true,
+                bridge_abutments: 0,
+                bridge_common: false,
+                tilt_deg: Some(2.0),
+                undercut_mm2: Some(0.0),
+                min_draft_deg: Some(6.0),
+                busy: None,
+                error: None,
+            }),
+            can_auto_design: true,
+            ..base_view(&s_axis, &case, tooth)
+        };
+        assert_eq!(
+            guided_primary(&axis_idle, StepId::InsertionAxis),
+            GuidedPrimary::DesignAutomatically
+        );
+        assert_eq!(render(axis_idle), 1, "AutoDesign idle on InsertionAxis");
+
+        let s_inner = make_session(StepId::InnerSurface);
+        let inner_view = WorkflowView {
+            inner: Some(InnerCard {
+                tooth,
+                has_margin: true,
+                has_axis: true,
+                values: [0.05, 0.0, 0.5, 0.5],
+                ranges: [0.02..=0.15, 0.0..=0.1, 0.2..=1.5, 0.0..=2.0],
+                param_overridden: [false; 4],
+                overridden: false,
+                section: false,
+                busy: None,
+                error: None,
+            }),
+            can_auto_design: true,
+            ..base_view(&s_inner, &case, tooth)
+        };
+        assert_eq!(render(inner_view), 1, "AutoDesign on InnerSurface");
+
+        // Stage 4: Check and export (Contacts adapted, Contacts outdated, Export before & after).
+        let s_contacts = make_session(StepId::Occlusion);
+        let contacts_card = |outdated: bool| ContactsCard {
+            reference: crate::contacts_step::MapReference::All,
+            map_available: Some(true),
+            tooth,
+            has_crown: true,
+            values: [-0.02, 0.0],
+            report: Some(crate::contacts_step::ContactReport {
+                mesial: Some(-0.02),
+                distal: Some(-0.02),
+                occlusal: Some(0.01),
+                moved_area: 12.4,
+                thickness_ok: true,
+            }),
+            outdated,
+            antagonist: true,
+            busy: None,
+            note: None,
+            error: None,
+        };
+        let check_ready = WorkflowView {
+            contacts: Some(contacts_card(false)),
+            ..base_view(&s_contacts, &case, tooth)
+        };
+        assert_eq!(
+            guided_primary(&check_ready, StepId::Occlusion),
+            GuidedPrimary::FooterNext
+        );
+        assert_eq!(render(check_ready), 1, "Check stage after auto-design");
+
+        let check_outdated = WorkflowView {
+            contacts: Some(contacts_card(true)),
+            ..base_view(&s_contacts, &case, tooth)
+        };
+        assert_eq!(
+            guided_primary(&check_outdated, StepId::Occlusion),
+            GuidedPrimary::AdaptContacts
+        );
+        assert_eq!(render(check_outdated), 1, "Check stage when outdated");
+
+        let s_finish = make_session(StepId::Finish);
+        let export_row = crate::export_step::ExportRow {
+            tooth,
+            kind: RestorationKind::Crown,
+            crown: Some((12_000, 0.8)),
+            anatomy_step: Some(5),
+            result: None,
+        };
+        let export_before = WorkflowView {
+            export: Some(ExportCard {
+                rows: vec![export_row.clone()],
+                simplify: true,
+                busy: None,
+                summary: None,
+                folder: None,
+            }),
+            ..base_view(&s_finish, &case, tooth)
+        };
+        assert_eq!(
+            guided_primary(&export_before, StepId::Finish),
+            GuidedPrimary::ExportStl
+        );
+        assert_eq!(render(export_before), 1, "Export before writing STL");
+
+        let export_after = WorkflowView {
+            export: Some(ExportCard {
+                rows: vec![export_row],
+                simplify: true,
+                busy: None,
+                summary: Some("Exported 1 crown".to_owned()),
+                folder: Some(std::path::PathBuf::from("out")),
+            }),
+            ..base_view(&s_finish, &case, tooth)
+        };
+        assert_eq!(
+            guided_primary(&export_after, StepId::Finish),
+            GuidedPrimary::FooterNext
+        );
+        assert_eq!(render(export_after), 1, "Export after writing STL");
+    }
+
+    #[test]
+    fn saved_case_on_unimplemented_step_renders_next_working_step_in_both_modes() {
+        use dentcraft_case::RestorationKind;
+
+        let tooth = Fdi::new(36).unwrap();
+        let mut case = Case::new("saved-on-thickness");
+        case.set_unit(tooth, RestorationKind::Crown);
+        let mut session = Session::for_case(&case);
+        while session.current().unwrap().id != StepId::Thickness {
+            session.complete().unwrap();
+        }
+        // Raw session sitting on Minimum thickness (no tools yet) resolves to Finish & export.
+        let (_, effective) = effective_step(&session).expect("next working step exists");
+        assert_eq!(effective.id, StepId::Finish);
+
+        // Rendering in both Guided and Expert mode shows Finish & export, never Minimum thickness.
+        let viewport = Rect::from_min_size(egui::pos2(0.0, 32.0), vec2(1200.0, 706.0));
+        for guided in [true, false] {
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    WorkflowView {
+                        session: &session,
+                        case: &case,
+                        guided,
+                        has_jaw_scan: true,
+                        error: None,
+                        tooth: Some(tooth),
+                        margin: None,
+                        needs_trace: &[],
+                        orient: None,
+                        axis: None,
+                        inner: None,
+                        anatomy: None,
+                        pontic: None,
+                        contacts: None,
+                        connectors: None,
+                        export: Some(ExportCard {
+                            rows: Vec::new(),
+                            simplify: true,
+                            busy: None,
+                            summary: None,
+                            folder: None,
+                        }),
+                        auto_design: None,
+                        can_auto_design: false,
+                    }
+                    .show(ui, viewport);
+                },
+            );
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, clipped.clip_rect, &mut texts);
+            }
+            output.textures_delta.clear();
+            assert!(
+                texts.iter().any(|(t, _, _)| t == "Finish & export"),
+                "guided={guided}: expected Finish & export, got {:?}",
+                texts.iter().map(|(t, _, _)| t).collect::<Vec<_>>()
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|(t, _, _)| t.contains("Minimum thickness") || t.contains("0.2")),
+                "guided={guided}: unimplemented step leaked into panel"
+            );
+        }
+    }
+
+    fn collect_texts(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                out.push((text.galley.text().to_owned(), rect, clip));
+            }
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_texts(child, clip, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn no_contacts_or_guided_label_is_cut_off_at_1200x760() {
+        use dentcraft_case::RestorationKind;
+
+        let tooth = Fdi::new(36).unwrap();
+        let mut case = Case::new("crown");
+        case.set_unit(tooth, RestorationKind::Crown);
+        let mut session = Session::for_case(&case);
+        while session.current().unwrap().id != StepId::Occlusion {
+            session.complete().unwrap();
+        }
+        // Central viewport inside a 1200x760 window (32px top bar + 22px status bar).
+        let viewport = Rect::from_min_size(egui::pos2(0.0, 32.0), vec2(1200.0, 706.0));
+        let card = ContactsCard {
+            reference: crate::contacts_step::MapReference::All,
+            map_available: Some(true),
+            tooth,
+            has_crown: true,
+            values: [-0.02, 0.0],
+            report: Some(crate::contacts_step::ContactReport {
+                mesial: Some(-0.02),
+                distal: Some(-0.02),
+                occlusal: Some(0.0),
+                moved_area: 14.2,
+                thickness_ok: true,
+            }),
+            outdated: false,
+            antagonist: true,
+            busy: None,
+            note: None,
+            error: None,
+        };
+
+        // Check both Expert (sliders directly visible) and Guided (4-stage header + check card).
+        for guided in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx, crate::theme::ThemeKind::Dark);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    WorkflowView {
+                        session: &session,
+                        case: &case,
+                        guided,
+                        has_jaw_scan: true,
+                        error: None,
+                        tooth: Some(tooth),
+                        margin: None,
+                        needs_trace: &[],
+                        orient: None,
+                        axis: None,
+                        inner: None,
+                        anatomy: None,
+                        pontic: None,
+                        contacts: Some(card.clone()),
+                        connectors: None,
+                        export: None,
+                        auto_design: None,
+                        can_auto_design: false,
+                    }
+                    .show(ui, viewport);
+                },
+            );
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, clipped.clip_rect, &mut texts);
+            }
+            output.textures_delta.clear();
+
+            for (text, rect, clip) in &texts {
+                assert!(
+                    rect.left() >= clip.left() - 1.0 && rect.right() <= clip.right() + 1.0,
+                    "guided={guided}: label `{text}` ({rect:?}) clipped horizontally by {clip:?}"
+                );
+            }
+            if !guided {
+                for expected in ["Proximal contact", "Occlusal clearance"] {
+                    assert!(
+                        texts.iter().any(|(t, _, _)| t == expected),
+                        "expected `{expected}` to be rendered in Contacts step"
+                    );
+                }
+            } else {
+                for stage in GuidedStage::ALL {
+                    let expected = format!("{}. {}", stage.index() + 1, stage.title());
+                    assert!(
+                        texts.iter().any(|(t, _, _)| t == &expected),
+                        "expected Guided stage label `{expected}`"
+                    );
+                }
+            }
+        }
+
+        // Verify Spanish Contacts and Guided stage labels also fit the 1200x760 panel width
+        // without touching global language state (safe under parallel tests).
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, crate::theme::ThemeKind::Dark);
+        let card_inner_w = wizard_rect(viewport).width() - 24.0 - 20.0 - 14.0;
+        let stage_col_w = (wizard_rect(viewport).width() - 24.0 - 6.0) * 0.5;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ui| {
+                let font = FontId::proportional(SIZE_SMALL);
+                for id in [
+                    "contact-proximal",
+                    "contact-occlusal",
+                    "inner-cement-gap",
+                    "inner-seal-width",
+                    "inner-transition-width",
+                    "pontic-gingiva-clearance",
+                ] {
+                    let es = crate::i18n::translate(crate::i18n::Language::Spanish, id, None);
+                    let w = ui
+                        .painter()
+                        .layout_no_wrap(es.clone(), font.clone(), egui::Color32::WHITE)
+                        .size()
+                        .x;
+                    assert!(
+                        w <= card_inner_w,
+                        "Spanish label `{es}` ({w:.1}px) exceeds card width {card_inner_w:.1}px"
+                    );
+                }
+                for stage in GuidedStage::ALL {
+                    let es = crate::i18n::translate(
+                        crate::i18n::Language::Spanish,
+                        stage.title_id(),
+                        None,
+                    );
+                    let full = format!("{}. {es}", stage.index() + 1);
+                    let w = ui
+                        .painter()
+                        .layout_no_wrap(full.clone(), font.clone(), egui::Color32::WHITE)
+                        .size()
+                        .x;
+                    assert!(
+                        w <= stage_col_w,
+                        "Spanish stage `{full}` ({w:.1}px) exceeds column width {stage_col_w:.1}px"
+                    );
+                }
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn every_technical_term_has_a_plain_sentence_tooltip_in_english_and_spanish() {
+        for term in TechnicalTerm::ALL {
+            for lang in crate::i18n::Language::ALL {
+                let text = crate::i18n::translate(lang, term.tooltip_id(), None);
+                assert!(
+                    !text.trim().is_empty() && text != term.tooltip_id(),
+                    "{lang:?}: missing tooltip for {term:?}"
+                );
+                assert!(
+                    text.ends_with('.'),
+                    "{lang:?}: tooltip for {term:?} should be a sentence: `{text}`"
+                );
+            }
+        }
     }
 }
