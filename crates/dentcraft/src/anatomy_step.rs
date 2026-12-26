@@ -385,6 +385,10 @@ fn run(key: Key, stamp: Stamp, source: &LibrarySource) -> Result<Outcome, String
         let (built, mesial, note) = fit(&key, &template, false).map_err(describe)?;
         (built, mesial, note, false)
     };
+    let note = match (note, build_params(&key).1) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b),
+    };
     Ok(Outcome {
         mesh: Arc::new(MeshData::from_mesh(&built.mesh)),
         crown: Arc::new(built),
@@ -394,6 +398,20 @@ fn run(key: Key, stamp: Stamp, source: &LibrarySource) -> Result<Outcome, String
         stamp,
         key,
     })
+}
+
+/// The crown build parameters for the key's material, and a note when its minimum is thinner
+/// than the cervical ledge and the ledge was reduced to fit it.
+fn build_params(key: &Key) -> (BuildParams, Option<String>) {
+    let (params, reduced) = BuildParams::with_capped_ledge(key.min_occlusal, key.min_wall, None);
+    let note = reduced.map(|requested| {
+        format!(
+            "Cervical ledge reduced from {requested:.2} to {:.2} mm to match the material \
+             minimum.",
+            params.margin_thickness
+        )
+    });
+    (params, note)
 }
 
 /// Places `template` on the key's inner surface and builds the crown, with the tooth's mesial
@@ -427,7 +445,7 @@ fn fit(
         DVec3::ZERO
     };
     let placement = adjust(rigid, key.tooth, &key.anatomy);
-    let params = BuildParams::new(key.min_occlusal, key.min_wall);
+    let (params, _) = build_params(key);
     let try_build = |candidate: CrownPlacement| {
         build_crown(
             inner,
@@ -1320,6 +1338,34 @@ mod tests {
         )
         .unwrap();
         Arc::new(inner)
+    }
+
+    /// A material thinner than the default 0.08 mm cervical ledge must still design: the ledge
+    /// is capped at the material minimum, and the step says so.
+    #[test]
+    fn thin_material_below_the_default_ledge_designs_a_crown() {
+        let tooth = t(16);
+        let key = Key {
+            tooth,
+            surface: synthetic_inner(),
+            anatomy: AnatomyDesign::default(),
+            forward: Some(DVec3::Y),
+            min_occlusal: 0.05,
+            min_wall: 0.05,
+        };
+        let outcome = run(
+            key,
+            Stamp::of(&Case::new("test"), tooth),
+            &LibrarySource::default(),
+        )
+        .unwrap_or_else(|e| panic!("0.05 mm material failed: {e}"));
+        assert!(outcome.crown.mesh.is_closed());
+        assert!(outcome.crown.mesh.signed_volume() > 0.0);
+        let note = outcome.note.expect("expected a reduced-ledge note");
+        assert!(
+            note.contains("ledge") && note.contains("0.05"),
+            "unexpected note: {note}"
+        );
     }
 
     #[test]

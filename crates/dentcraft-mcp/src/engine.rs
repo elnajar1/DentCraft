@@ -351,7 +351,7 @@ impl Engine {
                     .min_wall_thickness
                     .min(material.min_occlusal_thickness)
                     .max(0.08);
-                (0.04, cap, "mm")
+                (dentcraft_design::MIN_LEDGE_OVERRIDE, cap, "mm")
             }
             "proximal_contact" | "occlusal_clearance" => (-0.2, 0.3, "mm"),
             "mesiodistal" | "buccolingual" | "height" => (0.5, 2.0, "factor"),
@@ -1252,16 +1252,9 @@ fn resolve_crown_params(material: &Material, overrides: &ThicknessOverrides) -> 
         .min_wall
         .unwrap_or(material.min_wall_thickness)
         .max(material.min_wall_thickness);
-    let mut params = BuildParams::new(min_occlusal, min_wall);
-    // The cervical ledge may not exceed either full thickness. A case file can carry a
-    // material thinner than the default ledge or the 0.04 mm floor, so cap the ledge at the
-    // thinner minimum instead of failing the build (or panicking in `clamp`).
-    let cap = min_wall.min(min_occlusal);
-    let ledge = overrides
-        .margin_thickness
-        .map_or(params.margin_thickness, |t| t.max(0.04));
-    params.margin_thickness = ledge.min(cap);
-    params
+    // A case file can carry a material thinner than the default ledge or the 0.04 mm floor:
+    // the shared helper caps the ledge at the thinner minimum instead of failing the build.
+    BuildParams::with_capped_ledge(min_occlusal, min_wall, overrides.margin_thickness).0
 }
 
 /// `value` limited to `[lo, hi]`; when `hi < lo` (a material minimum above a fixed cap) the
