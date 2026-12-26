@@ -113,8 +113,15 @@ pub enum StepAction {
     MapReference(crate::contacts_step::MapReference),
     /// Simplify the crowns before writing them (or not).
     SetSimplify(bool),
+    /// Rotate exported meshes so each unit's insertion axis aligns with +Z for CAM.
+    SetAxisZ(bool),
     /// Pick a folder and write every ready crown into it as STL.
     ExportStl,
+    /// Save the open case's ready restorations and JSON sidecars into one ZIP archive.
+    ExportZip,
+    /// Pick one or more ready `.dentcraft` case files (plus the open case if ready) and bundle
+    /// them into one ZIP archive.
+    ExportMultiZip,
     /// Open the last export's folder in the system's file browser.
     OpenExportFolder,
 }
@@ -148,7 +155,8 @@ pub struct AnatomyCard {
     pub library_loading: bool,
     /// The tooth library could not be loaded.
     pub library_error: Option<String>,
-    /// The tooth's crown uses the parametric tooth although the library serves it, and why.
+    /// A note on the tooth's crown: a placement adjustment, the parametric fallback although the
+    /// library serves it (and why), or a cervical ledge reduced for a thin material.
     pub library_note: Option<String>,
     pub error: Option<String>,
 }
@@ -288,6 +296,8 @@ pub struct WorkflowView<'a> {
     pub margin: Option<MarginCard>,
     /// Teeth whose margin detection failed and that wait for a hand trace.
     pub needs_trace: &'a [Fdi],
+    /// Teeth whose results in the steps with tools are current in this session.
+    pub results: &'a ToothResults,
     /// The Orientation step's card, when that step is active.
     pub orient: Option<OrientCard>,
     /// The Insertion axis step's card, when that step is active.
@@ -440,6 +450,19 @@ struct ChipMark {
     needs_trace: bool,
 }
 
+/// Teeth whose result in a step with tools exists in this session and still matches the case.
+/// The steps keep these results in memory only; an earlier change (margin, axis, material)
+/// makes a result stale, and a stale result is left out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToothResults {
+    /// The Inner surface step built the tooth's inner surface.
+    pub inner_surface: Vec<Fdi>,
+    /// The Anatomy step built the tooth's crown.
+    pub crown: Vec<Fdi>,
+    /// The Occlusion & contacts step adapted the tooth's crown, or kept it as built.
+    pub contacts: Vec<Fdi>,
+}
+
 /// Whether the step has per-tooth tools, so its chips pick the tooth to work on.
 fn has_tooth_tools(id: StepId) -> bool {
     matches!(
@@ -458,6 +481,7 @@ fn chip_mark(
     status: StepStatus,
     tooth: Fdi,
     case: &Case,
+    results: &ToothResults,
     current: Option<Fdi>,
     needs_trace: &[Fdi],
 ) -> ChipMark {
@@ -465,11 +489,22 @@ fn chip_mark(
     ChipMark {
         needs_trace: id == StepId::Margin && needs_trace.contains(&tooth),
         current: tools && status == StepStatus::Active && current == Some(tooth),
-        done: case.design.teeth.get(&tooth).is_some_and(|d| match id {
-            StepId::Margin => d.margin.is_some(),
-            StepId::InsertionAxis => d.insertion_axis.is_some(),
+        done: match id {
+            StepId::Margin => case
+                .design
+                .teeth
+                .get(&tooth)
+                .is_some_and(|d| d.margin.is_some()),
+            StepId::InsertionAxis => case
+                .design
+                .teeth
+                .get(&tooth)
+                .is_some_and(|d| d.insertion_axis.is_some()),
+            StepId::InnerSurface => results.inner_surface.contains(&tooth),
+            StepId::Anatomy => results.crown.contains(&tooth),
+            StepId::Occlusion => results.contacts.contains(&tooth),
             _ => false,
-        }),
+        },
         clickable: tools && status != StepStatus::Pending,
     }
 }
@@ -532,6 +567,9 @@ fn tooth_chip(
             match step {
                 StepId::Margin => " · margin done".to_owned(),
                 StepId::InsertionAxis => " · axis set".to_owned(),
+                StepId::InnerSurface => " · inner surface built".to_owned(),
+                StepId::Anatomy => " · crown built".to_owned(),
+                StepId::Occlusion => " · contacts done".to_owned(),
                 _ => " · done".to_owned(),
             }
         } else if mark.needs_trace {
@@ -575,6 +613,7 @@ fn active_card(
                     StepStatus::Active,
                     tooth,
                     view.case,
+                    view.results,
                     view.tooth,
                     view.needs_trace,
                 );
@@ -1893,20 +1932,61 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
             {
                 action = Some(StepAction::SetSimplify(simplify));
             }
+            let mut axis_z = card.axis_z;
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Checkbox::new(&mut axis_z, "Align insertion axis to +Z (CAM)"),
+                )
+                .on_hover_text(
+                    "Rotate exported meshes so the insertion axis is +Z (0, 0, 1) for CAM",
+                )
+                .changed()
+            {
+                action = Some(StepAction::SetAxisZ(axis_z));
+            }
             let ready = card.rows.iter().any(|r| r.crown.is_some());
-            ui.horizontal(|ui| {
-                if small_button(ui, "Export STL\u{2026}", ready && !busy, true)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                if small_button(ui, "Export ZIP\u{2026}", ready && !busy, true)
+                    .on_hover_text("Save per-unit STLs and open JSON metadata into one ZIP archive")
+                    .on_disabled_hover_text("No crown is built yet")
+                    .clicked()
+                {
+                    action = Some(StepAction::ExportZip);
+                }
+                if small_button(ui, "Export STL\u{2026}", ready && !busy, false)
                     .on_hover_text("Choose a folder and write one STL per crown")
                     .on_disabled_hover_text("No crown is built yet")
                     .clicked()
                 {
                     action = Some(StepAction::ExportStl);
                 }
-                if let Some(text) = &card.busy {
-                    ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-                    ui.label(RichText::new(text).size(SIZE_SMALL).color(p.text_dim));
+                if small_button(ui, "Multi-case ZIP\u{2026}", !busy, false)
+                    .on_hover_text(
+                        "Bundle one or more ready .dentcraft cases into a single ZIP archive",
+                    )
+                    .clicked()
+                {
+                    action = Some(StepAction::ExportMultiZip);
                 }
             });
+            if let Some(text) = &card.busy {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                    ui.label(RichText::new(text).size(SIZE_SMALL).color(p.text_dim));
+                });
+            }
+            if let Some(error) = &card.error {
+                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+            }
+            for warning in &card.warnings {
+                ui.label(
+                    RichText::new(format!("Warning: {warning}"))
+                        .size(SIZE_SMALL)
+                        .color(p.danger),
+                );
+            }
             if let Some(summary) = &card.summary {
                 ui.label(RichText::new(summary).size(SIZE_SMALL).color(p.text));
                 if card.folder.is_some()
@@ -2065,6 +2145,144 @@ fn finished_card(ui: &mut Ui, total: usize, p: &Palette) {
 mod tests {
     use super::*;
 
+    fn fdi(code: u8) -> Fdi {
+        Fdi::new(code).unwrap()
+    }
+
+    /// Whether `tooth` shows done in step `id`, active on `tooth`.
+    fn done(id: StepId, case: &Case, results: &ToothResults, tooth: Fdi) -> bool {
+        chip_mark(
+            id,
+            StepStatus::Active,
+            tooth,
+            case,
+            results,
+            Some(tooth),
+            &[],
+        )
+        .done
+    }
+
+    #[test]
+    fn chip_mark_inner_surface_is_done_once_the_surface_is_built() {
+        let case = Case::new("test");
+        let results = ToothResults {
+            inner_surface: vec![fdi(36)],
+            ..ToothResults::default()
+        };
+        assert!(done(StepId::InnerSurface, &case, &results, fdi(36)));
+        assert!(!done(StepId::InnerSurface, &case, &results, fdi(46)));
+        // The surface alone does not finish the later steps.
+        assert!(!done(StepId::Anatomy, &case, &results, fdi(36)));
+        assert!(!done(StepId::Occlusion, &case, &results, fdi(36)));
+    }
+
+    #[test]
+    fn chip_mark_anatomy_is_done_once_the_crown_is_built() {
+        let case = Case::new("test");
+        let results = ToothResults {
+            crown: vec![fdi(36)],
+            ..ToothResults::default()
+        };
+        assert!(done(StepId::Anatomy, &case, &results, fdi(36)));
+        assert!(!done(StepId::Anatomy, &case, &results, fdi(46)));
+        assert!(!done(StepId::InnerSurface, &case, &results, fdi(36)));
+        assert!(!done(StepId::Occlusion, &case, &results, fdi(36)));
+    }
+
+    #[test]
+    fn chip_mark_occlusion_is_done_once_the_contacts_are_settled() {
+        let case = Case::new("test");
+        let results = ToothResults {
+            crown: vec![fdi(36), fdi(46)],
+            contacts: vec![fdi(36)],
+            ..ToothResults::default()
+        };
+        assert!(done(StepId::Occlusion, &case, &results, fdi(36)));
+        assert!(
+            !done(StepId::Occlusion, &case, &results, fdi(46)),
+            "crown only"
+        );
+        // Steps without per-tooth results never show a tooth done.
+        assert!(!done(StepId::PonticBase, &case, &results, fdi(36)));
+    }
+
+    #[test]
+    fn chip_mark_clears_when_an_earlier_change_makes_the_result_stale() {
+        use crate::anatomy_step::{AnatomyStep, LibrarySource};
+        use crate::contacts_step::ContactsStep;
+        use crate::inner_step::InnerStep;
+        use dentcraft_design::{Crown, CrownReport, InnerSurface};
+        use glam::DVec3;
+        use std::sync::Arc;
+
+        let tooth = fdi(36);
+        let mut case = Case::new("test");
+        case.set_unit(tooth, dentcraft_case::RestorationKind::Crown);
+        let d = case.design.teeth.entry(tooth).or_default();
+        d.margin = Some(vec![DVec3::X, DVec3::Y, -DVec3::X]);
+        d.insertion_axis = Some(DVec3::Z);
+        let surface = Arc::new(InnerSurface {
+            mesh: dentcraft_mesh::TriMesh::default(),
+            boundary: vec![],
+            target_gaps: vec![],
+            axis: DVec3::Z,
+        });
+        let crown = Arc::new(Crown {
+            mesh: dentcraft_mesh::TriMesh::default(),
+            margin_vertices: vec![],
+            report: CrownReport {
+                min_thickness: 0.5,
+                thickened_area: 0.0,
+                max_thickening: 0.0,
+            },
+        });
+        let mut inner = InnerStep::new(None);
+        let mut anatomy = AnatomyStep::new(None, LibrarySource::default());
+        let contacts = ContactsStep::new(None);
+        let build = |case: &Case, inner: &mut InnerStep, anatomy: &mut AnatomyStep| {
+            inner.set_built_for_test(&case.design, &case.material, tooth, surface.clone());
+            anatomy.set_built_for_test(case, tooth, crown.clone(), false);
+        };
+        let marks = |case: &Case, inner: &InnerStep, anatomy: &AnatomyStep| {
+            let results = crate::app::tooth_results(&[tooth], case, &[], inner, anatomy, &contacts);
+            [StepId::Margin, StepId::InnerSurface, StepId::Anatomy]
+                .map(|id| done(id, case, &results, tooth))
+        };
+        build(&case, &mut inner, &mut anatomy);
+        assert_eq!(marks(&case, &inner, &anatomy), [true, true, true]);
+
+        type Edit = (&'static str, fn(&mut Case));
+        let edits: [Edit; 3] = [
+            ("new margin", |c| {
+                let d = c.design.teeth.get_mut(&fdi(36)).unwrap();
+                d.margin.as_mut().unwrap().push(DVec3::NEG_Y);
+            }),
+            ("new axis", |c| {
+                let d = c.design.teeth.get_mut(&fdi(36)).unwrap();
+                d.insertion_axis = Some(DVec3::new(0.0, 0.1, 1.0));
+            }),
+            ("new material", |c| c.material.cement_gap = 0.08),
+        ];
+        for (what, edit) in edits {
+            let mut changed = case.clone();
+            edit(&mut changed);
+            assert_eq!(
+                marks(&changed, &inner, &anatomy),
+                [true, false, false],
+                "{what} clears the marks"
+            );
+            // Building again for the changed case brings the marks back.
+            build(&changed, &mut inner, &mut anatomy);
+            assert_eq!(
+                marks(&changed, &inner, &anatomy),
+                [true, true, true],
+                "{what}"
+            );
+            build(&case, &mut inner, &mut anatomy);
+        }
+    }
+
     #[test]
     fn wizard_and_expert_fit_small_and_large_windows() {
         for size in [vec2(960.0, 546.0), vec2(1600.0, 946.0)] {
@@ -2160,6 +2378,7 @@ mod tests {
                             tooth: None,
                             margin: None,
                             needs_trace: &[],
+                            results: &ToothResults::default(),
                             orient: None,
                             axis: None,
                             inner: None,
@@ -2260,6 +2479,7 @@ mod tests {
                     tooth: Some(pontic),
                     margin: None,
                     needs_trace: &[],
+                    results: &ToothResults::default(),
                     orient: None,
                     axis: None,
                     inner: None,
@@ -2356,6 +2576,7 @@ mod tests {
                         tooth: None,
                         margin: None,
                         needs_trace: &[],
+                        results: &ToothResults::default(),
                         orient: None,
                         axis: None,
                         inner: None,

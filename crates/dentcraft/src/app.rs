@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dentcraft_case::{Case, Fdi, Material, Scan, ScanRole};
+use dentcraft_case::{Case, CaseRepair, Fdi, Material, Scan, ScanRole};
 use dentcraft_mesh::Aabb;
 use dentcraft_render::{MeshId, ViewPreset};
 use dentcraft_workflow::{Session, StepId, plan};
@@ -48,7 +48,7 @@ use crate::tooth_library::{self, LibraryChoice};
 use crate::tooth_view::{self, FrameTrigger};
 use crate::viewport::Viewport;
 use crate::widgets::{Icon, icon_button, paint_icon, small_button};
-use crate::workflow_panel::{self, StepAction, WorkflowView};
+use crate::workflow_panel::{self, StepAction, ToothResults, WorkflowView};
 
 const THEME_KEY: &str = "theme";
 const LANGUAGE_KEY: &str = "language";
@@ -947,12 +947,57 @@ impl DentCraftApp {
                 self.export.simplify = on;
                 return;
             }
+            StepAction::SetAxisZ(on) => {
+                self.export.axis_z = on;
+                return;
+            }
             StepAction::ExportStl => {
                 if let Some(dir) = rfd::FileDialog::new()
                     .set_title("Export crowns as STL")
                     .pick_folder()
                 {
-                    self.export.start(dir, &self.case.name, &self.export_plan());
+                    self.export.start(dir, &self.case, &self.export_plan());
+                }
+                return;
+            }
+            StepAction::ExportZip => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export case as ZIP")
+                    .add_filter("ZIP archive", &["zip"])
+                    .set_file_name(export_step::zip_file_name(&self.case.name))
+                    .save_file()
+                {
+                    let path = export_step::with_zip_extension(path);
+                    self.export
+                        .start_zip(path, self.case.clone(), &self.export_plan());
+                }
+                return;
+            }
+            StepAction::ExportMultiZip => {
+                if let Some(case_files) = rfd::FileDialog::new()
+                    .set_title("Select ready cases to include in ZIP")
+                    .add_filter("DentCraft case", &[document::EXTENSION])
+                    .pick_files()
+                    && !case_files.is_empty()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("Save multi-case ZIP")
+                        .add_filter("ZIP archive", &["zip"])
+                        .set_file_name("dentcraft_cases.zip")
+                        .save_file()
+                {
+                    let path = export_step::with_zip_extension(path);
+                    let plan = self.export_plan();
+                    let open_ready = plan
+                        .iter()
+                        .any(|i| i.crown.is_some())
+                        .then(|| (self.case.clone(), plan));
+                    self.export.start_multi_zip(
+                        path,
+                        open_ready,
+                        self.doc.path(),
+                        case_files,
+                        self.anatomy.tooth_library(),
+                    );
                 }
                 return;
             }
@@ -1317,7 +1362,7 @@ impl DentCraftApp {
                 return;
             }
             let plan = self.export_plan();
-            self.export.start(dir, &self.case.name, &plan);
+            self.export.start(dir, &self.case, &plan);
         }
     }
 
@@ -1460,9 +1505,12 @@ impl DentCraftApp {
     /// Opens a case file and re-imports its scans with their saved roles.
     fn open_case(&mut self, path: PathBuf) {
         match document::load(&path) {
-            Ok(case) => {
+            Ok((case, repairs)) => {
                 self.show_case(case);
                 self.doc = Document::at(path, &self.case);
+                if let Some(message) = CaseRepair::note(&repairs) {
+                    self.toasts.push(Toast { message });
+                }
             }
             Err(err) => self.fail(err.to_string()),
         }
@@ -2846,6 +2894,19 @@ impl DentCraftApp {
             .filter(|s| s.id == StepId::Connectors)
             .map(|_| self.connectors.card(&self.case));
         let needs_trace = self.margin.needs_trace();
+        let results = self
+            .session
+            .current()
+            .map_or_else(ToothResults::default, |s| {
+                tooth_results(
+                    &s.teeth,
+                    &self.case,
+                    &self.objects,
+                    &self.inner,
+                    &self.anatomy,
+                    &self.contacts,
+                )
+            });
         let margin_card = self.tooth.map(|t| self.margin.card(t));
         let can_auto_design = self.auto_design.is_none()
             && self.session.current().is_some_and(|s| {
@@ -2874,6 +2935,7 @@ impl DentCraftApp {
             tooth: self.tooth,
             margin: margin_card,
             needs_trace: &needs_trace,
+            results: &results,
             orient: Some(self.orient.card(self.case.design.jaw_frame.is_some())),
             axis: self.tooth.map(|t| {
                 let abutments = self.case.bridge_abutments(t).len();
@@ -3724,6 +3786,32 @@ fn resolve_unit_crown(
     )
 }
 
+/// Which of `teeth` have a current result in the Inner surface, Anatomy and Occlusion & contacts
+/// steps, for the done marks of the wizard's tooth chips. Each step's own staleness check decides:
+/// a result built before a change it depends on (margin, axis, material) is not current.
+pub(crate) fn tooth_results(
+    teeth: &[Fdi],
+    case: &Case,
+    objects: &[SceneObject],
+    inner: &InnerStep,
+    anatomy: &AnatomyStep,
+    contacts: &ContactsStep,
+) -> ToothResults {
+    let mut results = ToothResults::default();
+    for &tooth in teeth {
+        if inner.built(&case.design, &case.material, tooth).is_some() {
+            results.inner_surface.push(tooth);
+        }
+        if let Some(crown) = anatomy.crown(case, tooth) {
+            results.crown.push(tooth);
+            if contacts.settled(case, objects, tooth, &crown) {
+                results.contacts.push(tooth);
+            }
+        }
+    }
+    results
+}
+
 /// The `(step, error)` pairs of one tooth's step cards as `step on tooth: message` lines, each
 /// message once: the Anatomy card repeats the Inner surface error it is waiting on.
 fn new_step_errors<'a>(
@@ -3811,6 +3899,16 @@ fn object_row(ui: &mut egui::Ui, obj: &mut SceneObject, hovered: bool, p: &Palet
         .size(SIZE_SMALL)
         .color(p.text_dim),
     );
+    if let Some(dropped) = obj.loaded().map(|l| l.collapsed_dropped).filter(|&n| n > 0) {
+        ui.label(
+            RichText::new(tr!(
+                "scan-collapsed-dropped",
+                count = group_thousands(dropped)
+            ))
+            .size(SIZE_SMALL)
+            .color(p.text_dim),
+        );
+    }
     remove
 }
 
@@ -4127,6 +4225,7 @@ mod tests {
             state: ObjectState::Ready(Box::new(Loaded {
                 bvh: Bvh::build(&jaw),
                 render: Arc::new(MeshData::from_mesh(&jaw)),
+                collapsed_dropped: 0,
                 mesh: jaw,
             })),
         }];

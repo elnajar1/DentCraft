@@ -1156,6 +1156,7 @@ mod tests {
             state: ObjectState::Ready(Box::new(Loaded {
                 bvh: Bvh::build(&jaw),
                 render: Arc::new(MeshData::from_mesh(&jaw)),
+                collapsed_dropped: 0,
                 mesh: jaw.clone(),
             })),
         }];

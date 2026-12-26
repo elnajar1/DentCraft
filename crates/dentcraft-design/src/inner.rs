@@ -1881,4 +1881,23 @@ mod tests {
         // instead costs a bisection of about 15 queries.
         assert!(queries.get() <= points * 3, "{} queries", queries.get());
     }
+
+    #[test]
+    fn inner_surface_is_deterministic_across_repeated_runs() {
+        let die = crate::prepared_tooth(&crate::ToothParams {
+            segments: 96,
+            wall_steps: 12,
+            ..Default::default()
+        })
+        .unwrap();
+        let params = InnerSurfaceParams {
+            grid_step: 0.08,
+            ..Default::default()
+        };
+        let first = inner_surface(&die.mesh, &die.region, &die.margin, die.axis, &params).unwrap();
+        let second = inner_surface(&die.mesh, &die.region, &die.margin, die.axis, &params).unwrap();
+        assert_eq!(first.mesh.positions, second.mesh.positions);
+        assert_eq!(first.mesh.triangles, second.mesh.triangles);
+        assert_eq!(first.boundary, second.boundary);
+    }
 }
