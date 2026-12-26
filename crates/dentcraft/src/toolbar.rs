@@ -19,6 +19,7 @@ use crate::contacts_step::CONTACTS;
 use crate::inner_step::INNER;
 use crate::margin_step::MARGIN;
 use crate::orient_step::ORIENT;
+use crate::pontic_step::PONTIC_BASE;
 use crate::theme::{RADIUS_LG, RADIUS_MD, RADIUS_SM, SIZE_BODY, SIZE_HEADING, SIZE_SMALL};
 use crate::tools::MEASURE;
 use crate::widgets::{self, Icon, paint_icon};
@@ -100,6 +101,8 @@ pub enum Command {
     Inner,
     /// Open the Anatomy step, or leave its tool.
     Anatomy,
+    /// Open the Pontic base step, or leave its tool.
+    PonticBase,
     /// Open the Occlusion & contacts step, or leave its tool.
     Contacts,
     /// Open the Finish & export step.
@@ -421,6 +424,15 @@ impl ToolbarView<'_> {
                 ANATOMY,
                 "Place and shape the crown of the current tooth",
                 "The case has no Anatomy step",
+            ),
+            (
+                Command::PonticBase,
+                Icon::Anatomy,
+                "Pontic base",
+                StepId::PonticBase,
+                PONTIC_BASE,
+                "Shape the pontic where it meets the gingiva",
+                "No pontic in the case",
             ),
             (
                 Command::Contacts,
