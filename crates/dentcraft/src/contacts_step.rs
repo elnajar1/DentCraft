@@ -3,8 +3,9 @@
 //!
 //! The neighbours come from the tooth's own jaw scan: the triangles that belong to another tooth
 //! beside the crown — near the crown, away from the preparation, above the gum and model base
-//! under it, outside the margin polygon grown by [`MARGIN_GROW_MM`] and within a mesial (or
-//! distal) band of the crown ([`neighbours`]). A side with no such triangle reports "no
+//! under it, outside the margin polygon grown by [`dentcraft_design::NEIGHBOUR_MARGIN_GROW_MM`]
+//! and within a mesial (or distal) band of the crown ([`neighbours`]). A side with no such
+//! triangle reports "no
 //! neighbour" instead of failing. The antagonist is the opposing
 //! jaw's scan, when one is loaded. The contact targets are an undoable part of the tooth's design
 //! ([`ContactDesign`]); "Adapt" (run once automatically for each new crown from the Anatomy step)
@@ -24,7 +25,7 @@ use dentcraft_design::{
     AdaptParams, Crown, CrownParams as BuildParams, DesignError, InnerSurface, adapt_to_neighbours,
     signed_distance_map,
 };
-use dentcraft_mesh::{Aabb, Bvh, TriMesh};
+use dentcraft_mesh::{Bvh, TriMesh};
 use dentcraft_render::{DrawItem, MeshData, MeshId, colormap};
 use eframe::egui;
 use glam::DVec3;
@@ -84,34 +85,7 @@ pub struct ContactsCard {
 
 /// Name of the contacts tool.
 pub const CONTACTS: &str = "Contacts";
-/// Scan within this distance (mm) of the preparation is not a neighbour.
-pub const EXCLUDE_MM: f64 = 1.5;
-/// Scan farther than this (mm) outside the crown's bounds is ignored.
-pub const KEEP_MM: f64 = 6.0;
-/// The margin polygon, projected onto the occlusal plane, is grown by this much (mm) when
-/// excluding what belongs to the prepared tooth itself: its root or stump wall below the
-/// margin and the gum cuff under the crown, which all sit inside the crown's footprint.
-/// Tuned on the synthetic case `scratch/case/prep-neighbours.dentcraft`: 0.8 mm takes in a
-/// root that flares outward by 3° below the margin while staying clear of a neighbour tooth
-/// whose facing wall is 0.3 mm from the crown.
-pub const MARGIN_GROW_MM: f64 = 0.8;
-/// A neighbour triangle is at least this high, in mm along the tooth's insertion axis above
-/// the margin's lowest point minus this much: anything lower is deep gum or the model's base
-/// plate under the crown, not another tooth. The 1 mm slack keeps a neighbour whose own
-/// gumline dips slightly below the prepared tooth's margin.
-pub const BELOW_MARGIN_MM: f64 = 1.0;
-/// A neighbour stands beside the crown: along the mesial (or distal) direction it reaches
-/// from this far behind the crown's own extreme, in mm. The 1.5 mm slack covers the crown
-/// being slightly smaller than the space, and the 0.28 mm an adaptation moves it.
-pub const BEHIND_EXTREME_MM: f64 = 1.5;
-/// A neighbour reaches at most this far (mm) beyond the crown's mesial (or distal) extreme:
-/// a facing wall 0.3 mm away sits at +0.3, and 4 mm still takes in the neighbour's whole
-/// facing surface without reaching past it to the tooth after next.
-pub const BEYOND_EXTREME_MM: f64 = 4.0;
-/// A neighbour also has to sit within the crown's buccolingual extent: at most the crown's
-/// half-depth plus this slack (mm), so buccal or lingual walls of the scan that merely pass
-/// beside the crown are not mistaken for a proximal neighbour.
-pub const BESIDE_CROWN_MM: f64 = 1.0;
+pub use dentcraft_design::{antagonist_near, crop_neighbours as neighbours};
 /// Range of the distance colour map, in mm: penetration red, contact white, gap blue.
 pub const MAP_MIN_MM: f64 = -0.1;
 pub const MAP_MAX_MM: f64 = 0.3;
@@ -234,166 +208,6 @@ pub fn distance_color(d: f64) -> [f32; 4] {
         0.5 - 0.5 * (d / MAP_MAX_MM).min(1.0)
     };
     colormap::diverging(t as f32, 0.0, 1.0)
-}
-
-/// The triangles of `scan` whose centroids lie within `keep` mm of `bounds`, not within
-/// [`EXCLUDE_MM`] of `exclude`, sorted by `classify` into the mesial part (0), the distal
-/// part (1) or none. Zero-area triangles are dropped.
-/// Positions and triangles of one part of a cropped scan.
-type Part = (Vec<DVec3>, Vec<[u32; 3]>);
-
-fn crop(
-    scan: &TriMesh,
-    bounds: &Aabb,
-    keep: f64,
-    exclude: Option<(&TriMesh, &Bvh)>,
-    classify: impl Fn(DVec3) -> Option<usize>,
-) -> [Option<TriMesh>; 2] {
-    let (lo, hi) = (
-        bounds.min - DVec3::splat(keep),
-        bounds.max + DVec3::splat(keep),
-    );
-    let mut parts: [Part; 2] = Default::default();
-    let mut map = [vec![u32::MAX; scan.positions.len()], vec![]];
-    map[1] = map[0].clone();
-    for (i, tri) in scan.triangles.iter().enumerate() {
-        let [a, b, c] = tri.map(|v| scan.positions[v as usize]);
-        let centre = (a + b + c) / 3.0;
-        if centre.cmplt(lo).any()
-            || centre.cmpgt(hi).any()
-            || scan.triangle_cross(i).length_squared() < 1e-24
-        {
-            continue;
-        }
-        if let Some((mesh, bvh)) = exclude
-            && bvh
-                .closest_point(mesh, centre)
-                .is_some_and(|h| h.distance < EXCLUDE_MM)
-        {
-            continue;
-        }
-        if let Some(k) = classify(centre) {
-            let (positions, triangles) = &mut parts[k];
-            let tri = tri.map(|v| {
-                let slot = &mut map[k][v as usize];
-                if *slot == u32::MAX {
-                    *slot = positions.len() as u32;
-                    positions.push(scan.positions[v as usize]);
-                }
-                *slot
-            });
-            triangles.push(tri);
-        }
-    }
-    parts.map(|(positions, triangles)| {
-        (!triangles.is_empty()).then(|| TriMesh::new(positions, triangles))
-    })
-}
-
-/// Whether the 2-D point `q` lies inside `ring` or within `grow` of its boundary: inside the
-/// polygon grown by `grow`, which need not be convex. Fewer than three vertices exclude
-/// nothing.
-fn inside_grown(ring: &[(f64, f64)], q: (f64, f64), grow: f64) -> bool {
-    let n = ring.len();
-    if n < 3 {
-        return false;
-    }
-    let mut inside = false;
-    for i in 0..n {
-        let a = ring[i];
-        let b = ring[(i + 1) % n];
-        if (a.1 > q.1) != (b.1 > q.1) && q.0 < (b.0 - a.0) * (q.1 - a.1) / (b.1 - a.1) + a.0 {
-            inside = !inside;
-        }
-        let ab = (b.0 - a.0, b.1 - a.1);
-        let len2 = ab.0 * ab.0 + ab.1 * ab.1;
-        if len2 > 0.0 {
-            let t = (((q.0 - a.0) * ab.0 + (q.1 - a.1) * ab.1) / len2).clamp(0.0, 1.0);
-            let dx = a.0 + t * ab.0 - q.0;
-            let dy = a.1 + t * ab.1 - q.1;
-            if dx * dx + dy * dy <= grow * grow {
-                return true;
-            }
-        }
-    }
-    inside
-}
-
-/// The mesial and distal neighbours of a preparation in its jaw `scan`: the triangles that
-/// belong to another tooth beside the crown, never to the prepared tooth itself or the gum
-/// under it. A triangle qualifies when it is near the crown, away from the preparation
-/// (`region`, its triangles in `scan`), above deep gum and the model base ([`BELOW_MARGIN_MM`]
-/// below the margin's lowest point along the insertion `axis`), outside the `margin` polygon
-/// grown by [`MARGIN_GROW_MM`] in the occlusal plane, and within the crown's mesial (or
-/// distal) band: from [`BEHIND_EXTREME_MM`] behind to [`BEYOND_EXTREME_MM`] beyond the crown's
-/// extreme along `mesial`, and within the crown's half-depth plus [`BESIDE_CROWN_MM`]
-/// buccolingually. `crown` is the crown to adapt; a side with no such triangle is `None`.
-pub fn neighbours(
-    scan: &TriMesh,
-    region: &[u32],
-    margin: &[DVec3],
-    axis: DVec3,
-    mesial: DVec3,
-    crown: &TriMesh,
-) -> [Option<TriMesh>; 2] {
-    let (Some(axis), Some(bounds)) = (axis.try_normalize(), crown.bounds()) else {
-        return [None, None];
-    };
-    let mesial = mesial - axis * mesial.dot(axis);
-    let Some(mesial) = mesial.try_normalize() else {
-        return [None, None];
-    };
-    let lateral = axis.cross(mesial);
-    let flat = |p: DVec3| (p.dot(mesial), p.dot(lateral));
-    let ring: Vec<_> = margin.iter().map(|&p| flat(p)).collect();
-    let floor = margin
-        .iter()
-        .map(|p| p.dot(axis))
-        .fold(f64::NEG_INFINITY, f64::max)
-        - BELOW_MARGIN_MM;
-    let extent = |d: DVec3| {
-        crown
-            .positions
-            .iter()
-            .map(|p| p.dot(d))
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-                (lo.min(v), hi.max(v))
-            })
-    };
-    let (u_min, u_max) = extent(mesial);
-    let (v_min, v_max) = extent(lateral);
-    let (v_centre, v_half) = ((v_min + v_max) / 2.0, (v_max - v_min) / 2.0);
-    let band = |c: DVec3, extreme: f64, sign: f64| {
-        let d = (c.dot(mesial) - extreme) * sign;
-        (-BEHIND_EXTREME_MM..=BEYOND_EXTREME_MM).contains(&d)
-            && (c.dot(lateral) - v_centre).abs() <= v_half + BESIDE_CROWN_MM
-    };
-    let prep = TriMesh::new(
-        scan.positions.clone(),
-        region
-            .iter()
-            .filter_map(|&t| scan.triangles.get(t as usize).copied())
-            .collect(),
-    );
-    let bvh = Bvh::build(&prep);
-    let exclude = (!prep.triangles.is_empty()).then_some((&prep, &bvh));
-    crop(scan, &bounds, KEEP_MM, exclude, |c| {
-        if c.dot(axis) < floor || inside_grown(&ring, flat(c), MARGIN_GROW_MM) {
-            None
-        } else if band(c, u_max, 1.0) {
-            Some(0)
-        } else if band(c, u_min, -1.0) {
-            Some(1)
-        } else {
-            None
-        }
-    })
-}
-
-/// The part of the antagonist scan near the crown.
-pub fn antagonist_near(scan: &TriMesh, bounds: &Aabb) -> Option<TriMesh> {
-    let [near, _] = crop(scan, bounds, KEEP_MM, None, |_| Some(0));
-    near
 }
 
 /// What an adapted crown was made from.
@@ -1004,8 +818,10 @@ impl ContactsStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dentcraft_design::contacts::inside_grown;
     use dentcraft_design::synthetic::{ToothParams, crown_template, prepared_tooth, rounded_box};
     use dentcraft_design::{InnerSurfaceParams, auto_placement, build_crown, inner_surface};
+    use dentcraft_mesh::Aabb;
     use std::f64::consts::TAU;
 
     fn t(code: u8) -> Fdi {

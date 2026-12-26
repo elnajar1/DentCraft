@@ -708,6 +708,11 @@ impl AnatomyStep {
         self.library.label()
     }
 
+    /// Loaded user tooth library, if one was configured.
+    pub fn tooth_library(&self) -> Option<Arc<ToothLibrary>> {
+        self.library.library.clone()
+    }
+
     /// The loaded tooth library source, shared with the Pontic base step.
     pub(crate) fn library_source(&self) -> LibrarySource {
         self.library.clone()

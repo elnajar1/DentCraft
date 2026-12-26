@@ -108,8 +108,15 @@ pub enum StepAction {
     MapReference(crate::contacts_step::MapReference),
     /// Simplify the crowns before writing them (or not).
     SetSimplify(bool),
+    /// Rotate exported meshes so each unit's insertion axis aligns with +Z for CAM.
+    SetAxisZ(bool),
     /// Pick a folder and write every ready crown into it as STL.
     ExportStl,
+    /// Save the open case's ready restorations and JSON sidecars into one ZIP archive.
+    ExportZip,
+    /// Pick one or more ready `.dentcraft` case files (plus the open case if ready) and bundle
+    /// them into one ZIP archive.
+    ExportMultiZip,
     /// Open the last export's folder in the system's file browser.
     OpenExportFolder,
 }
@@ -1821,20 +1828,61 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
             {
                 action = Some(StepAction::SetSimplify(simplify));
             }
+            let mut axis_z = card.axis_z;
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Checkbox::new(&mut axis_z, "Align insertion axis to +Z (CAM)"),
+                )
+                .on_hover_text(
+                    "Rotate exported meshes so the insertion axis is +Z (0, 0, 1) for CAM",
+                )
+                .changed()
+            {
+                action = Some(StepAction::SetAxisZ(axis_z));
+            }
             let ready = card.rows.iter().any(|r| r.crown.is_some());
-            ui.horizontal(|ui| {
-                if small_button(ui, "Export STL\u{2026}", ready && !busy, true)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                if small_button(ui, "Export ZIP\u{2026}", ready && !busy, true)
+                    .on_hover_text("Save per-unit STLs and open JSON metadata into one ZIP archive")
+                    .on_disabled_hover_text("No crown is built yet")
+                    .clicked()
+                {
+                    action = Some(StepAction::ExportZip);
+                }
+                if small_button(ui, "Export STL\u{2026}", ready && !busy, false)
                     .on_hover_text("Choose a folder and write one STL per crown")
                     .on_disabled_hover_text("No crown is built yet")
                     .clicked()
                 {
                     action = Some(StepAction::ExportStl);
                 }
-                if let Some(text) = &card.busy {
-                    ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-                    ui.label(RichText::new(text).size(SIZE_SMALL).color(p.text_dim));
+                if small_button(ui, "Multi-case ZIP\u{2026}", !busy, false)
+                    .on_hover_text(
+                        "Bundle one or more ready .dentcraft cases into a single ZIP archive",
+                    )
+                    .clicked()
+                {
+                    action = Some(StepAction::ExportMultiZip);
                 }
             });
+            if let Some(text) = &card.busy {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                    ui.label(RichText::new(text).size(SIZE_SMALL).color(p.text_dim));
+                });
+            }
+            if let Some(error) = &card.error {
+                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+            }
+            for warning in &card.warnings {
+                ui.label(
+                    RichText::new(format!("Warning: {warning}"))
+                        .size(SIZE_SMALL)
+                        .color(p.danger),
+                );
+            }
             if let Some(summary) = &card.summary {
                 ui.label(RichText::new(summary).size(SIZE_SMALL).color(p.text));
                 if card.folder.is_some()

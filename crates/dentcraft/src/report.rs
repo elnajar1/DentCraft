@@ -484,7 +484,7 @@ mod tests {
         export.simplify = true;
         export.start(
             dir.clone(),
-            &case.name,
+            &case,
             &[PlanItem {
                 tooth,
                 kind: RestorationKind::Crown,
@@ -790,7 +790,7 @@ mod tests {
         let mut export = ExportStep::new(None);
         export.start(
             dir.clone(),
-            &case.name,
+            &case,
             &[
                 PlanItem {
                     tooth: t14,
