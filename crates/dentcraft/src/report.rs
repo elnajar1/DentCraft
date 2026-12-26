@@ -790,7 +790,7 @@ mod tests {
         let mut export = ExportStep::new(None);
         export.start(
             dir.clone(),
-            &case.name,
+            &case,
             &[
                 PlanItem {
                     tooth: t14,
