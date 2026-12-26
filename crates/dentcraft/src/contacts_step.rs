@@ -601,6 +601,22 @@ impl ContactsStep {
         self.adapted.get(&tooth).filter(|a| a.stamp == stamp)
     }
 
+    /// Whether the step is done with `tooth` for `base`, the tooth's contact targets and the loaded
+    /// scans: its crown was adapted, or adapting would fold it and the step kept `base` as is.
+    pub fn settled(
+        &self,
+        case: &Case,
+        objects: &[SceneObject],
+        tooth: Fdi,
+        base: &Arc<Crown>,
+    ) -> bool {
+        let Some(stamp) = Self::stamp(case, objects, tooth, base) else {
+            return false;
+        };
+        self.adapted.get(&tooth).is_some_and(|a| a.stamp == stamp)
+            || self.notes.get(&tooth).is_some_and(|(s, _)| *s == stamp)
+    }
+
     /// Asks for the current tooth's crown to be adapted again.
     pub fn request_adapt(&mut self) {
         self.adapt_requested = true;
@@ -1209,6 +1225,7 @@ mod tests {
         assert_eq!(card.error, None);
         assert_eq!(card.note.as_deref(), Some(FOLD_FALLBACK_NOTE));
         assert_eq!(card.map_available, Some(true));
+        assert!(step.settled(&case, &objects, t(36), &base), "kept as built");
 
         // Changing a contact target invalidates the stamp and clears the stale note.
         case.design
@@ -1219,5 +1236,9 @@ mod tests {
             .proximal_contact = -0.05;
         let updated = step.card(&case, &objects, t(36), Some(&base), None);
         assert_eq!(updated.note, None);
+        assert!(
+            !step.settled(&case, &objects, t(36), &base),
+            "targets changed"
+        );
     }
 }
