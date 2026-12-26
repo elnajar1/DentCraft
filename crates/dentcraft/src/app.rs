@@ -1,6 +1,6 @@
 //! The application shell: top bar, case setup screen, objects panel, workflow panel, viewport and status bar.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,8 +21,8 @@ use crate::axis_step::{self, AXIS, AxisStep};
 use crate::brand::{self, BrandAsset};
 use crate::browser::{self, SECTIONS_KEY, Section, Sections};
 use crate::case_setup::{
-    self, DESIGN_MODE_KEY, DesignMode, EXPERT_PINNED_KEY, LANGUAGE_KEY, RECENT_CASES_KEY,
-    RecentCases, RecentEntry, StoredSettings, THEME_KEY,
+    self, DESIGN_MODE_KEY, DesignMode, LANGUAGE_KEY, RECENT_CASES_KEY, RecentCases, RecentEntry,
+    StoredSettings, THEME_KEY,
 };
 use crate::chart::{self, ChartEdit};
 use crate::color_maps::{self, ColorMaps, HoverReadout, ToothInput};
@@ -214,6 +214,9 @@ pub struct DentCraftApp {
     workflow_error: Option<String>,
     /// Show the Expert navigation strip alongside the current step's parameters.
     expert_mode: bool,
+    /// Saved Guided / Expert preference to write on `save()`, kept separate from a transient
+    /// `--open expert-strip` startup flag until the user toggles the switch.
+    saved_mode: DesignMode,
     /// Keep the Expert strip visible when the pointer leaves the bottom edge.
     expert_pinned: bool,
     selection: Selection,
@@ -304,6 +307,8 @@ pub struct DentCraftApp {
     pending_margin_points: Vec<(Fdi, Vec<DVec3>)>,
     /// Active one-click "Design with defaults" pipeline for a single tooth (`GEd`).
     auto_design: Option<crate::auto_design::AutoDesign>,
+    /// Remaining teeth queued for multi-tooth automatic design in Guided mode.
+    auto_design_queue: VecDeque<Fdi>,
 }
 
 /// The logo shipped with the app, decoded to RGBA.
@@ -343,8 +348,8 @@ impl DentCraftApp {
 
         let initial_view = start.view.unwrap_or(ViewPreset::Occlusal);
         let case = Case::new(UNTITLED);
-        let expert_mode = start.expert_open || stored.mode.is_expert();
-        let expert_pinned = start.expert_open || stored.expert_pinned;
+        let (expert_mode, saved_mode) = case_setup::startup_mode(stored.mode, start.expert_open);
+        let expert_pinned = start.expert_open;
         let recovery_prompt = start
             .restore
             .as_deref()
@@ -357,6 +362,7 @@ impl DentCraftApp {
             session: Session::for_case(&case),
             workflow_error: None,
             expert_mode,
+            saved_mode,
             expert_pinned,
             selection: Selection::default(),
             doc: Document::untitled(&case),
@@ -413,6 +419,7 @@ impl DentCraftApp {
             pending_margin: start.margin,
             pending_margin_points: start.margin_points,
             auto_design: None,
+            auto_design_queue: VecDeque::new(),
             case,
             objects: Vec::new(),
             next_id: 1,
@@ -672,12 +679,30 @@ impl DentCraftApp {
         let (result, tooth) = match action {
             StepAction::Next | StepAction::Back => {
                 self.auto_design = None;
+                self.auto_design_queue.clear();
                 let forward = action == StepAction::Next;
+                if forward
+                    && let Some(step) = self.session.current()
+                    && let Some(why) = workflow_panel::guided_margin_blocker(
+                        !self.expert_mode,
+                        step.id,
+                        &self.case,
+                        self.tooth,
+                    )
+                {
+                    self.workflow_error = Some(workflow_panel::localized_blocker(why));
+                    return;
+                }
                 if let Some(t) = walks_teeth
                     .as_deref()
                     .and_then(|teeth| margin_step::neighbour_tooth(teeth, self.tooth, forward))
                 {
                     (Ok(()), Some(t))
+                } else if forward
+                    && !self.expert_mode
+                    && let Some(untraced) = next_untraced_margin_tooth(&self.case, &self.session)
+                {
+                    (Ok(()), Some(untraced))
                 } else if forward {
                     match self.session.current() {
                         Some(step)
@@ -700,14 +725,17 @@ impl DentCraftApp {
             }
             StepAction::Skip => {
                 self.auto_design = None;
+                self.auto_design_queue.clear();
                 (self.session.skip_working(), None)
             }
             StepAction::GoTo(index) => {
                 self.auto_design = None;
+                self.auto_design_queue.clear();
                 (self.session.go_to_working(index), None)
             }
             StepAction::Tooth(index, tooth) => {
                 self.auto_design = None;
+                self.auto_design_queue.clear();
                 let result = if index == self.session.current_index() {
                     Ok(())
                 } else {
@@ -741,6 +769,7 @@ impl DentCraftApp {
             }
             StepAction::CancelAutoDesign => {
                 self.auto_design = None;
+                self.auto_design_queue.clear();
                 return;
             }
             StepAction::AutoOrient => {
@@ -1042,38 +1071,29 @@ impl DentCraftApp {
         self.occlusal(tooth)
     }
 
-    /// Moves the session to `target` (advancing through prerequisites when ahead, or jumping back
-    /// when earlier) and enters it on `tooth`.
+    /// Moves the session to `target` (jumping directly in either direction when `target` is
+    /// already Done or Skipped, or advancing with `complete()` when `target` is still Pending)
+    /// and enters it on `tooth`.
     fn go_to_step(&mut self, target: StepId, tooth: Option<Fdi>) {
-        let Some(target_idx) = self.session.steps().iter().position(|s| s.id == target) else {
-            return;
-        };
-        if target_idx > self.session.current_index() {
-            while self.session.current().is_some_and(|s| s.id != target) {
-                if self.session.complete().is_err() {
-                    break;
-                }
-            }
-        } else if target_idx < self.session.current_index() {
-            let _ = self.session.go_to(target_idx);
-        }
-        self.session.advance_to_working_step();
+        navigate_session_to_step(&mut self.session, target);
         self.enter_step(tooth);
     }
 
-    /// Starts one-click "Design with defaults" for the current tooth (`GEd`).
+    /// Starts one-click automatic design: in Guided mode runs over every tooth of the Margin step
+    /// in order; in Expert mode runs on the active tooth.
     fn start_auto_design(&mut self) {
-        let Some(tooth) = self.tooth else { return };
-        let Some(unit) = self.case.unit(tooth) else {
+        let teeth = auto_design_teeth(&self.case, &self.session, self.tooth, !self.expert_mode);
+        let mut queue: VecDeque<Fdi> = teeth.into_iter().collect();
+        let Some(first) = queue.pop_front() else {
             return;
         };
-        if unit.kind == dentcraft_case::RestorationKind::Pontic {
-            return;
-        }
+        self.auto_design_queue = queue;
+        self.begin_auto_design_tooth(first);
+        self.tick_auto_design();
+    }
+
+    fn begin_auto_design_tooth(&mut self, tooth: Fdi) {
         let stored = self.case.design.teeth.get(&tooth);
-        if stored.is_none_or(|t| t.margin.is_none()) {
-            return;
-        }
         let has_axis = stored.is_some_and(|t| t.insertion_axis.is_some());
         let has_inner = self
             .inner
@@ -1083,7 +1103,6 @@ impl DentCraftApp {
         self.auto_design = Some(crate::auto_design::AutoDesign::start(
             tooth, has_axis, has_inner, has_crown,
         ));
-        self.tick_auto_design();
     }
 
     /// Advances an active "Design with defaults" run one frame.
@@ -1093,6 +1112,11 @@ impl DentCraftApp {
         };
         let tooth = run.tooth;
         let current_step = self.session.current().map(|s| s.id);
+        let has_anatomy_step = self
+            .session
+            .steps()
+            .iter()
+            .any(|s| s.id == StepId::Anatomy && s.teeth.contains(&tooth));
         let has_contacts_step = self
             .session
             .steps()
@@ -1172,6 +1196,7 @@ impl DentCraftApp {
             busy,
             ready,
             failed,
+            has_anatomy_step,
             has_contacts_step,
         });
         match decision {
@@ -1183,21 +1208,23 @@ impl DentCraftApp {
                 self.go_to_step(step, Some(tooth));
             }
             crate::auto_design::Decision::Finish => {
-                self.auto_design = None;
-                if !self.expert_mode {
-                    while self.session.current().is_some_and(|s| {
-                        workflow_panel::stage_for_step(s.id)
-                            != workflow_panel::GuidedStage::CheckAndExport
-                    }) {
-                        if self.session.complete_working().is_err() {
-                            break;
-                        }
-                    }
-                    self.enter_step(Some(tooth));
+                if let Some(next_tooth) = self.auto_design_queue.pop_front() {
+                    self.begin_auto_design_tooth(next_tooth);
+                    self.tick_auto_design();
+                } else {
+                    self.auto_design = None;
+                    handle_auto_design_finish(&mut self.session, !self.expert_mode);
+                    let landing_tooth = self
+                        .session
+                        .current()
+                        .and_then(|s| s.teeth.first().copied())
+                        .or(Some(tooth));
+                    self.enter_step(landing_tooth);
                 }
             }
             crate::auto_design::Decision::Abort => {
                 self.auto_design = None;
+                self.auto_design_queue.clear();
             }
         }
     }
@@ -1397,6 +1424,7 @@ impl DentCraftApp {
         self.export.reset();
         self.tooth = None;
         self.auto_design = None;
+        self.auto_design_queue.clear();
         self.case_setup = case.units.is_empty();
         self.case = case;
     }
@@ -2140,6 +2168,7 @@ impl DentCraftApp {
             }
             Command::ToggleExpert => {
                 self.expert_mode = !self.expert_mode;
+                self.saved_mode = self.design_mode();
                 if !self.expert_mode {
                     self.selection = Selection::default();
                 }
@@ -2939,17 +2968,21 @@ impl DentCraftApp {
                 )
             })
             && margin_card.as_ref().is_none_or(|c| c.waypoints.is_none())
-            && self.tooth.is_some_and(|t| {
-                self.case
-                    .unit(t)
-                    .is_some_and(|u| u.kind != dentcraft_case::RestorationKind::Pontic)
-                    && self
-                        .case
-                        .design
-                        .teeth
-                        .get(&t)
-                        .is_some_and(|d| d.margin.is_some())
-            });
+            && if !self.expert_mode {
+                workflow_panel::all_margin_teeth_ready(&self.case, &self.session)
+            } else {
+                self.tooth.is_some_and(|t| {
+                    self.case
+                        .unit(t)
+                        .is_some_and(|u| u.kind != dentcraft_case::RestorationKind::Pontic)
+                        && self
+                            .case
+                            .design
+                            .teeth
+                            .get(&t)
+                            .is_some_and(|d| d.margin.is_some())
+                })
+            };
         let auto_design_label = self.auto_design.as_ref().map(|r| r.label());
         let action = WorkflowView {
             session: &self.session,
@@ -3141,11 +3174,13 @@ impl DentCraftApp {
             }
         }
         let options = self.palette().render_options(self.theme);
-        let hidden_arch = self
-            .design_objects
-            .auto_hide
-            .then(|| design_objects::auto_hidden_arch(&self.viewport.camera))
-            .flatten();
+        let hidden_arch = hidden_arch_for_frame(
+            !self.expert_mode,
+            self.session.current().map(|s| s.id),
+            self.tooth,
+            self.design_objects.auto_hide,
+            &self.viewport.camera,
+        );
         for obj in &mut self.objects {
             obj.auto_hidden =
                 hidden_arch.is_some() && design_objects::role_arch(obj.role) == hidden_arch;
@@ -3798,6 +3833,126 @@ impl DentCraftApp {
     }
 }
 
+/// Moves `session` to `target`: when `target` is already Done or Skipped, jumps to its index
+/// directly in either direction so later steps are never falsely completed; when `target` is
+/// still Pending, advances forward with `complete()` until `target` is reached.
+pub(crate) fn navigate_session_to_step(session: &mut Session, target: StepId) {
+    let Some(target_idx) = session.steps().iter().position(|s| s.id == target) else {
+        return;
+    };
+    if session.current().is_some_and(|s| s.id == target) {
+        return;
+    }
+    match session.status(target_idx) {
+        dentcraft_workflow::StepStatus::Done | dentcraft_workflow::StepStatus::Skipped => {
+            if target_idx > session.current_index() {
+                let _ = session.complete();
+            }
+            let _ = session.go_to(target_idx);
+        }
+        dentcraft_workflow::StepStatus::Active => {}
+        dentcraft_workflow::StepStatus::Pending => {
+            if target_idx > session.current_index() {
+                while session.current().is_some_and(|s| s.id != target) {
+                    if session.complete().is_err() {
+                        break;
+                    }
+                }
+            } else {
+                let _ = session.go_to(target_idx);
+            }
+        }
+    }
+    session.advance_to_working_step();
+}
+
+/// Called when automatic design finishes its final tooth. In Guided mode, ensures the session
+/// lands on the Check and export stage (e.g. advancing a veneer or coping past Anatomy or Inner
+/// surface and skipping unimplemented steps to Finish & export).
+pub(crate) fn handle_auto_design_finish(session: &mut Session, guided: bool) {
+    if !guided {
+        return;
+    }
+    while session.current().is_some_and(|s| {
+        workflow_panel::stage_for_step(s.id) != workflow_panel::GuidedStage::CheckAndExport
+    }) {
+        if session.complete_working().is_err() {
+            break;
+        }
+    }
+}
+
+/// Teeth that one-click automatic design will run over: in Guided mode, every prepared tooth of
+/// the Margin step (only once all of them have a margin); in Expert mode, the active tooth.
+fn auto_design_teeth(
+    case: &Case,
+    session: &Session,
+    active_tooth: Option<Fdi>,
+    guided: bool,
+) -> Vec<Fdi> {
+    let has_margin = |tooth: &Fdi| {
+        case.unit(*tooth)
+            .is_some_and(|u| u.kind != dentcraft_case::RestorationKind::Pontic)
+            && case
+                .design
+                .teeth
+                .get(tooth)
+                .is_some_and(|d| d.margin.is_some())
+    };
+    if guided {
+        if !workflow_panel::all_margin_teeth_ready(case, session) {
+            return Vec::new();
+        }
+        session
+            .steps()
+            .iter()
+            .find(|s| s.id == StepId::Margin)
+            .map(|s| s.teeth.iter().copied().filter(has_margin).collect())
+            .unwrap_or_default()
+    } else {
+        active_tooth.into_iter().filter(has_margin).collect()
+    }
+}
+
+/// When on the Margin step, returns the first tooth of that step that still has no margin.
+fn next_untraced_margin_tooth(case: &Case, session: &Session) -> Option<Fdi> {
+    let step = session.current().filter(|s| s.id == StepId::Margin)?;
+    step.teeth
+        .iter()
+        .copied()
+        .find(|t| case.design.teeth.get(t).is_none_or(|d| d.margin.is_none()))
+}
+
+/// Which arch is auto-hidden for this frame (per-frame only; never modifies `obj.visible`).
+/// In Guided mode on Margin, Insertion axis or Inner surface, hides the arch opposite the active
+/// tooth regardless of camera angle so the opposing jaw never obscures the preparation.
+/// On all other steps (including Occlusion & contacts) and in Expert mode, uses the camera rule.
+fn hidden_arch_for_frame(
+    guided: bool,
+    step: Option<StepId>,
+    tooth: Option<Fdi>,
+    auto_hide: bool,
+    camera: &dentcraft_render::Camera,
+) -> Option<dentcraft_case::Arch> {
+    if guided
+        && step.is_some_and(|s| {
+            matches!(
+                s,
+                StepId::Margin | StepId::InsertionAxis | StepId::InnerSurface
+            )
+        })
+        && let Some(t) = tooth
+    {
+        return Some(match t.arch() {
+            dentcraft_case::Arch::Upper => dentcraft_case::Arch::Lower,
+            dentcraft_case::Arch::Lower => dentcraft_case::Arch::Upper,
+        });
+    }
+    auto_hide
+        .then(|| design_objects::auto_hidden_arch(camera))
+        .flatten()
+}
+
 /// Current crown or shaped pontic mesh for `tooth` (with contact adaptation when present),
 /// shared by export and connector cross-section checks.
 fn resolve_unit_crown(
@@ -4142,11 +4297,7 @@ impl eframe::App for DentCraftApp {
             storage.set_string(LANGUAGE_KEY, self.language.key().to_owned());
             storage.set_string(SECTIONS_KEY, self.sections.to_key());
             storage.set_string(RECENT_CASES_KEY, self.recent_cases.to_storage());
-            storage.set_string(DESIGN_MODE_KEY, self.design_mode().key().to_owned());
-            storage.set_string(
-                EXPERT_PINNED_KEY,
-                if self.expert_pinned { "true" } else { "false" }.to_owned(),
-            );
+            storage.set_string(DESIGN_MODE_KEY, self.saved_mode.key().to_owned());
         }
     }
 
@@ -4416,5 +4567,239 @@ mod tests {
                     .is_some_and(|a| a >= case.material.min_connector_area)
             );
         }
+    }
+
+    /// Drives one `AutoDesign` tooth through `navigate_session_to_step` and `AutoDesign::poll`,
+    /// returning the visited steps in order.
+    fn drive_auto_design_tooth(session: &mut Session, tooth: Fdi) -> Vec<StepId> {
+        let mut run = crate::auto_design::AutoDesign::start(tooth, false, false, false);
+        let has_anatomy_step = session
+            .steps()
+            .iter()
+            .any(|s| s.id == StepId::Anatomy && s.teeth.contains(&tooth));
+        let has_contacts_step = session
+            .steps()
+            .iter()
+            .any(|s| s.id == StepId::Occlusion && s.teeth.contains(&tooth));
+        let mut visited = Vec::new();
+        for _ in 0..32 {
+            let current_step = session.current().map(|s| s.id);
+            let decision = run.poll(crate::auto_design::Snapshot {
+                current_step,
+                busy: false,
+                ready: current_step == Some(run.stage.step()),
+                failed: false,
+                has_anatomy_step,
+                has_contacts_step,
+            });
+            match decision {
+                crate::auto_design::Decision::GoTo(step) => {
+                    navigate_session_to_step(session, step);
+                    visited.push(step);
+                }
+                crate::auto_design::Decision::Finish => return visited,
+                crate::auto_design::Decision::Wait => {}
+                crate::auto_design::Decision::Abort => panic!("unexpected abort"),
+            }
+        }
+        panic!("auto-design hung without finishing");
+    }
+
+    #[test]
+    fn go_to_step_re_running_auto_design_after_jumping_back_to_margin_lands_on_occlusion() {
+        use dentcraft_case::RestorationKind;
+        use dentcraft_workflow::StepStatus;
+
+        let mut case = Case::new("rerun");
+        let tooth = Fdi::new(36).unwrap();
+        case.set_unit(tooth, RestorationKind::Crown);
+        let mut session = Session::for_case(&case);
+        while session.current().unwrap().id != StepId::Margin {
+            session.complete_working().unwrap();
+        }
+        let margin_idx = session.current_index();
+        let finish_idx = session
+            .steps()
+            .iter()
+            .position(|s| s.id == StepId::Finish)
+            .unwrap();
+
+        // First automatic design run lands on Occlusion; Finish stays Pending.
+        let visited_first = drive_auto_design_tooth(&mut session, tooth);
+        handle_auto_design_finish(&mut session, true);
+        assert_eq!(
+            visited_first,
+            vec![
+                StepId::InsertionAxis,
+                StepId::InnerSurface,
+                StepId::Anatomy,
+                StepId::Occlusion
+            ]
+        );
+        assert_eq!(session.current().unwrap().id, StepId::Occlusion);
+        assert_eq!(session.status(finish_idx), StepStatus::Pending);
+
+        // Jump back to Margin directly, then run automatic design again.
+        session.go_to(margin_idx).unwrap();
+        assert_eq!(session.current().unwrap().id, StepId::Margin);
+        let visited_second = drive_auto_design_tooth(&mut session, tooth);
+        handle_auto_design_finish(&mut session, true);
+        assert_eq!(
+            visited_second,
+            vec![
+                StepId::InsertionAxis,
+                StepId::InnerSurface,
+                StepId::Anatomy,
+                StepId::Occlusion
+            ]
+        );
+        assert_eq!(session.current().unwrap().id, StepId::Occlusion);
+        assert_eq!(
+            session.status(finish_idx),
+            StepStatus::Pending,
+            "later steps must not be falsely completed"
+        );
+
+        // Even if Occlusion was already Done before jumping back to Margin, re-running keeps
+        // Margin..Anatomy Done and lands on Occlusion so Next proceeds to Finish.
+        session.complete_working().unwrap();
+        assert_eq!(session.current().unwrap().id, StepId::Finish);
+        session.go_to(margin_idx).unwrap();
+        let visited_third = drive_auto_design_tooth(&mut session, tooth);
+        handle_auto_design_finish(&mut session, true);
+        assert_eq!(
+            visited_third,
+            vec![
+                StepId::InsertionAxis,
+                StepId::InnerSurface,
+                StepId::Anatomy,
+                StepId::Occlusion
+            ]
+        );
+        assert_eq!(session.current().unwrap().id, StepId::Occlusion);
+        assert_eq!(session.status(margin_idx), StepStatus::Done);
+        assert_eq!(session.status(finish_idx), StepStatus::Pending);
+        session.complete_working().unwrap();
+        assert_eq!(session.current().unwrap().id, StepId::Finish);
+    }
+
+    #[test]
+    fn guided_multi_tooth_auto_design_runs_all_teeth_before_landing_on_check() {
+        use dentcraft_case::RestorationKind;
+        use dentcraft_workflow::StepStatus;
+
+        let t14 = Fdi::new(14).unwrap();
+        let t16 = Fdi::new(16).unwrap();
+        let mut case = Case::new("two-crowns");
+        case.set_unit(t14, RestorationKind::Crown);
+        case.set_unit(t16, RestorationKind::Crown);
+        let mut session = Session::for_case(&case);
+        while session.current().unwrap().id != StepId::Margin {
+            session.complete_working().unwrap();
+        }
+
+        // Only tooth 14 has a margin: Guided must not start auto-design yet, and Next must move
+        // to the untraced tooth 16 instead of completing Margin.
+        let ring = vec![DVec3::ZERO, DVec3::X, DVec3::Y];
+        case.design.teeth.entry(t14).or_default().margin = Some(ring.clone());
+        assert!(auto_design_teeth(&case, &session, Some(t14), true).is_empty());
+        assert_eq!(next_untraced_margin_tooth(&case, &session), Some(t16));
+
+        // Once tooth 16 also has a margin, Guided runs automatic design over both teeth in order
+        // before landing on Occlusion (Check) with Finish still Pending.
+        case.design.teeth.entry(t16).or_default().margin = Some(ring);
+        assert_eq!(next_untraced_margin_tooth(&case, &session), None);
+        let teeth = auto_design_teeth(&case, &session, Some(t14), true);
+        assert_eq!(teeth, vec![t16, t14]);
+
+        let mut designed = Vec::new();
+        for tooth in teeth {
+            let steps = drive_auto_design_tooth(&mut session, tooth);
+            assert_eq!(
+                steps,
+                vec![
+                    StepId::InsertionAxis,
+                    StepId::InnerSurface,
+                    StepId::Anatomy,
+                    StepId::Occlusion
+                ]
+            );
+            designed.push(tooth);
+        }
+        handle_auto_design_finish(&mut session, true);
+        assert_eq!(designed, vec![t16, t14]);
+        assert_eq!(session.current().unwrap().id, StepId::Occlusion);
+        let finish_idx = session
+            .steps()
+            .iter()
+            .position(|s| s.id == StepId::Finish)
+            .unwrap();
+        assert_eq!(session.status(finish_idx), StepStatus::Pending);
+    }
+
+    #[test]
+    fn guided_hides_opposite_arch_on_prep_steps_without_touching_visibility() {
+        use dentcraft_case::{Arch, RestorationKind};
+        use dentcraft_render::Camera;
+
+        let t16 = Fdi::new(16).unwrap();
+        let t46 = Fdi::new(46).unwrap();
+        let mut case = Case::new("upper-and-lower");
+        case.set_unit(t16, RestorationKind::Crown);
+        case.set_unit(t46, RestorationKind::Crown);
+
+        // Camera looking straight up/down with auto_hide disabled so the camera rule returns None.
+        let camera = Camera::default();
+        assert_eq!(
+            hidden_arch_for_frame(false, Some(StepId::Margin), Some(t46), false, &camera),
+            None
+        );
+
+        // In Guided mode on Margin, InsertionAxis, and InnerSurface, tooth 46 (lower) hides the
+        // upper arch regardless of camera angle or auto_hide setting.
+        for step in [StepId::Margin, StepId::InsertionAxis, StepId::InnerSurface] {
+            let hidden = hidden_arch_for_frame(true, Some(step), Some(t46), false, &camera);
+            assert_eq!(hidden, Some(Arch::Upper), "{step:?} on tooth 46");
+            let hidden_upper = hidden_arch_for_frame(true, Some(step), Some(t16), false, &camera);
+            assert_eq!(hidden_upper, Some(Arch::Lower), "{step:?} on tooth 16");
+        }
+
+        // Not on Occlusion & contacts (or Anatomy): falls back to the camera rule.
+        assert_eq!(
+            hidden_arch_for_frame(true, Some(StepId::Occlusion), Some(t46), false, &camera),
+            None
+        );
+
+        // Applying `hidden_arch` only updates the per-frame `auto_hidden` flag; user `visible`
+        // choices stay untouched.
+        let mut upper = SceneObject {
+            id: MeshId(1),
+            name: "upper".into(),
+            path: PathBuf::from("upper.stl"),
+            role: ScanRole::Upper,
+            color: objects::STONE,
+            visible: true,
+            opacity: 1.0,
+            auto_hidden: false,
+            state: ObjectState::Loading,
+        };
+        let mut lower = SceneObject {
+            id: MeshId(2),
+            name: "lower".into(),
+            path: PathBuf::from("lower.stl"),
+            role: ScanRole::Lower,
+            color: objects::STONE,
+            visible: true,
+            opacity: 1.0,
+            auto_hidden: false,
+            state: ObjectState::Loading,
+        };
+        let hidden = hidden_arch_for_frame(true, Some(StepId::Margin), Some(t46), false, &camera);
+        for obj in [&mut upper, &mut lower] {
+            obj.auto_hidden = hidden.is_some() && design_objects::role_arch(obj.role) == hidden;
+        }
+        assert!(upper.auto_hidden && upper.visible);
+        assert!(!lower.auto_hidden && lower.visible);
+        assert!(!upper.shown() && lower.shown());
     }
 }

@@ -282,11 +282,36 @@ contact-anatomy-step = Paso de anatomía
 export-stl = Exportar STL…
 export-open-folder = Abrir carpeta
 export-simplify = Simplificar (error máx. 0.002 mm)
+export-no-restorations = El caso no tiene restauraciones.
+export-status-written = Escrito
+export-status-failed = Error
+export-status-ready = Listo
+export-status-missing-crown = Falta la corona
+margin-hint = Haga clic en la parte superior de la preparación
+margin-manual-hint = Haga clic en 4–8 puntos a lo largo de la línea de terminación alrededor del diente. La línea sigue el borde entre ellos.
+margin-magnetic-hint = Haga clic a lo largo de la línea de terminación: cada segmento se ajusta a la arista más marcada. Mantenga Ctrl para suspender el ajuste.
+margin-drag-guide-hint = Arrastre un punto sobre la superficie. Haga clic en el escaneo para añadir un punto guía, o en la línea para añadir un control.
+margin-drag-hint = Arrastre un punto sobre la superficie. Haga clic en la línea para añadir un punto; Supr elimina uno.
+margin-length = Longitud
+margin-waypoints =
+    { $count ->
+        [one] { $count } punto de trazado
+       *[other] { $count } puntos de trazado
+    }
+margin-guides =
+    { $count ->
+        [one] { $count } punto guía
+       *[other] { $count } puntos guía
+    }
+margin-magnetic-snap = Ajuste magnético
 margin-shift-line = Desplazar línea
 margin-magnetic-trace = Trazado magnético
 margin-trace-hand = Trazar a mano
 margin-detect-again = Detectar de nuevo
 margin-clear = Borrar
+axis-needs-margin = Trace primero la línea de terminación
+inner-needs-axis = Defina primero el eje de inserción
+contact-no-crown = Este diente aún no tiene corona.
 
 ## Technical term tooltips (one plain sentence each)
 

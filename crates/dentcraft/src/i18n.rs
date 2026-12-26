@@ -71,12 +71,35 @@ type Bundle = FluentBundle<FluentResource>;
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 static BUNDLES: [OnceLock<Bundle>; 2] = [OnceLock::new(), OnceLock::new()];
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LANGUAGE: std::cell::Cell<Option<Language>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with a thread-local interface language override (safe under parallel tests).
+#[cfg(test)]
+pub fn with_language<R>(language: Language, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Language>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LANGUAGE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = TEST_LANGUAGE.with(|slot| slot.replace(Some(language)));
+    let _guard = Reset(prev);
+    f()
+}
+
 /// Sets the language the interface is drawn in from the next frame on.
 pub fn set_language(language: Language) {
     CURRENT.store(language as u8, Ordering::Relaxed);
 }
 
 pub fn language() -> Language {
+    #[cfg(test)]
+    if let Some(override_lang) = TEST_LANGUAGE.with(std::cell::Cell::get) {
+        return override_lang;
+    }
     match CURRENT.load(Ordering::Relaxed) {
         1 => Language::Spanish,
         _ => Language::English,

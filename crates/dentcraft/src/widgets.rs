@@ -85,11 +85,7 @@ pub fn filled_button(ui: &mut Ui, text: &str, enabled: bool, primary: bool) -> R
     let (rect, response) = ui.allocate_exact_size(size, sense);
     if ui.is_rect_visible(rect) {
         let (fill, ink, border) = if !enabled {
-            (
-                p.primary.gamma_multiply(0.45),
-                p.text_dim.gamma_multiply(0.55),
-                p.border,
-            )
+            (p.panel_header, p.text_dim.gamma_multiply(0.55), p.border)
         } else if response.is_pointer_button_down_on() {
             (p.primary, p.on_primary, p.accent)
         } else if response.hovered() {

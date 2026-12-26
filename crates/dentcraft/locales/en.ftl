@@ -295,11 +295,36 @@ contact-anatomy-step = Anatomy step
 export-stl = Export STL…
 export-open-folder = Open folder
 export-simplify = Simplify (max error 0.002 mm)
+export-no-restorations = The case has no restorations.
+export-status-written = Written
+export-status-failed = Failed
+export-status-ready = Ready
+export-status-missing-crown = Missing crown
+margin-hint = Click the top of the preparation
+margin-manual-hint = Click 4–8 points along the finish line around the tooth. The line follows the edge between them.
+margin-magnetic-hint = Click along the finish line: each segment snaps to the sharpest ridge. Hold Ctrl to suspend snapping.
+margin-drag-guide-hint = Drag a point along the surface. Click the scan to add a guide point, or click the line to add a handle.
+margin-drag-hint = Drag a point along the surface. Click the line to add a point; Delete removes one.
+margin-length = Length
+margin-waypoints =
+    { $count ->
+        [one] { $count } waypoint
+       *[other] { $count } waypoints
+    }
+margin-guides =
+    { $count ->
+        [one] { $count } guide point
+       *[other] { $count } guide points
+    }
+margin-magnetic-snap = Magnetic snap
 margin-shift-line = Shift line
 margin-magnetic-trace = Magnetic trace
 margin-trace-hand = Trace by hand
 margin-detect-again = Detect again
 margin-clear = Clear
+axis-needs-margin = Trace the margin first
+inner-needs-axis = Set the insertion axis first
+contact-no-crown = This tooth has no crown yet.
 
 ## Technical term tooltips (one plain sentence each)
 
