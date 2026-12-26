@@ -955,8 +955,8 @@ impl ContactsStep {
             };
             self.adapt_requested = false;
             self.auto.insert(tooth, base.clone());
-            let m = &f.case.material;
-            let params = BuildParams::new(m.min_occlusal_thickness, m.min_wall_thickness);
+            let (min_occlusal, min_wall) = crate::thickness_step::minimums(f.case, tooth);
+            let params = BuildParams::new(min_occlusal, min_wall);
             Some((stamp, surface, params))
         } else if self.shown.as_ref() != Some(&wanted) && self.failed.as_ref() != Some(&wanted) {
             None

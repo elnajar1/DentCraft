@@ -31,6 +31,7 @@ mod report;
 mod selection;
 mod step_parameters;
 mod theme;
+mod thickness_step;
 mod toolbar;
 mod tools;
 mod tooth_view;
