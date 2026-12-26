@@ -297,6 +297,37 @@ fn fold_limit_reports_the_remaining_distance() {
 }
 
 #[test]
+fn fold_limit_is_reported_when_thickness_binds_sooner() {
+    let (_, inner, mut crown, params) = scene();
+    let top = crown
+        .mesh
+        .positions
+        .iter()
+        .map(|p| p.z)
+        .fold(f64::NEG_INFINITY, f64::max);
+    // As on real crowns: the full move folds, and a smaller one is already too thin.
+    let antagonist = tooth(DVec3::new(2.0, 1.0, top - 2.5 + 4.0), 16);
+    let report = adapt_to_neighbours(
+        &mut crown,
+        &inner,
+        &params,
+        &AdaptParams {
+            influence_radius: 0.3,
+            ..Default::default()
+        },
+        None,
+        None,
+        Some(&antagonist),
+    )
+    .unwrap();
+    assert!(!report.thickness_ok);
+    assert_eq!(
+        report.fold_shortfall,
+        report.min_occlusal_distance.map(|d| -d)
+    );
+}
+
+#[test]
 fn no_scans_and_invalid_inputs_are_transactional() {
     let (_, inner, mut crown, params) = scene();
     let before = crown.mesh.positions.clone();

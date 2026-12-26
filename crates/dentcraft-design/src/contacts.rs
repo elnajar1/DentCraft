@@ -56,15 +56,16 @@ pub struct AdaptReport {
     /// still respects the crown builder's 1 µm thickness tolerance. Inspect the
     /// distances for residual contact error, including unreachable/max_move cases.
     pub thickness_ok: bool,
-    /// Largest distance (mm) still missing to a target because moving further
-    /// would fold the crown; None when no fold limit left a contact unmet.
+    /// Largest distance (mm) still missing to a target because the full move
+    /// would fold the crown; None when no fold limit left a contact unmet. A
+    /// thickness limit can apply as well, see `thickness_ok`.
     pub fold_shortfall: Option<f64>,
 }
 
 /// User-facing note for [`AdaptReport::fold_shortfall`].
 pub fn fold_shortfall_note(shortfall: f64) -> String {
     format!(
-        "Contacts adapted only partly: moving further would fold the crown. {shortfall:.3} mm \
+        "Contacts adapted only partly: the full move would fold the crown. {shortfall:.3} mm \
          remains to the target \u{2014} inspect the distance map and adjust the crown placement \
          or the target."
     )
@@ -308,7 +309,7 @@ struct Scan<'a> {
     bvh: Bvh,
     target: f64,
     grow: bool,
-    /// The last step toward the target was cut short by a fold.
+    /// A fold refused the full last step toward the target (thickness may bind sooner).
     fold_limited: bool,
     faces: Vec<Option<ScanFace>>,
     vertices: Vec<(DVec3, (f64, DVec3))>,
@@ -608,7 +609,7 @@ pub fn adapt_to_neighbours(
                     if valid_faces {
                         thickness_ok = false;
                     }
-                    scan.fold_limited = !valid_faces;
+                    scan.fold_limited |= !valid_faces;
                     hi = alpha;
                 }
                 alpha = (lo + hi) * 0.5;
