@@ -654,15 +654,20 @@ mod tests {
     /// and a zero-area sliver in the middle of the wall at the top. The sliver faces the inner
     /// side, so if it counted, the wall there would measure half its thickness.
     fn with_degenerates(mesh: &TriMesh) -> TriMesh {
+        with_degenerates_at(mesh, 0, DVec3::new(0.4 * 2.7, 0.0, 2.7))
+    }
+
+    /// `mesh` plus a zero-area (collinear) triangle on an edge of triangle `on`, a triangle that
+    /// repeats a vertex of it and a zero-area sliver around the point `wall`.
+    fn with_degenerates_at(mesh: &TriMesh, on: usize, wall: DVec3) -> TriMesh {
         let mut out = mesh.clone();
-        let [a, b, _] = out.triangles[0];
+        let [a, b, _] = out.triangles[on];
         let mid = out.positions.len() as u32;
         out.positions
             .push((out.positions[a as usize] + out.positions[b as usize]) / 2.0);
         out.triangles.push([a, b, mid]);
         out.triangles.push([a, a, b]);
         let n = out.positions.len() as u32;
-        let wall = DVec3::new(0.4 * 2.7, 0.0, 2.7);
         out.positions.extend([
             wall - DVec3::X * 0.05,
             wall + DVec3::X * 0.05,
@@ -781,6 +786,54 @@ mod tests {
         );
         assert!((thin - 0.3).abs() < 0.02, "thickness {thin}");
         assert!((0.7..0.82).contains(&full), "thickness {full}");
+    }
+
+    /// The margin line `compare` finds on `mesh`, as sorted points, after checking that it came
+    /// from the closed-crown search (`closed_seam`), which alone marks the inner triangles.
+    fn closed_margin_points(mesh: &TriMesh) -> Vec<[f64; 3]> {
+        let line = margin_line(&prepared(mesh)).unwrap();
+        assert!(line.inner.is_some(), "the margin came from an open rim");
+        let mut points: Vec<[f64; 3]> = line.points.iter().map(|p| p.to_array()).collect();
+        points.sort_by(|p, q| p.partial_cmp(q).unwrap());
+        points
+    }
+
+    #[test]
+    fn closed_crown_unwelded_input_gives_the_welded_report() {
+        let reference = closed_shell(0.08);
+        assert!(reference.is_closed());
+        let ours = stretched(&reference);
+        let (welded, _) = compare(&ours, &reference, None).unwrap();
+        let (loose, _) = compare(&unwelded(&ours), &unwelded(&reference), None).unwrap();
+        assert_eq!(stats(&loose), stats(&welded));
+        for mesh in [&ours, &reference] {
+            assert_eq!(
+                closed_margin_points(&unwelded(mesh)),
+                closed_margin_points(mesh)
+            );
+        }
+    }
+
+    #[test]
+    fn closed_crown_zero_area_triangles_in_the_wall_change_nothing() {
+        let reference = closed_shell(0.08);
+        // Degenerate triangles on and in the axial wall, 2.5 mm above the rim.
+        let (inner, outer) = axial_wall_pair();
+        let wall = (reference.positions[inner] + reference.positions[outer]) / 2.0;
+        let on = (0..reference.triangle_count())
+            .find(|&i| reference.triangles[i].contains(&(inner as u32)))
+            .unwrap();
+        let dirty = |mesh: &TriMesh| unwelded(&with_degenerates_at(mesh, on, wall));
+        let ours = stretched(&reference);
+        let (clean, _) = compare(&ours, &reference, None).unwrap();
+        let (loose, _) = compare(&dirty(&ours), &dirty(&reference), None).unwrap();
+        assert_eq!(stats(&loose), stats(&clean));
+        for mesh in [&ours, &reference] {
+            assert_eq!(
+                closed_margin_points(&dirty(mesh)),
+                closed_margin_points(mesh)
+            );
+        }
     }
 
     #[test]

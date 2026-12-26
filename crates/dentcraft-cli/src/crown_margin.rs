@@ -67,7 +67,11 @@ impl MarginLine {
     }
 }
 
-/// The margin line of `mesh` (welded, without zero-area triangles), or why there is none.
+/// The margin line of `mesh`, or why there is none.
+///
+/// `mesh` must be prepared: welded, without collapsed or zero-area triangles (as `compare`
+/// prepares its input). On a raw mesh every triangle edge looks like an open rim, and a
+/// zero-area triangle has no normal, so the closed-crown search would see a NaN.
 pub fn margin_line(mesh: &TriMesh) -> Result<MarginLine, &'static str> {
     let rim = open_rim(mesh);
     if !rim.is_empty() {
