@@ -63,10 +63,22 @@ pub trait Tool {
     fn picks_surface(&self) -> bool {
         true
     }
+    /// Whether a primary drag starting on a scan paints/edits the surface instead of orbiting.
+    fn drags_surface(&self) -> bool {
+        false
+    }
+    /// Updates active keyboard modifiers relevant to the tool (e.g. Shift to invert a brush).
+    fn set_modifiers(&mut self, _shift: bool) {}
     /// The pointer moved over the viewport (or left it: `None`).
     fn hover(&mut self, _pointer: Option<&Pointer>) {}
     /// A primary click that was not a drag.
     fn click(&mut self, _pointer: &Pointer) {}
+    /// A primary surface brush stroke started on a scan (when [`Self::drags_surface`] is true).
+    fn stroke_start(&mut self, _pointer: &Pointer) {}
+    /// The pointer moved during an active surface brush stroke.
+    fn stroke(&mut self, _pointer: &Pointer) {}
+    /// The active surface brush stroke ended.
+    fn stroke_end(&mut self, _pointer: &Pointer) {}
     /// World points the user can grab, in the order the drag methods number them.
     fn handles(&self) -> Vec<DVec3> {
         Vec::new()
@@ -112,17 +124,20 @@ pub trait Tool {
 pub struct Tools {
     active: Option<Box<dyn Tool>>,
     dragging: Option<usize>,
+    stroking: bool,
 }
 
 impl Tools {
     pub fn activate(&mut self, tool: Box<dyn Tool>) {
         self.active = Some(tool);
         self.dragging = None;
+        self.stroking = false;
     }
 
     pub fn deactivate(&mut self) {
         self.active = None;
         self.dragging = None;
+        self.stroking = false;
     }
 
     /// Name of the active tool.
@@ -135,8 +150,23 @@ impl Tools {
         self.dragging
     }
 
+    /// Whether a surface brush stroke is active.
+    pub fn stroking(&self) -> bool {
+        self.stroking
+    }
+
     pub fn picks_surface(&self) -> bool {
         self.active.as_ref().is_some_and(|t| t.picks_surface())
+    }
+
+    pub fn drags_surface(&self) -> bool {
+        self.active.as_ref().is_some_and(|t| t.drags_surface())
+    }
+
+    pub fn set_modifiers(&mut self, shift: bool) {
+        if let Some(t) = &mut self.active {
+            t.set_modifiers(shift);
+        }
     }
 
     pub fn handles(&self) -> Vec<DVec3> {
@@ -155,6 +185,30 @@ impl Tools {
     pub fn click(&mut self, pointer: &Pointer) {
         if let Some(t) = &mut self.active {
             t.click(pointer);
+        }
+    }
+
+    pub fn stroke_start(&mut self, pointer: &Pointer) {
+        if let Some(t) = &mut self.active {
+            self.stroking = true;
+            t.stroke_start(pointer);
+        }
+    }
+
+    pub fn stroke(&mut self, pointer: &Pointer) {
+        if let Some(t) = &mut self.active
+            && self.stroking
+        {
+            t.stroke(pointer);
+        }
+    }
+
+    pub fn stroke_end(&mut self, pointer: &Pointer) {
+        if let Some(t) = &mut self.active
+            && self.stroking
+        {
+            self.stroking = false;
+            t.stroke_end(pointer);
         }
     }
 
@@ -180,6 +234,7 @@ impl Tools {
     /// Escape: the tool drops its work in progress, or is deactivated when it has none.
     pub fn escape(&mut self) {
         self.dragging = None;
+        self.stroking = false;
         if let Some(t) = &mut self.active
             && !t.cancel()
         {

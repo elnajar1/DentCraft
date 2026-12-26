@@ -15,7 +15,9 @@ use crate::contacts_step::{
 };
 use crate::export_step::{ExportCard, format_bytes};
 use crate::i18n::tr;
-use crate::inner_step::InnerParam;
+use crate::inner_step::{
+    BRUSH_RADIUS_RANGE, BrushMode, GAP_ZONE_COLOR, InnerParam, NO_GAP_ZONE_COLOR,
+};
 use crate::theme::{Palette, RADIUS_SM, SIZE_SMALL};
 use crate::widgets::{self, Icon, paint_icon, small_button};
 
@@ -72,6 +74,16 @@ pub enum StepAction {
     ResetInner,
     /// Remove a single inner-surface parameter override of the current tooth.
     ResetInnerParam(InnerParam),
+    /// Enable or disable milling tool compensation on the current tooth (`G3b`).
+    SetToolCompensation(bool),
+    /// Show or hide the gap / no-gap zone colours on the die (`G3c`).
+    SetShowGapZones(bool),
+    /// Select the gap-zone paint brush mode (`Off`, `Gap`, `NoGap`) (`G3c`).
+    SetGapBrush(BrushMode),
+    /// Set the radius of the gap-zone paint brush in millimetres (`G3c`).
+    SetGapBrushRadius(f64),
+    /// Clear all brush-painted gap-zone strokes on the current tooth (`G3c`).
+    ClearGapZones,
     /// Turn the section view on or off.
     ToggleSection,
     /// Set an anatomy slider of the current tooth (shown units); `true` while it is dragged.
@@ -135,14 +147,24 @@ pub struct InnerCard {
     pub tooth: Fdi,
     pub has_margin: bool,
     pub has_axis: bool,
-    /// Parameter values in [`InnerParam::ALL`] order, in millimetres.
-    pub values: [f64; 4],
-    /// Material-clamped `[min, max]` ranges in [`InnerParam::ALL`] order, in millimetres.
-    pub ranges: [std::ops::RangeInclusive<f64>; 4],
+    /// Parameter values in [`InnerParam::ALL`] order (mm or degrees).
+    pub values: [f64; 8],
+    /// Material-clamped `[min, max]` ranges in [`InnerParam::ALL`] order.
+    pub ranges: [std::ops::RangeInclusive<f64>; 8],
     /// Whether each parameter differs from the material default.
-    pub param_overridden: [bool; 4],
-    /// The tooth overrides the material.
+    pub param_overridden: [bool; 8],
+    /// The tooth overrides the material (parameters or painted zones).
     pub overridden: bool,
+    /// Whether milling tool compensation is currently enabled (`tool_diameter > 0`).
+    pub tool_enabled: bool,
+    /// Show gap / no-gap zone colours on the die.
+    pub show_zones: bool,
+    /// Active gap-zone brush mode.
+    pub brush: BrushMode,
+    /// Gap-zone brush radius in millimetres.
+    pub brush_radius: f64,
+    /// Number of painted gap-zone dabs stored for this tooth.
+    pub painted_strokes: usize,
     pub section: bool,
     /// What the step is busy with.
     pub busy: Option<&'static str>,
@@ -968,49 +990,174 @@ fn inner_section(
                 }
                 return;
             }
-            for (idx, (param, &value)) in InnerParam::ALL.into_iter().zip(&card.values).enumerate()
+            let param_row =
+                |ui: &mut Ui,
+                 action: &mut Option<StepAction>,
+                 param: InnerParam,
+                 enabled: bool,
+                 range_override: Option<std::ops::RangeInclusive<f64>>| {
+                    let idx = param.index();
+                    let value = card.values[idx];
+                    let edited = card.param_overridden[idx];
+                    ui.horizontal(|ui| {
+                        let label = if edited {
+                            RichText::new(format!("\u{2022} {}", param.name()))
+                                .size(SIZE_SMALL)
+                                .color(p.accent)
+                                .strong()
+                        } else {
+                            RichText::new(param.name())
+                                .size(SIZE_SMALL)
+                                .color(p.text_dim)
+                        };
+                        ui.label(label);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if edited
+                                && small_button(ui, "\u{21ba}", true, false)
+                                    .on_hover_text(format!(
+                                        "Reset {} to material default",
+                                        param.name().to_lowercase()
+                                    ))
+                                    .clicked()
+                            {
+                                *action = Some(StepAction::ResetInnerParam(param));
+                            }
+                            let mut v = value;
+                            let step = 10f64.powi(-(param.decimals() as i32));
+                            let range = range_override.unwrap_or_else(|| card.ranges[idx].clone());
+                            let r = ui.add_enabled(
+                                enabled,
+                                egui::DragValue::new(&mut v)
+                                    .range(range)
+                                    .speed(step)
+                                    .fixed_decimals(param.decimals())
+                                    .suffix(param.unit()),
+                            );
+                            if r.changed() {
+                                *action = Some(StepAction::SetInner(param, v, r.dragged()));
+                            } else if r.drag_stopped() {
+                                *action = Some(StepAction::EndInnerDrag);
+                            }
+                        });
+                    });
+                };
+
+            // 1. Cement gap & seal parameters.
+            for param in InnerParam::GAP_PARAMS {
+                param_row(ui, &mut action, param, true, None);
+            }
+
+            // 2. Crown border (G3a): horizontal width (>= material minimum) + optional angled part.
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Crown border")
+                    .size(SIZE_SMALL)
+                    .strong()
+                    .color(p.text),
+            );
+            let angled_on = card.values[InnerParam::BorderAngledLength.index()] > 0.0;
+            param_row(ui, &mut action, InnerParam::BorderWidth, true, None);
+            param_row(ui, &mut action, InnerParam::BorderAngledLength, true, None);
+            param_row(ui, &mut action, InnerParam::BorderAngle, angled_on, None);
+
+            // 3. Mill tool compensation (G3b).
+            ui.add_space(4.0);
+            let mut comp_on = card.tool_enabled;
+            if ui
+                .checkbox(&mut comp_on, "Tool compensation")
+                .on_hover_text("Open inner concavities narrower than the milling bur diameter")
+                .changed()
             {
-                let edited = card.param_overridden[idx];
-                ui.horizontal(|ui| {
-                    let label = if edited {
-                        RichText::new(format!("• {}", param.name()))
-                            .size(SIZE_SMALL)
-                            .color(p.accent)
-                            .strong()
+                action = Some(StepAction::SetToolCompensation(comp_on));
+            }
+            if card.tool_enabled {
+                param_row(
+                    ui,
+                    &mut action,
+                    InnerParam::ToolDiameter,
+                    true,
+                    Some(0.2..=3.0),
+                );
+            }
+
+            // 4. Gap / no-gap zones on the die + brush (G3c).
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let mut show = card.show_zones;
+                if ui
+                    .checkbox(&mut show, "Gap zones")
+                    .on_hover_text("Colour the die by cement-gap and no-gap (seal) zones")
+                    .changed()
+                {
+                    action = Some(StepAction::SetShowGapZones(show));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    zone_swatch(ui, NO_GAP_ZONE_COLOR, "No gap", p);
+                    ui.add_space(4.0);
+                    zone_swatch(ui, GAP_ZONE_COLOR, "Gap", p);
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let paint_gap = card.brush == BrushMode::Gap;
+                let paint_no_gap = card.brush == BrushMode::NoGap;
+                if small_button(ui, "Paint gap", true, paint_gap)
+                    .on_hover_text("Brush to add cement gap (Shift inverts to no-gap)")
+                    .clicked()
+                {
+                    action = Some(StepAction::SetGapBrush(if paint_gap {
+                        BrushMode::Off
                     } else {
-                        RichText::new(param.name())
+                        BrushMode::Gap
+                    }));
+                }
+                if small_button(ui, "Paint no-gap", true, paint_no_gap)
+                    .on_hover_text("Brush to mark a no-gap seal area (Shift inverts to gap)")
+                    .clicked()
+                {
+                    action = Some(StepAction::SetGapBrush(if paint_no_gap {
+                        BrushMode::Off
+                    } else {
+                        BrushMode::NoGap
+                    }));
+                }
+                if small_button(ui, "Clear", card.painted_strokes > 0, false)
+                    .on_hover_text("Clear painted gap-zone strokes on this tooth")
+                    .clicked()
+                {
+                    action = Some(StepAction::ClearGapZones);
+                }
+            });
+            if card.brush != BrushMode::Off {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Brush radius")
                             .size(SIZE_SMALL)
-                            .color(p.text_dim)
-                    };
-                    ui.label(label);
+                            .color(p.text_dim),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if edited
-                            && small_button(ui, "\u{21ba}", true, false)
-                                .on_hover_text(format!(
-                                    "Reset {} to material default",
-                                    param.name().to_lowercase()
-                                ))
-                                .clicked()
+                        let mut r = card.brush_radius;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut r)
+                                    .range(BRUSH_RADIUS_RANGE)
+                                    .speed(0.05)
+                                    .fixed_decimals(2)
+                                    .suffix(" mm"),
+                            )
+                            .changed()
                         {
-                            action = Some(StepAction::ResetInnerParam(param));
-                        }
-                        let mut v = value;
-                        let step = 10f64.powi(-(param.decimals() as i32));
-                        let r = ui.add(
-                            egui::DragValue::new(&mut v)
-                                .range(card.ranges[idx].clone())
-                                .speed(step)
-                                .fixed_decimals(param.decimals())
-                                .suffix(" mm"),
-                        );
-                        if r.changed() {
-                            action = Some(StepAction::SetInner(param, v, r.dragged()));
-                        } else if r.drag_stopped() {
-                            action = Some(StepAction::EndInnerDrag);
+                            action = Some(StepAction::SetGapBrushRadius(r));
                         }
                     });
                 });
+                ui.label(
+                    RichText::new("Drag on the die to paint \u{b7} Shift inverts \u{b7} Esc exits")
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
             }
+
             if let Some(error) = &card.error {
                 ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
                 if let Some(index) = axis_step
@@ -1021,10 +1168,11 @@ fn inner_section(
                     action = Some(StepAction::Tooth(index, card.tooth));
                 }
             }
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if small_button(ui, "Reset to material", card.overridden, false)
-                    .on_hover_text("Use the material's cement gap and seal")
+                    .on_hover_text("Use the material's cement gap, border, bur and default zones")
                     .clicked()
                 {
                     action = Some(StepAction::ResetInner);
@@ -1461,6 +1609,15 @@ fn export_section(ui: &mut Ui, card: &ExportCard, p: &Palette) -> Option<StepAct
             }
         });
     action
+}
+
+/// A small colour swatch with a short label, for the gap / no-gap zone legend.
+fn zone_swatch(ui: &mut Ui, color: [f32; 4], label: &str, p: &Palette) {
+    let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let fill = egui::Color32::from_rgb(byte(color[0]), byte(color[1]), byte(color[2]));
+    ui.label(RichText::new(label).size(SIZE_SMALL).color(p.text_dim));
+    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(2), fill);
 }
 
 /// A gradient bar of the undercut colour map with its range.

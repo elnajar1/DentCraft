@@ -118,9 +118,19 @@ impl AnatomyDesign {
     }
 }
 
-/// Per-tooth overrides of the inner-surface parameters, in millimetres. `None` keeps the
-/// default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// One brush dab painting a gap or no-gap zone on the preparation surface, in scan coordinates
+/// (millimetres).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GapZoneStroke {
+    pub center: [f64; 3],
+    pub radius: f64,
+    /// `true` paints a cement-gap zone; `false` paints a no-gap (seal) zone.
+    pub with_gap: bool,
+}
+
+/// Per-tooth overrides of the inner-surface parameters, in millimetres (angles in degrees).
+/// `None` keeps the default.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InnerSurfaceOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cement_gap: Option<f64>,
@@ -132,6 +142,21 @@ pub struct InnerSurfaceOverrides {
     /// Width of the blend from the seal gap to the cement gap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_width: Option<f64>,
+    /// Horizontal crown border width override in millimetres (>= material minimum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_width: Option<f64>,
+    /// Length of the optional angled border bevel in millimetres (`0.0` = horizontal only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_angled_length: Option<f64>,
+    /// Elevation angle of the angled border bevel above horizontal, in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_angle_deg: Option<f64>,
+    /// Milling tool compensation diameter in millimetres (`Some(0.0)` disables compensation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_diameter: Option<f64>,
+    /// Brush-painted overrides of the gap / no-gap zones on the die, applied in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gap_zones: Vec<GapZoneStroke>,
 }
 
 impl InnerSurfaceOverrides {
@@ -212,5 +237,37 @@ mod tests {
                 ..AnatomyDesign::default()
             }
         );
+    }
+
+    #[test]
+    fn inner_surface_border_tool_and_gap_zones_round_trip_and_old_files_load() {
+        let old: ToothDesign =
+            serde_json::from_str(r#"{"inner_surface":{"cement_gap":0.06}}"#).unwrap();
+        assert_eq!(old.inner_surface.cement_gap, Some(0.06));
+        assert_eq!(old.inner_surface.border_width, None);
+        assert_eq!(old.inner_surface.border_angled_length, None);
+        assert_eq!(old.inner_surface.border_angle_deg, None);
+        assert_eq!(old.inner_surface.tool_diameter, None);
+        assert!(old.inner_surface.gap_zones.is_empty());
+
+        let tooth = ToothDesign {
+            inner_surface: InnerSurfaceOverrides {
+                border_width: Some(0.25),
+                border_angled_length: Some(0.2),
+                border_angle_deg: Some(45.0),
+                tool_diameter: Some(1.0),
+                gap_zones: vec![GapZoneStroke {
+                    center: [1.0, 2.0, 3.0],
+                    radius: 0.6,
+                    with_gap: false,
+                }],
+                ..InnerSurfaceOverrides::default()
+            },
+            ..ToothDesign::default()
+        };
+        let text = serde_json::to_string(&tooth).unwrap();
+        assert!(text.contains("border_width"), "{text}");
+        assert!(text.contains("gap_zones"), "{text}");
+        assert_eq!(serde_json::from_str::<ToothDesign>(&text).unwrap(), tooth);
     }
 }

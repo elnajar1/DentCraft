@@ -26,11 +26,14 @@ pub use contacts::{
 };
 pub use crown::contacts;
 pub use crown::{
-    Crown, CrownParams, CrownPlacement, CrownReport, auto_placement, build_crown,
-    original_size_placement,
+    Crown, CrownBorder, CrownBorderMesh, CrownParams, CrownPlacement, CrownReport, auto_placement,
+    build_crown, crown_border_mesh, original_size_placement,
 };
 pub use error::DesignError;
-pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
+pub use inner::{
+    GapZone, GapZoneEdit, GapZoneMap, InnerSurface, InnerSurfaceParams, classify_gap_zone,
+    gap_zone_map, inner_surface,
+};
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
 
 pub mod margin;

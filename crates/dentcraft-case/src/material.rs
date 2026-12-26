@@ -10,6 +10,10 @@ fn default_margin_seal_width_range() -> [f64; 2] {
     [0.0, 2.0]
 }
 
+fn default_min_border_width() -> f64 {
+    0.2
+}
+
 fn sanitize_bounds(raw: [f64; 2], floor: f64, ceiling: f64, fallback: (f64, f64)) -> (f64, f64) {
     let [lo, hi] = raw;
     if !lo.is_finite() || !hi.is_finite() {
@@ -41,6 +45,10 @@ pub struct Material {
     pub min_wall_thickness: f64,
     /// Minimum connector cross-section between bridge units.
     pub min_connector_area: f64,
+    /// Minimum (and default) horizontal crown border width in millimetres, so the margin is
+    /// never a knife edge.
+    #[serde(default = "default_min_border_width")]
+    pub min_border_width: f64,
     /// Milling bur compensation diameter in millimetres (`None` for printed/cast materials).
     #[serde(default)]
     pub tool_diameter: Option<f64>,
@@ -59,6 +67,7 @@ impl Material {
             min_occlusal_thickness: 0.7,
             min_wall_thickness: 0.5,
             min_connector_area: 9.0,
+            min_border_width: 0.2,
             tool_diameter: Some(1.2),
         }
     }
@@ -95,6 +104,7 @@ impl Material {
             min_occlusal_thickness: 1.5,
             min_wall_thickness: 1.0,
             min_connector_area: 16.0,
+            min_border_width: 0.3,
             tool_diameter: Some(1.2),
         }
     }
@@ -109,6 +119,7 @@ impl Material {
             min_occlusal_thickness: 0.9,
             min_wall_thickness: 0.8,
             min_connector_area: 12.0,
+            min_border_width: 0.2,
             tool_diameter: None,
         }
     }
@@ -123,6 +134,7 @@ impl Material {
             min_occlusal_thickness: 1.0,
             min_wall_thickness: 0.8,
             min_connector_area: 12.0,
+            min_border_width: 0.3,
             tool_diameter: Some(1.2),
         }
     }
@@ -137,6 +149,7 @@ impl Material {
             min_occlusal_thickness: 0.5,
             min_wall_thickness: 0.4,
             min_connector_area: 9.0,
+            min_border_width: 0.2,
             tool_diameter: None,
         }
     }
@@ -149,6 +162,26 @@ impl Material {
     /// Validated `(min, max)` margin seal width bounds clamped to `[0.0, 2.0]` mm.
     pub fn margin_seal_width_bounds(&self) -> (f64, f64) {
         sanitize_bounds(self.margin_seal_width_range, 0.0, 2.0, (0.0, 2.0))
+    }
+
+    /// Validated `(min, max)` horizontal crown border width bounds in millimetres.
+    /// The lower bound is the material's minimum border width; the upper bound never
+    /// exceeds the material's minimum wall or occlusal thickness.
+    pub fn border_width_bounds(&self) -> (f64, f64) {
+        let lo = if self.min_border_width.is_finite() {
+            self.min_border_width.clamp(0.05, 0.5)
+        } else {
+            default_min_border_width()
+        };
+        let wall_cap =
+            if self.min_wall_thickness.is_finite() && self.min_occlusal_thickness.is_finite() {
+                self.min_wall_thickness
+                    .min(self.min_occlusal_thickness)
+                    .clamp(lo, 1.0)
+            } else {
+                1.0_f64.max(lo)
+            };
+        (lo, wall_cap)
     }
 
     pub fn presets() -> Vec<Material> {
@@ -195,11 +228,23 @@ mod tests {
                 sw_lo,
                 sw_hi
             );
+            let (bw_lo, bw_hi) = mat.border_width_bounds();
+            assert!(
+                (bw_lo..=bw_hi).contains(&mat.min_border_width),
+                "{}: min_border_width {} outside {}..={}",
+                mat.name,
+                mat.min_border_width,
+                bw_lo,
+                bw_hi
+            );
         }
         assert!((Material::zirconia().cement_gap - 0.05).abs() < 1e-12);
         assert!((Material::printed_resin().cement_gap - 0.08).abs() < 1e-12);
         assert_eq!(Material::zirconia().tool_diameter, Some(1.2));
         assert_eq!(Material::printed_resin().tool_diameter, None);
+        assert!((Material::zirconia().min_border_width - 0.2).abs() < 1e-12);
+        assert!((Material::lithium_disilicate().min_border_width - 0.3).abs() < 1e-12);
+        assert!((Material::pmma().min_border_width - 0.3).abs() < 1e-12);
     }
 
     #[test]
@@ -215,6 +260,8 @@ mod tests {
         let mat: Material = serde_json::from_str(legacy).unwrap();
         assert_eq!(mat.cement_gap_bounds(), (0.0, 0.2));
         assert_eq!(mat.margin_seal_width_bounds(), (0.0, 2.0));
+        assert_eq!(mat.min_border_width, 0.2);
+        assert_eq!(mat.border_width_bounds(), (0.2, 0.5));
         assert_eq!(mat.tool_diameter, None);
     }
 

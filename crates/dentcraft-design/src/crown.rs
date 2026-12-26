@@ -29,14 +29,159 @@ pub struct CrownPlacement {
     pub scale: DVec3,
 }
 
+/// Crown margin border profile: a horizontal collar outward from the exact margin
+/// line (so the margin is never a knife edge) plus an optional angled bevel rising
+/// toward the outer anatomy. Lengths are in millimetres; `angle_deg` is degrees
+/// above horizontal (`0..=85`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrownBorder {
+    /// Horizontal outward width perpendicular to the insertion axis, in mm.
+    pub horizontal_width: f64,
+    /// Length of the optional angled bevel beyond the horizontal collar, in mm (`0.0` = none).
+    pub angled_length: f64,
+    /// Elevation angle of the angled bevel above horizontal, in degrees (`0..=85`).
+    pub angle_deg: f64,
+}
+
+impl Default for CrownBorder {
+    fn default() -> Self {
+        Self {
+            horizontal_width: 0.2,
+            angled_length: 0.0,
+            angle_deg: 0.0,
+        }
+    }
+}
+
+impl CrownBorder {
+    pub fn validate(&self) -> Result<(), DesignError> {
+        if !self.horizontal_width.is_finite()
+            || self.horizontal_width <= 0.0
+            || !self.angled_length.is_finite()
+            || self.angled_length < 0.0
+            || !self.angle_deg.is_finite()
+            || !(0.0..=85.0).contains(&self.angle_deg)
+        {
+            return Err(DesignError::InvalidParameter("crown border"));
+        }
+        Ok(())
+    }
+
+    /// Axial rise (along `+axis`) of the angled bevel, in mm.
+    pub fn axial_height(&self) -> f64 {
+        if self.angled_length <= 0.0 {
+            0.0
+        } else {
+            self.angled_length * self.angle_deg.to_radians().sin()
+        }
+    }
+
+    /// Total horizontal reach from the margin to the outer rim of the border, in mm.
+    pub fn total_horizontal_width(&self) -> f64 {
+        if self.angled_length <= 0.0 {
+            self.horizontal_width
+        } else {
+            self.horizontal_width + self.angled_length * self.angle_deg.to_radians().cos()
+        }
+    }
+}
+
+/// Preview / standalone mesh of a crown margin border attached to an [`InnerSurface`].
+#[derive(Clone, Debug)]
+pub struct CrownBorderMesh {
+    /// Outward-wound triangle strip covering the horizontal collar (and angled bevel if present).
+    pub mesh: TriMesh,
+    /// 3D rim at the outer edge of the horizontal collar (distance `horizontal_width` from margin).
+    pub horizontal_loop: Vec<DVec3>,
+    /// 3D rim at the outer edge of the full border (equals `horizontal_loop` when `angled_length == 0`).
+    pub outer_loop: Vec<DVec3>,
+}
+
+/// Build the crown border collar mesh (horizontal ledge + optional angled bevel) around
+/// `inner`'s exact margin boundary.
+pub fn crown_border_mesh(
+    inner: &InnerSurface,
+    border: &CrownBorder,
+) -> Result<CrownBorderMesh, DesignError> {
+    border.validate()?;
+    validate_surface(&inner.mesh, &inner.boundary)?;
+    let axis = unit_axis(inner.axis).map_err(|_| DesignError::InvalidCrownSurface)?;
+    let hint = if axis.x.abs() < 0.9 {
+        DVec3::X
+    } else {
+        DVec3::Y
+    };
+    let (px, py, pz) = frame(axis, hint)?;
+    let margin_center = centroid(&inner.mesh, &inner.boundary).unwrap();
+    let mut polar = Polar {
+        origin: margin_center,
+        x: px,
+        y: py,
+        z: pz,
+    };
+    let margin_angles = match polar.ordered(&inner.mesh, &inner.boundary) {
+        Ok(angles) => angles,
+        Err(DesignError::UnsupportedCrownOutline) => {
+            let shifted = star_origin(&inner.mesh, &inner.boundary, margin_center, px, py)
+                .ok_or(DesignError::UnsupportedCrownOutline)?;
+            polar.origin = shifted;
+            polar.ordered(&inner.mesh, &inner.boundary)?
+        }
+        Err(e) => return Err(e),
+    };
+    let margin: Vec<DVec3> = margin_angles
+        .iter()
+        .map(|v| inner.mesh.positions[v.1 as usize])
+        .collect();
+    let margin_local: AngleLoop = margin_angles
+        .iter()
+        .enumerate()
+        .map(|(i, &(a, _))| (a, i as u32))
+        .collect();
+    let (horiz, horiz_angles) = offset_margin(&margin, polar, border.horizontal_width)?;
+    let mut positions = margin;
+    let horiz_offset = positions.len() as u32;
+    positions.extend_from_slice(&horiz);
+    let mut mesh = TriMesh::new(positions, Vec::new());
+    stitch(&mut mesh, &margin_local, &horiz_angles, horiz_offset);
+    let outer_loop = if border.angled_length > 0.0 {
+        let total_h = border.total_horizontal_width();
+        let (mut angled, angled_angles) =
+            offset_margin(&mesh.positions[..horiz_offset as usize], polar, total_h)?;
+        let dz = border.axial_height();
+        for p in &mut angled {
+            *p += pz * dz;
+        }
+        let angled_offset = mesh.positions.len() as u32;
+        mesh.positions.extend_from_slice(&angled);
+        let horiz_shifted: AngleLoop = horiz_angles
+            .iter()
+            .map(|&(a, v)| (a, v + horiz_offset))
+            .collect();
+        stitch(&mut mesh, &horiz_shifted, &angled_angles, angled_offset);
+        angled
+    } else {
+        horiz.clone()
+    };
+    Ok(CrownBorderMesh {
+        mesh,
+        horizontal_loop: horiz,
+        outer_loop,
+    })
+}
+
 /// Material thicknesses in mm; all must be finite and positive. The cervical
 /// ledge must not exceed either full thickness.
 #[derive(Clone, Copy, Debug)]
 pub struct CrownParams {
-    /// Perpendicular, mitred margin offset, default 0.08 mm. Concave bends
-    /// smaller than the ledge are bridged; a sharper outline or insufficient
+    /// Perpendicular, mitred margin offset (horizontal border width), default 0.08 mm.
+    /// Concave bends smaller than the ledge are bridged; a sharper outline or insufficient
     /// true 3D clearance returns an error.
     pub margin_thickness: f64,
+    /// Length of the optional angled border bevel beyond the horizontal collar, in mm (`0.0` = none).
+    pub border_angled_length: f64,
+    /// Elevation angle of the angled border bevel above horizontal, in degrees (`0..=85`).
+    pub border_angle_deg: f64,
     pub min_occlusal: f64,
     pub min_wall: f64,
     /// 3D distance from the closest inner contact to the margin polyline over
@@ -56,6 +201,23 @@ impl CrownParams {
         }
     }
 
+    /// Crown margin border profile carried by these parameters.
+    pub fn border(&self) -> CrownBorder {
+        CrownBorder {
+            horizontal_width: self.margin_thickness,
+            angled_length: self.border_angled_length,
+            angle_deg: self.border_angle_deg,
+        }
+    }
+
+    /// Apply a [`CrownBorder`] (horizontal width + optional angled bevel) to these parameters.
+    pub fn with_border(mut self, border: CrownBorder) -> Self {
+        self.margin_thickness = border.horizontal_width;
+        self.border_angled_length = border.angled_length;
+        self.border_angle_deg = border.angle_deg;
+        self
+    }
+
     /// Required clearance at an inner contact, with an outer surface normal.
     /// Smoothly blends wall to occlusal for n·axis in [0, 0.5]; above 0.5 the
     /// occlusal minimum applies. `axis` and `normal` must be unit vectors.
@@ -68,8 +230,9 @@ impl CrownParams {
     ) -> f64 {
         let facing = smoothstep((normal.dot(axis) * 2.0).clamp(0.0, 1.0));
         let full = self.min_wall + (self.min_occlusal - self.min_wall) * facing;
-        let ramp =
-            smoothstep((polyline_distance(contact, margin) / self.thickness_ramp).clamp(0.0, 1.0));
+        let border_height = self.border().axial_height();
+        let dist = (polyline_distance(contact, margin) - border_height).max(0.0);
+        let ramp = smoothstep((dist / self.thickness_ramp).clamp(0.0, 1.0));
         self.margin_thickness + (full - self.margin_thickness) * ramp
     }
 }
@@ -80,6 +243,8 @@ impl Default for CrownParams {
     fn default() -> Self {
         Self {
             margin_thickness: 0.08,
+            border_angled_length: 0.0,
+            border_angle_deg: 0.0,
             min_occlusal: 1.0,
             min_wall: 0.6,
             thickness_ramp: 1.0,
@@ -89,10 +254,14 @@ impl Default for CrownParams {
 
 #[derive(Clone, Debug)]
 pub struct Crown {
-    /// Inner vertices/faces first, followed by outer vertices/faces, then the
-    /// cervical stitch faces. Exact input margin positions are retained.
+    /// Inner vertices/faces first, followed by outer vertices/faces, optional
+    /// horizontal border ring vertices (when an angled border is present), then
+    /// the cervical stitch faces. Exact input margin positions are retained.
     pub mesh: TriMesh,
     pub margin_vertices: Vec<u32>,
+    /// Indices of the intermediate horizontal border ring in `mesh.positions` when
+    /// `border_angled_length > 0.0`; empty for a purely horizontal border.
+    pub border_vertices: Vec<u32>,
     pub report: CrownReport,
 }
 
@@ -962,6 +1131,8 @@ pub fn build_crown(
     {
         return Err(DesignError::InvalidParameter("crown thicknesses"));
     }
+    let border = params.border();
+    border.validate()?;
     if !placement.origin.is_finite()
         || !placement.scale.is_finite()
         || placement.scale.min_element() <= 0.0
@@ -1011,7 +1182,19 @@ pub fn build_crown(
         .map(|p| p.dot(pz))
         .fold(f64::INFINITY, f64::min);
     let bvh = Bvh::build(&inner.mesh);
-    let (offset, offset_angles) = offset_margin(&margin, polar, params.margin_thickness)?;
+    let (horiz_loop, horiz_angles) = offset_margin(&margin, polar, border.horizontal_width)?;
+    let (offset, offset_angles, intermediate_border) = if border.angled_length > 0.0 {
+        let total_h = border.total_horizontal_width();
+        let (mut angled, angled_angles) = offset_margin(&margin, polar, total_h)?;
+        let dz = border.axial_height();
+        for p in &mut angled {
+            *p += pz * dz;
+        }
+        (angled, angled_angles, Some((horiz_loop, horiz_angles)))
+    } else {
+        (horiz_loop, horiz_angles, None)
+    };
+    let cut = offset.iter().map(|p| p.dot(pz)).fold(cut, f64::min);
     let center = centroid(template, cervical).unwrap();
     let mut outer = template.clone();
     for p in &mut outer.positions {
@@ -1199,7 +1382,21 @@ pub fn build_crown(
     let mut mesh = inner.mesh.clone();
     mesh.merge(&outer);
     let band_start = mesh.triangles.len();
-    stitch(&mut mesh, &margin_angles, &outer_angles, offset);
+    let border_vertices = if let Some((horiz_loop, horiz_angles)) = intermediate_border {
+        let horiz_offset = mesh.positions.len() as u32;
+        let count = horiz_loop.len() as u32;
+        mesh.positions.extend(horiz_loop);
+        stitch(&mut mesh, &margin_angles, &horiz_angles, horiz_offset);
+        let horiz_shifted: AngleLoop = horiz_angles
+            .iter()
+            .map(|&(a, v)| (a, v + horiz_offset))
+            .collect();
+        stitch(&mut mesh, &horiz_shifted, &outer_angles, offset);
+        (horiz_offset..horiz_offset + count).collect()
+    } else {
+        stitch(&mut mesh, &margin_angles, &outer_angles, offset);
+        Vec::new()
+    };
     // Interior incidences were certified above and never change. Certify only
     // the seam: every source boundary and band edge must cancel its reverse.
     let mut seam: HashSet<_> = inner_edges
@@ -1226,6 +1423,7 @@ pub fn build_crown(
     Ok(Crown {
         mesh,
         margin_vertices: inner.boundary.clone(),
+        border_vertices,
         report,
     })
 }
@@ -2692,5 +2890,255 @@ mod tests {
             crown.report.min_thickness
         );
         assert!(seconds < 2.0, "release crown build exceeded 2 s: {seconds}");
+    }
+
+    #[test]
+    fn crown_border_mesh_respects_horizontal_width_and_angled_bevel() {
+        let mut die = prepared_stump(&StumpParams::default()).unwrap();
+        let rot = DQuat::from_rotation_y(0.35) * DQuat::from_rotation_x(-0.22);
+        for p in &mut die.mesh.positions {
+            *p = rot * *p;
+        }
+        for p in &mut die.margin {
+            *p = rot * *p;
+        }
+        die.axis = rot * die.axis;
+        let inner = intaglio(&die, 0.08);
+        let origin = centroid(&inner.mesh, &inner.boundary).unwrap();
+        let horiz_margin: Vec<DVec3> = die
+            .margin
+            .iter()
+            .map(|&p| p - die.axis * (p - origin).dot(die.axis))
+            .collect();
+        let margin_z = origin.dot(die.axis);
+
+        // Purely horizontal border (0.20 mm and 0.30 mm).
+        for width in [0.2, 0.3] {
+            let border = CrownBorder {
+                horizontal_width: width,
+                angled_length: 0.0,
+                angle_deg: 0.0,
+            };
+            let bm = crown_border_mesh(&inner, &border).unwrap();
+            assert!(!bm.mesh.is_empty());
+            assert_eq!(bm.horizontal_loop, bm.outer_loop);
+            for i in 0..bm.horizontal_loop.len() {
+                let a = bm.horizontal_loop[i];
+                let b = bm.horizontal_loop[(i + 1) % bm.horizontal_loop.len()];
+                for p in [a, (a + b) * 0.5] {
+                    let flat = p - die.axis * (p - origin).dot(die.axis);
+                    let d = polyline_distance(flat, &horiz_margin);
+                    assert!(
+                        (d - width).abs() <= 0.005,
+                        "horizontal border width {d:.5} != {width:.3}"
+                    );
+                    assert!((p.dot(die.axis) - margin_z).abs() < 1e-9);
+                }
+            }
+        }
+
+        // Horizontal + angled border (0.25 mm horizontal + 0.30 mm at 45 deg).
+        let border = CrownBorder {
+            horizontal_width: 0.25,
+            angled_length: 0.30,
+            angle_deg: 45.0,
+        };
+        let bm = crown_border_mesh(&inner, &border).unwrap();
+        assert!(!bm.mesh.is_empty());
+        let expected_h = border.total_horizontal_width();
+        let expected_dz = border.axial_height();
+        for &p in &bm.horizontal_loop {
+            let flat = p - die.axis * (p - origin).dot(die.axis);
+            let d = polyline_distance(flat, &horiz_margin);
+            assert!((d - 0.25).abs() <= 0.005, "inner rim {d:.5}");
+            assert!((p.dot(die.axis) - margin_z).abs() < 1e-9);
+        }
+        for i in 0..bm.outer_loop.len() {
+            let a = bm.outer_loop[i];
+            let b = bm.outer_loop[(i + 1) % bm.outer_loop.len()];
+            for p in [a, (a + b) * 0.5] {
+                let flat = p - die.axis * (p - origin).dot(die.axis);
+                let d = polyline_distance(flat, &horiz_margin);
+                assert!(
+                    (d - expected_h).abs() <= 0.008,
+                    "angled outer rim horizontal {d:.5} != {expected_h:.5}"
+                );
+                assert!(
+                    ((p.dot(die.axis) - margin_z) - expected_dz).abs() < 1e-6,
+                    "angled outer rim height {} != {expected_dz}",
+                    p.dot(die.axis) - margin_z
+                );
+            }
+        }
+
+        // Invalid border parameters are rejected.
+        for bad in [
+            CrownBorder {
+                horizontal_width: 0.0,
+                angled_length: 0.0,
+                angle_deg: 0.0,
+            },
+            CrownBorder {
+                horizontal_width: -0.1,
+                angled_length: 0.0,
+                angle_deg: 0.0,
+            },
+            CrownBorder {
+                horizontal_width: 0.2,
+                angled_length: -0.1,
+                angle_deg: 45.0,
+            },
+            CrownBorder {
+                horizontal_width: 0.2,
+                angled_length: 0.2,
+                angle_deg: 90.0,
+            },
+            CrownBorder {
+                horizontal_width: f64::NAN,
+                angled_length: 0.0,
+                angle_deg: 0.0,
+            },
+        ] {
+            assert!(matches!(
+                crown_border_mesh(&inner, &bad),
+                Err(DesignError::InvalidParameter(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn build_crown_respects_horizontal_and_angled_border_and_adapts_contacts() {
+        let mut die = prepared_stump(&StumpParams::default()).unwrap();
+        let rot = DQuat::from_rotation_y(0.28) * DQuat::from_rotation_z(-0.19);
+        for p in &mut die.mesh.positions {
+            *p = rot * *p;
+        }
+        for p in &mut die.margin {
+            *p = rot * *p;
+        }
+        die.axis = rot * die.axis;
+        let inner = intaglio(&die, 0.08);
+        let (template, cervical) = crown_template(4.0, 5.5, 64, 18).unwrap();
+        let placement = auto_placement(&inner, &template, &cervical, die.axis, None);
+
+        // 1. Horizontal border with zirconia (0.20 mm) and lithium disilicate (0.30 mm) widths.
+        for (min_occ, min_wall, width) in [(0.7, 0.5, 0.2), (1.5, 1.0, 0.3)] {
+            let params = CrownParams::new(min_occ, min_wall).with_border(CrownBorder {
+                horizontal_width: width,
+                angled_length: 0.0,
+                angle_deg: 0.0,
+            });
+            let crown = build_crown(&inner, &template, &cervical, placement, &params).unwrap();
+            assert!(crown.border_vertices.is_empty());
+            verify(&crown, &inner, &die, &params);
+        }
+
+        // 2. Horizontal + angled border (0.25 mm horizontal + 0.25 mm at 45 deg).
+        // Scale z slightly above min_occlusal so contact adaptation has room to trim occlusally.
+        let border = CrownBorder {
+            horizontal_width: 0.25,
+            angled_length: 0.25,
+            angle_deg: 45.0,
+        };
+        let params = CrownParams::new(0.8, 0.5).with_border(border);
+        let mut tall_placement = placement;
+        tall_placement.scale.z *= 1.15;
+        let mut crown = build_crown(&inner, &template, &cervical, tall_placement, &params).unwrap();
+        assert!(crown.mesh.is_closed());
+        assert!(crown.mesh.is_consistently_oriented());
+        assert!(crown.mesh.signed_volume() > 0.0);
+        assert_eq!(crown.mesh.connected_components().len(), 1);
+        assert!(!crown.border_vertices.is_empty());
+
+        let origin = centroid(&inner.mesh, &inner.boundary).unwrap();
+        let margin_z = origin.dot(die.axis);
+        let horiz_margin: Vec<DVec3> = die
+            .margin
+            .iter()
+            .map(|&p| p - die.axis * (p - origin).dot(die.axis))
+            .collect();
+        for &v in &crown.border_vertices {
+            let p = crown.mesh.positions[v as usize];
+            let flat = p - die.axis * (p - origin).dot(die.axis);
+            let d = polyline_distance(flat, &horiz_margin);
+            assert!(
+                (d - border.horizontal_width).abs() <= 0.01,
+                "crown horizontal border rim {d:.5} != {}",
+                border.horizontal_width
+            );
+            assert!((p.dot(die.axis) - margin_z).abs() < 1e-6);
+        }
+
+        let offset = inner.mesh.positions.len();
+        let outer_end = crown.mesh.positions.len() - crown.border_vertices.len();
+        let outer_only = TriMesh::new(
+            crown.mesh.positions[offset..outer_end].to_vec(),
+            crown
+                .mesh
+                .triangles
+                .iter()
+                .filter(|t| {
+                    t.iter()
+                        .all(|&v| (v as usize) >= offset && (v as usize) < outer_end)
+                })
+                .map(|t| t.map(|v| v - offset as u32))
+                .collect(),
+        );
+        let outer_loop = outer_only.boundary_loops();
+        assert_eq!(outer_loop.len(), 1);
+        let expected_h = border.total_horizontal_width();
+        let expected_dz = border.axial_height();
+        for &v in &outer_loop[0] {
+            let p = outer_only.positions[v as usize];
+            let flat = p - die.axis * (p - origin).dot(die.axis);
+            let d = polyline_distance(flat, &horiz_margin);
+            assert!(
+                (d - expected_h).abs() <= 0.01,
+                "crown angled outer rim {d:.5} != {expected_h:.5}"
+            );
+            assert!(((p.dot(die.axis) - margin_z) - expected_dz).abs() < 1e-6);
+        }
+
+        // 3. Contact adaptation preserves the angled border ring bit-for-bit.
+        let border_before: Vec<DVec3> = crown
+            .border_vertices
+            .iter()
+            .map(|&v| crown.mesh.positions[v as usize])
+            .collect();
+        let top = crown
+            .mesh
+            .positions
+            .iter()
+            .map(|p| p.dot(die.axis))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let x = die.axis.any_orthonormal_vector();
+        let y = die.axis.cross(x);
+        let ant_center = origin + die.axis * (top - margin_z - 0.15);
+        let antagonist = TriMesh::new(
+            vec![
+                ant_center - x * 10.0 - y * 10.0,
+                ant_center - x * 10.0 + y * 10.0,
+                ant_center + x * 10.0 + y * 10.0,
+                ant_center + x * 10.0 - y * 10.0,
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let report = contacts::adapt_to_neighbours(
+            &mut crown,
+            &inner,
+            &params,
+            &contacts::AdaptParams::default(),
+            None,
+            None,
+            Some(&antagonist),
+        )
+        .unwrap();
+        assert!(report.min_occlusal_distance.unwrap() >= -0.002);
+        let border_after: Vec<DVec3> = crown
+            .border_vertices
+            .iter()
+            .map(|&v| crown.mesh.positions[v as usize])
+            .collect();
+        assert_eq!(border_before, border_after);
     }
 }

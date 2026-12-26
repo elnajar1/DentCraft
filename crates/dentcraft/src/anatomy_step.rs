@@ -18,15 +18,15 @@ use dentcraft_case::{
     ToothType,
 };
 use dentcraft_design::{
-    Crown, CrownParams as BuildParams, CrownPlacement, CrownReport, DesignError, InnerSurface,
-    auto_placement, build_crown,
+    Crown, CrownBorder, CrownParams as BuildParams, CrownPlacement, CrownReport, DesignError,
+    InnerSurface, auto_placement, build_crown,
 };
 use dentcraft_render::{DrawItem, MeshData, MeshId};
 use eframe::egui;
 use glam::DVec3;
 
 use crate::history::{EditGroup, History};
-use crate::inner_step::describe;
+use crate::inner_step::{describe, resolve_border};
 use crate::theme::Palette;
 use crate::tools::{Tool, rgb};
 use crate::workflow_panel::AnatomyCard;
@@ -278,6 +278,7 @@ struct Key {
     forward: Option<DVec3>,
     min_occlusal: f64,
     min_wall: f64,
+    border: CrownBorder,
 }
 
 impl PartialEq for Key {
@@ -288,6 +289,7 @@ impl PartialEq for Key {
             && self.forward == o.forward
             && self.min_occlusal == o.min_occlusal
             && self.min_wall == o.min_wall
+            && self.border == o.border
     }
 }
 
@@ -393,7 +395,7 @@ fn fit(
     let z = placement.occlusal.normalize_or_zero();
     let mesial = ((placement.mesial - z * placement.mesial.dot(z)) * template_sign(key.tooth))
         .normalize_or_zero();
-    let params = BuildParams::new(key.min_occlusal, key.min_wall);
+    let params = BuildParams::new(key.min_occlusal, key.min_wall).with_border(key.border);
     let mut built = build_crown(
         inner,
         &template.mesh,
@@ -743,17 +745,18 @@ impl AnatomyStep {
         }
         let design = &f.case.design;
         let material = &f.case.material;
-        let wanted = f.tooth.zip(f.surface).map(|(tooth, surface)| Key {
-            tooth,
-            surface,
-            anatomy: design
-                .teeth
-                .get(&tooth)
-                .map(|t| t.anatomy)
-                .unwrap_or_default(),
-            forward: design.jaw_frame.map(|j| DVec3::from_array(j.forward)),
-            min_occlusal: material.min_occlusal_thickness,
-            min_wall: material.min_wall_thickness,
+        let wanted = f.tooth.zip(f.surface).map(|(tooth, surface)| {
+            let stored = design.teeth.get(&tooth);
+            let overrides = stored.map(|t| t.inner_surface.clone()).unwrap_or_default();
+            Key {
+                tooth,
+                surface,
+                anatomy: stored.map(|t| t.anatomy).unwrap_or_default(),
+                forward: design.jaw_frame.map(|j| DVec3::from_array(j.forward)),
+                min_occlusal: material.min_occlusal_thickness,
+                min_wall: material.min_wall_thickness,
+                border: resolve_border(material, &overrides),
+            }
         });
         if wanted.as_ref().map(|k| k.tooth) != self.shown.as_ref().map(|k| k.tooth) {
             // Another tooth (or no surface): drop the other crown now.
@@ -810,6 +813,7 @@ mod tests {
         let crown = Arc::new(Crown {
             mesh: dentcraft_mesh::TriMesh::default(),
             margin_vertices: vec![],
+            border_vertices: vec![],
             report: CrownReport {
                 min_thickness: 0.5,
                 thickened_area: 0.0,

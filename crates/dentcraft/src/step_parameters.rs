@@ -75,7 +75,12 @@ pub fn apply(
         let target = case.design.teeth.entry(tooth).or_default();
         let previous = target.clone();
         match step {
-            StepId::InnerSurface => target.inner_surface = source.inner_surface,
+            StepId::InnerSurface => {
+                // Keep each tooth's own painted gap-zone strokes (world coordinates on that die).
+                let gap_zones = std::mem::take(&mut target.inner_surface.gap_zones);
+                target.inner_surface = source.inner_surface.clone();
+                target.inner_surface.gap_zones = gap_zones;
+            }
             StepId::Anatomy => {
                 let rotation = target.anatomy.rotation_deg;
                 let offset = target.anatomy.offset;

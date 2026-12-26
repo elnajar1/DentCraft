@@ -782,6 +782,36 @@ impl DentCraftApp {
                 }
                 return;
             }
+            StepAction::SetToolCompensation(enabled) => {
+                if let Some(tooth) = self.tooth {
+                    inner_step::set_tool_compensation(
+                        &mut self.case.design,
+                        &mut self.history,
+                        &self.case.material,
+                        tooth,
+                        enabled,
+                    );
+                }
+                return;
+            }
+            StepAction::SetShowGapZones(on) => {
+                self.inner.set_show_zones(on);
+                return;
+            }
+            StepAction::SetGapBrush(mode) => {
+                self.inner.set_brush_mode(mode);
+                return;
+            }
+            StepAction::SetGapBrushRadius(radius) => {
+                self.inner.set_brush_radius(radius);
+                return;
+            }
+            StepAction::ClearGapZones => {
+                if let Some(tooth) = self.tooth {
+                    inner_step::clear_gap_zones(&mut self.case.design, &mut self.history, tooth);
+                }
+                return;
+            }
             StepAction::SetAnatomy(param, value, dragging) => {
                 if let Some(tooth) = self.tooth {
                     self.anatomy.set_param(
@@ -2836,7 +2866,8 @@ impl DentCraftApp {
             })
             .and(self.tooth);
         self.inner.update(inner_step::StepFrame {
-            design: &self.case.design,
+            design: &mut self.case.design,
+            history: &mut self.history,
             material: &self.case.material,
             objects: &self.objects,
             margin: &mut self.margin,

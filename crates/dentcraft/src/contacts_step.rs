@@ -30,7 +30,7 @@ use eframe::egui;
 use glam::DVec3;
 
 use crate::history::{EditGroup, History};
-use crate::inner_step::{Prep, describe};
+use crate::inner_step::{Prep, describe, resolve_border};
 use crate::objects::SceneObject;
 use crate::theme::Palette;
 use crate::tools::{Tool, rgb};
@@ -935,7 +935,15 @@ impl ContactsStep {
             self.adapt_requested = false;
             self.auto.insert(tooth, base.clone());
             let m = &f.case.material;
-            let params = BuildParams::new(m.min_occlusal_thickness, m.min_wall_thickness);
+            let overrides = f
+                .case
+                .design
+                .teeth
+                .get(&tooth)
+                .map(|t| t.inner_surface.clone())
+                .unwrap_or_default();
+            let params = BuildParams::new(m.min_occlusal_thickness, m.min_wall_thickness)
+                .with_border(resolve_border(m, &overrides));
             Some((stamp, surface, params))
         } else if self.shown.as_ref() != Some(&wanted) && self.failed.as_ref() != Some(&wanted) {
             None
@@ -1277,6 +1285,7 @@ mod tests {
         let base = Arc::new(Crown {
             mesh: TriMesh::new(vec![], vec![]),
             margin_vertices: vec![],
+            border_vertices: vec![],
             report: dentcraft_design::CrownReport {
                 min_thickness: 0.5,
                 thickened_area: 0.0,

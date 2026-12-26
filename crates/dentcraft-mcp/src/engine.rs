@@ -12,10 +12,10 @@ use dentcraft_case::{
     Scan, ScanRole, ToothType, Unit,
 };
 use dentcraft_design::{
-    AdaptParams, Crown, CrownParams as BuildParams, CrownPlacement, DesignError, InnerSurface,
-    InnerSurfaceParams, Margin, adapt_to_neighbours, auto_placement, average_normal,
-    best_insertion_axis_with_margin, build_crown, inner_surface, jaw_frame, occlusal_direction,
-    original_size_placement,
+    AdaptParams, Crown, CrownBorder, CrownParams as BuildParams, CrownPlacement, DesignError,
+    GapZoneEdit, InnerSurface, InnerSurfaceParams, Margin, adapt_to_neighbours, auto_placement,
+    average_normal, best_insertion_axis_with_margin, build_crown, inner_surface, jaw_frame,
+    occlusal_direction, original_size_placement,
 };
 use dentcraft_io::{load_mesh, save_mesh};
 use dentcraft_mesh::{Aabb, TriMesh};
@@ -340,6 +340,13 @@ impl Engine {
                 (lo, hi, "mm")
             }
             "transition_width" => (0.0, 2.0, "mm"),
+            "border_width" => {
+                let (lo, hi) = material.border_width_bounds();
+                (lo, hi, "mm")
+            }
+            "border_angled_length" => (0.0, 1.0, "mm"),
+            "border_angle_deg" => (0.0, 75.0, "deg"),
+            "tool_diameter" => (0.0, 3.0, "mm"),
             "min_occlusal_thickness" => (material.min_occlusal_thickness, 3.0, "mm"),
             "min_wall_thickness" => (material.min_wall_thickness, 3.0, "mm"),
             "margin_thickness" => {
@@ -391,6 +398,27 @@ impl Engine {
             }
             "transition_width" => {
                 tooth_design.inner_surface.transition_width = Some(applied);
+                designed.inner_surface = None;
+                designed.crown = None;
+                designed.adapt_report = None;
+            }
+            "border_width" => {
+                tooth_design.inner_surface.border_width = Some(applied);
+                designed.crown = None;
+                designed.adapt_report = None;
+            }
+            "border_angled_length" => {
+                tooth_design.inner_surface.border_angled_length = Some(applied);
+                designed.crown = None;
+                designed.adapt_report = None;
+            }
+            "border_angle_deg" => {
+                tooth_design.inner_surface.border_angle_deg = Some(applied);
+                designed.crown = None;
+                designed.adapt_report = None;
+            }
+            "tool_diameter" => {
+                tooth_design.inner_surface.tool_diameter = Some(applied);
                 designed.inner_surface = None;
                 designed.crown = None;
                 designed.adapt_report = None;
@@ -603,7 +631,7 @@ impl Engine {
             .design
             .teeth
             .get(&tooth)
-            .map(|t| t.inner_surface)
+            .map(|t| t.inner_surface.clone())
             .unwrap_or_default();
         let mut inner_params = resolve_inner_params(&state.case.material, &overrides);
         if let Some(step) = args.grid_step_mm {
@@ -632,7 +660,7 @@ impl Engine {
             .get(&tooth)
             .map(|t| t.thickness)
             .unwrap_or_default();
-        let crown_params = resolve_crown_params(&state.case.material, &thickness);
+        let crown_params = resolve_crown_params(&state.case.material, &overrides, &thickness);
 
         let (mut built, template_source) = build_tooth_crown(
             tooth,
@@ -1228,11 +1256,27 @@ fn resolve_inner_params(
         seal_gap: overrides.seal_gap.unwrap_or(base.seal_gap),
         margin_seal_width: overrides.seal_width.unwrap_or(material.margin_seal_width),
         transition_width: overrides.transition_width.unwrap_or(base.transition_width),
+        tool_diameter: overrides
+            .tool_diameter
+            .unwrap_or_else(|| material.tool_diameter.unwrap_or(0.0)),
+        gap_zones: overrides
+            .gap_zones
+            .iter()
+            .map(|s| GapZoneEdit {
+                center: DVec3::from_array(s.center),
+                radius: s.radius,
+                with_gap: s.with_gap,
+            })
+            .collect(),
         ..base
     }
 }
 
-fn resolve_crown_params(material: &Material, overrides: &ThicknessOverrides) -> BuildParams {
+fn resolve_crown_params(
+    material: &Material,
+    inner: &InnerSurfaceOverrides,
+    overrides: &ThicknessOverrides,
+) -> BuildParams {
     let min_occlusal = overrides
         .min_occlusal
         .unwrap_or(material.min_occlusal_thickness)
@@ -1241,11 +1285,22 @@ fn resolve_crown_params(material: &Material, overrides: &ThicknessOverrides) -> 
         .min_wall
         .unwrap_or(material.min_wall_thickness)
         .max(material.min_wall_thickness);
-    let mut params = BuildParams::new(min_occlusal, min_wall);
-    if let Some(margin_t) = overrides.margin_thickness {
-        params.margin_thickness = margin_t.clamp(0.04, min_wall.min(min_occlusal));
-    }
-    params
+    let (bw_lo, bw_hi) = material.border_width_bounds();
+    let horizontal_width = overrides
+        .margin_thickness
+        .map(|v| v.clamp(0.04, min_wall.min(min_occlusal)))
+        .unwrap_or_else(|| {
+            inner
+                .border_width
+                .unwrap_or(material.min_border_width)
+                .clamp(bw_lo, bw_hi.min(min_wall.min(min_occlusal)))
+        });
+    let border = CrownBorder {
+        horizontal_width,
+        angled_length: inner.border_angled_length.unwrap_or(0.0).clamp(0.0, 1.0),
+        angle_deg: inner.border_angle_deg.unwrap_or(45.0).clamp(0.0, 75.0),
+    };
+    BuildParams::new(min_occlusal, min_wall).with_border(border)
 }
 
 /// Returns the jaw frame's occlusal direction for `tooth`: the stored direction on the arch
@@ -1562,10 +1617,10 @@ fn build_case_info(state: &OpenCaseState) -> CaseInfoOutput {
         .map(|u| {
             let td = state.case.design.teeth.get(&u.tooth);
             let designed = state.teeth.get(&u.tooth);
-            let overrides = td.map(|t| t.inner_surface).unwrap_or_default();
+            let overrides = td.map(|t| t.inner_surface.clone()).unwrap_or_default();
             let inner_p = resolve_inner_params(mat, &overrides);
             let thickness = designed.map(|d| d.thickness).unwrap_or_default();
-            let crown_p = resolve_crown_params(mat, &thickness);
+            let crown_p = resolve_crown_params(mat, &overrides, &thickness);
             let contacts = td.map(|t| t.contacts).unwrap_or_default();
             let margin_pts = designed
                 .and_then(|d| d.margin.as_ref().map(|m| m.points.len()))

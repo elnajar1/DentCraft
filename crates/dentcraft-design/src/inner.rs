@@ -2,10 +2,10 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BinaryHeap, VecDeque},
+    collections::{BinaryHeap, HashMap, VecDeque},
 };
 
-use dentcraft_mesh::TriMesh;
+use dentcraft_mesh::{Bvh, TriMesh};
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
 use spade::{ConstrainedDelaunayTriangulation, HasPosition, Point2, Triangulation};
@@ -16,8 +16,38 @@ use crate::{
     polygon::Polygon,
 };
 
-/// Cement spacing and sampling, all in millimetres. Gaps and widths must be finite
-/// and nonnegative; `grid_step` must be in (0, 0.1] mm.
+/// Zone classification of a preparation point for cement-gap colouring and offsetting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GapZone {
+    /// Inside the no-gap (margin seal) zone.
+    NoGap,
+    /// Inside the cement-gap zone.
+    Gap,
+}
+
+/// One circular brush edit on the preparation surface, in millimetres (scan coordinates).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GapZoneEdit {
+    pub center: DVec3,
+    pub radius: f64,
+    /// `true` sets the area to [`GapZone::Gap`]; `false` sets it to [`GapZone::NoGap`].
+    pub with_gap: bool,
+}
+
+/// Per-vertex gap / no-gap zone classification on the preparation region.
+#[derive(Clone, Debug)]
+pub struct GapZoneMap {
+    /// Original mesh vertex indices belonging to the preparation region, sorted ascending.
+    pub vertices: Vec<u32>,
+    /// Zone of each vertex in `vertices`, after applying brush edits in order.
+    pub zones: Vec<GapZone>,
+    /// Geodesic surface distance (mm) from the margin line for each vertex in `vertices`.
+    pub distances: Vec<f64>,
+}
+
+/// Cement spacing, tool compensation, gap-zone edits and sampling, all in millimetres.
+/// Gaps, widths and `tool_diameter` must be finite and nonnegative; `grid_step` must be
+/// in (0, 0.1] mm.
 #[derive(Clone, Debug)]
 pub struct InnerSurfaceParams {
     /// Full cement gap away from the margin.
@@ -33,6 +63,12 @@ pub struct InnerSurfaceParams {
     /// Horizontal scan-noise tolerance used to reject an unseatable margin: an overhang
     /// this shallow is within intraoral scan noise and milling tolerance.
     pub min_undercut_depth: f64,
+    /// Milling bur diameter for tool compensation in millimetres (`0.0` disables compensation).
+    /// When positive, inner concavities narrower than this diameter are opened so a sphere of
+    /// radius `tool_diameter / 2` fits inside the intaglio everywhere.
+    pub tool_diameter: f64,
+    /// Optional brush-painted overrides of the gap / no-gap zones on the die, applied in order.
+    pub gap_zones: Vec<GapZoneEdit>,
 }
 
 impl Default for InnerSurfaceParams {
@@ -44,6 +80,8 @@ impl Default for InnerSurfaceParams {
             transition_width: 0.5,
             grid_step: 0.025,
             min_undercut_depth: 0.05,
+            tool_diameter: 0.0,
+            gap_zones: Vec::new(),
         }
     }
 }
@@ -105,9 +143,10 @@ pub fn inner_surface(
     grid.cast(&polygon, frame, &prep);
     grid.fill_holes()?;
     let (mut result, distances) = triangulate(&polygon, frame, &grid, &prep)?;
-    grid.set_distances(&result.mesh, &distances, frame);
-    let heights = grid.offset(params);
     let boundary_len = result.boundary.len();
+    let vertex_gaps = effective_gaps(&result.mesh, boundary_len, &distances, params);
+    grid.set_gaps(&result.mesh, &vertex_gaps, frame, params);
+    let heights = grid.offset();
     let adjusted = result
         .mesh
         .positions
@@ -117,7 +156,7 @@ pub fn inner_surface(
             if i < boundary_len {
                 return Ok((point, 0.0));
             }
-            let target = gap(distances[i], params);
+            let target = vertex_gaps[i];
             let mut start = point + frame.w * target;
             if let Some(j) = grid.exact_index(frame.project(point)) {
                 start += frame.w * (heights[j] - frame.height(start)).max(0.0);
@@ -126,13 +165,18 @@ pub fn inner_surface(
             let mut target = target;
             // Raising moves the closest contact up the wall. Honour the gap there
             // too: exact distance to the margin bounds surface distance from below.
-            // Never reduce the envelope's target or an already established height.
+            // Never reduce the envelope's target or an already established height,
+            // and never override a point explicitly painted into the no-gap zone.
             for _ in 0..24 {
                 if target >= params.cement_gap.max(params.seal_gap) {
                     break;
                 }
                 let hit = prep.bvh.closest_point(&prep.mesh, adjusted).unwrap();
-                let next = target.max(gap(margin_distance(hit.point, &polygon.margin), params));
+                let next = match painted_zone(hit.point, &params.gap_zones) {
+                    Some(false) => target,
+                    Some(true) => target.max(params.cement_gap),
+                    None => target.max(gap(margin_distance(hit.point, &polygon.margin), params)),
+                };
                 if next <= target + 1e-7 {
                     break;
                 }
@@ -148,6 +192,16 @@ pub fn inner_surface(
         result.target_gaps[i] = target;
     }
     correct_faces(&mut result, frame, &prep, mesh)?;
+    if params.tool_diameter > 0.0 {
+        compensate_tool(
+            &mut result,
+            &polygon,
+            frame,
+            &grid,
+            params.tool_diameter * 0.5,
+        );
+        correct_faces(&mut result, frame, &prep, mesh)?;
+    }
     // Certify the final assembly contract. Holes, disconnected islands, unused
     // vertices or a split/pinched margin must never escape as a successful
     // intaglio for crown assembly, including after clearance correction.
@@ -156,6 +210,165 @@ pub fn inner_surface(
         return Err(DesignError::InvalidCrownSurface);
     }
     Ok(result)
+}
+
+/// Classify every vertex in `region` into [`GapZone::Gap`] or [`GapZone::NoGap`]
+/// from its geodesic surface distance to `margin` (`margin_seal_width`) and any
+/// brush-painted `edits` applied in order (last edit wins).
+pub fn gap_zone_map(
+    mesh: &TriMesh,
+    region: &[u32],
+    margin: &[DVec3],
+    margin_seal_width: f64,
+    edits: &[GapZoneEdit],
+) -> Result<GapZoneMap, DesignError> {
+    if margin.len() < 3 || margin.iter().any(|p| !p.is_finite()) {
+        return Err(DesignError::InvalidMargin);
+    }
+    if !margin_seal_width.is_finite() || margin_seal_width < 0.0 {
+        return Err(DesignError::InvalidParameter("margin_seal_width"));
+    }
+    validate_gap_edits(edits)?;
+    let prep = Region::new(mesh, region)?;
+    let n = prep.vertices.len();
+    let mut local = HashMap::with_capacity(n);
+    for (idx, &v) in prep.vertices.iter().enumerate() {
+        local.insert(v, idx);
+    }
+    let mut neighbours = vec![Vec::new(); n];
+    let mut edge_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut region_faces = region.to_vec();
+    region_faces.sort_unstable();
+    region_faces.dedup();
+    for &t in &region_faces {
+        let tri = mesh.triangles[t as usize];
+        let ids = tri.map(|v| local[&v]);
+        for k in 0..3 {
+            let (a, b) = (ids[k], ids[(k + 1) % 3]);
+            let length = mesh.positions[prep.vertices[a] as usize]
+                .distance(mesh.positions[prep.vertices[b] as usize]);
+            neighbours[a].push((b, length));
+            neighbours[b].push((a, length));
+            *edge_counts.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+    let mut margin_seed = vec![false; n];
+    // Seed vertices belonging to triangles nearest each margin point, plus open-boundary
+    // vertices that sit directly on the margin curve (for sparse margins).
+    let mut max_edge = 0.0_f64;
+    for (&(a, b), &count) in &edge_counts {
+        if count == 1 {
+            let d = mesh.positions[prep.vertices[a] as usize]
+                .distance(mesh.positions[prep.vertices[b] as usize]);
+            max_edge = max_edge.max(d);
+        }
+    }
+    let boundary_reach = (max_edge * 1.5).max(0.25);
+    for (&(a, b), &count) in &edge_counts {
+        if count == 1 {
+            for v in [a, b] {
+                if margin_distance(mesh.positions[prep.vertices[v] as usize], margin)
+                    <= boundary_reach
+                {
+                    margin_seed[v] = true;
+                }
+            }
+        }
+    }
+    for &m in margin {
+        if let Some(hit) = prep.bvh.closest_point(&prep.mesh, m) {
+            let tri = prep.mesh.triangles[hit.triangle as usize];
+            for v in tri {
+                let p = prep.mesh.positions[v as usize];
+                if let Some((idx, _)) = prep.vertices.iter().enumerate().min_by(|(_, a), (_, b)| {
+                    mesh.positions[**a as usize]
+                        .distance_squared(p)
+                        .total_cmp(&mesh.positions[**b as usize].distance_squared(p))
+                }) {
+                    margin_seed[idx] = true;
+                }
+            }
+        }
+    }
+    if !margin_seed.iter().any(|&s| s) {
+        margin_seed.fill(true);
+    }
+    let mut distances = vec![f64::INFINITY; n];
+    let mut queue = BinaryHeap::new();
+    for (i, &seeded) in margin_seed.iter().enumerate() {
+        if seeded {
+            let d = margin_distance(mesh.positions[prep.vertices[i] as usize], margin);
+            distances[i] = d;
+            queue.push(DistanceEntry(d, i));
+        }
+    }
+    while let Some(DistanceEntry(d, i)) = queue.pop() {
+        if d > distances[i] {
+            continue;
+        }
+        for &(j, length) in &neighbours[i] {
+            let next = d + length;
+            if next < distances[j] {
+                distances[j] = next;
+                queue.push(DistanceEntry(next, j));
+            }
+        }
+    }
+    // Disconnected vertices fall back to Euclidean distance to the margin.
+    for (i, d) in distances.iter_mut().enumerate() {
+        if !d.is_finite() {
+            *d = margin_distance(mesh.positions[prep.vertices[i] as usize], margin);
+        }
+    }
+    let zones = prep
+        .vertices
+        .iter()
+        .zip(&distances)
+        .map(|(&v, &d)| classify_gap_zone(mesh.positions[v as usize], d, margin_seal_width, edits))
+        .collect();
+    Ok(GapZoneMap {
+        vertices: prep.vertices,
+        zones,
+        distances,
+    })
+}
+
+/// Classify a single point at surface distance `distance` from the margin using
+/// `margin_seal_width` and any brush `edits` (applied in order, last edit wins).
+pub fn classify_gap_zone(
+    point: DVec3,
+    distance: f64,
+    margin_seal_width: f64,
+    edits: &[GapZoneEdit],
+) -> GapZone {
+    let mut with_gap = distance > margin_seal_width;
+    if let Some(painted) = painted_zone(point, edits) {
+        with_gap = painted;
+    }
+    if with_gap {
+        GapZone::Gap
+    } else {
+        GapZone::NoGap
+    }
+}
+
+fn painted_zone(point: DVec3, edits: &[GapZoneEdit]) -> Option<bool> {
+    for edit in edits.iter().rev() {
+        if point.distance_squared(edit.center) <= edit.radius * edit.radius {
+            return Some(edit.with_gap);
+        }
+    }
+    None
+}
+
+fn validate_gap_edits(edits: &[GapZoneEdit]) -> Result<(), DesignError> {
+    if edits
+        .iter()
+        .any(|e| !e.center.is_finite() || !e.radius.is_finite() || e.radius <= 0.0)
+    {
+        return Err(DesignError::InvalidParameter("gap zone edit"));
+    }
+    Ok(())
 }
 
 fn validate(p: &InnerSurfaceParams) -> Result<(), DesignError> {
@@ -172,11 +385,14 @@ fn validate(p: &InnerSurfaceParams) -> Result<(), DesignError> {
         || p.grid_step > 0.1
         || !p.min_undercut_depth.is_finite()
         || !(0.0..=1.0).contains(&p.min_undercut_depth)
+        || !p.tool_diameter.is_finite()
+        || !(0.0..=5.0).contains(&p.tool_diameter)
     {
         return Err(DesignError::InvalidParameter(
-            "inner surface gaps, widths or grid_step",
+            "inner surface gaps, widths, tool_diameter or grid_step",
         ));
     }
+    validate_gap_edits(&p.gap_zones)?;
     Ok(())
 }
 
@@ -191,10 +407,469 @@ fn gap(distance: f64, p: &InnerSurfaceParams) -> f64 {
     p.seal_gap + (p.cement_gap - p.seal_gap) * t * t * (3.0 - 2.0 * t)
 }
 
+/// Target gap per vertex of the intaglio envelope. Without brush edits this is
+/// identical to `gap(distances[i], params)`. With brush edits, geodesic distance
+/// is measured from every no-gap vertex (including the exact margin boundary) so
+/// painted zones blend smoothly over `transition_width`.
+fn effective_gaps(
+    mesh: &TriMesh,
+    boundary: usize,
+    distances: &[f64],
+    params: &InnerSurfaceParams,
+) -> Vec<f64> {
+    let n = mesh.positions.len();
+    if params.gap_zones.is_empty() {
+        return (0..n)
+            .map(|i| {
+                if i < boundary {
+                    0.0
+                } else {
+                    gap(distances[i], params)
+                }
+            })
+            .collect();
+    }
+    let in_gap: Vec<bool> = (0..n)
+        .map(|i| {
+            if i < boundary {
+                false
+            } else {
+                classify_gap_zone(
+                    mesh.positions[i],
+                    distances[i],
+                    params.margin_seal_width,
+                    &params.gap_zones,
+                ) == GapZone::Gap
+            }
+        })
+        .collect();
+    let mut neighbours = vec![Vec::new(); n];
+    for tri in &mesh.triangles {
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let (a, b) = (a as usize, b as usize);
+            let length = mesh.positions[a].distance(mesh.positions[b]);
+            neighbours[a].push((b, length));
+            neighbours[b].push((a, length));
+        }
+    }
+    let mut from_nogap = vec![f64::INFINITY; n];
+    let mut queue = BinaryHeap::new();
+    for (i, &g) in in_gap.iter().enumerate() {
+        if !g {
+            from_nogap[i] = 0.0;
+            queue.push(DistanceEntry(0.0, i));
+        }
+    }
+    while let Some(DistanceEntry(d, i)) = queue.pop() {
+        if d > from_nogap[i] {
+            continue;
+        }
+        for &(j, length) in &neighbours[i] {
+            let next = d + length;
+            if next < from_nogap[j] {
+                from_nogap[j] = next;
+                queue.push(DistanceEntry(next, j));
+            }
+        }
+    }
+    (0..n)
+        .map(|i| {
+            if i < boundary {
+                return 0.0;
+            }
+            if !in_gap[i] {
+                return params.seal_gap;
+            }
+            if params.transition_width == 0.0 {
+                return params.cement_gap;
+            }
+            let t = (from_nogap[i] / params.transition_width).clamp(0.0, 1.0);
+            params.seal_gap + (params.cement_gap - params.seal_gap) * t * t * (3.0 - 2.0 * t)
+        })
+        .collect()
+}
+
+/// Mill tool compensation (rolling-ball morphological opening & safe-center lifting).
+///
+/// Opens every inner concavity narrower than a sphere of `radius` mm by raising
+/// interior vertices along `+frame.w`:
+/// 1. Erode the certified height field by the upper hemisphere `b(r) = sqrt(R² - r²)`:
+///    `e(q)` is the highest ball-center height at `q` whose sphere lies completely
+///    below the intaglio.
+/// 2. Open: `m(p) = max_q (e(q) + b(|p - q|))` is the surface an uncompensated bur
+///    of `radius` would cut; wherever `m(p) < h0(p)` the concavity is too narrow.
+/// 3. For each deficient interior vertex `p`, lift the closest center `q*` whose
+///    sphere stays clear of the fixed margin boundary (`polygon.distance(q*) >= R`)
+///    to `h0(p) - b(|p - q*|)`, then re-dilate `h_comp = max_q (c[q] + b(|p - q|))`
+///    onto all interior vertices. Every lifted sphere fits completely below `h_comp`
+///    without colliding with the margin or overshooting the crest, and `h_comp >= h0`
+///    everywhere so clearance to the die never decreases.
+fn compensate_tool(
+    surface: &mut InnerSurface,
+    polygon: &Polygon,
+    frame: Frame,
+    grid: &Grid,
+    radius: f64,
+) {
+    if !radius.is_finite() || radius <= 0.0 {
+        return;
+    }
+    let boundary_len = surface.boundary.len();
+    let step = if radius < grid.step {
+        (radius * 0.5).max(0.005)
+    } else {
+        grid.step
+    };
+    let same_grid = (step - grid.step).abs() < 1e-12;
+    let origin = grid.origin;
+    let (nx, ny) = if same_grid {
+        (grid.nx, grid.ny)
+    } else {
+        let size = (polygon.max - polygon.min) / step;
+        (size.x.ceil() as usize + 1, size.y.ceil() as usize + 1)
+    };
+    let r2 = radius * radius;
+    let r_raise = radius + 1e-6;
+    let r_raise2 = r_raise * r_raise;
+    let r_cells = (radius / step).ceil() as usize;
+    let pad = r_cells;
+    let cnx = nx + 2 * pad;
+    let cny = ny + 2 * pad;
+
+    let mut stencil = Vec::new();
+    let rc = r_cells as isize;
+    for dy in -rc..=rc {
+        for dx in -rc..=rc {
+            let d2 = ((dx * dx + dy * dy) as f64) * (step * step);
+            if d2 <= r2 {
+                stencil.push((dx, dy, (r2 - d2).max(0.0).sqrt()));
+            }
+        }
+    }
+
+    let exact_idx = |p: DVec2| -> Option<usize> {
+        let q = (p - origin) / step;
+        let r = q.round();
+        if q.distance(r) > 1e-7 || r.min_element() < 0.0 || r.x >= nx as f64 || r.y >= ny as f64 {
+            None
+        } else {
+            Some(r.y as usize * nx + r.x as usize)
+        }
+    };
+
+    let verts: Vec<(DVec2, f64)> = surface
+        .mesh
+        .positions
+        .iter()
+        .map(|&pos| (frame.project(pos), frame.height(pos)))
+        .collect();
+    let mut normals = vec![DVec3::ZERO; verts.len()];
+    for (f, tri) in surface.mesh.triangles.iter().enumerate() {
+        let n = surface.mesh.triangle_cross(f);
+        for &v in tri {
+            normals[v as usize] += n;
+        }
+    }
+    for n in &mut normals {
+        *n = n.normalize_or_zero();
+    }
+
+    let mut h0 = vec![f64::NAN; nx * ny];
+    let mut off_grid = Vec::new();
+    let mut max_h = f64::NEG_INFINITY;
+    for (i, &(p2d, h)) in verts.iter().enumerate() {
+        max_h = max_h.max(h);
+        if i >= boundary_len
+            && let Some(idx) = exact_idx(p2d)
+        {
+            h0[idx] = h;
+        } else {
+            off_grid.push((p2d, h));
+        }
+    }
+    let mut off_buckets = vec![Vec::new(); nx * ny];
+    for (oi, &(p2d, _)) in off_grid.iter().enumerate() {
+        let gx = ((p2d.x - origin.x) / step)
+            .floor()
+            .clamp(0.0, (nx - 1) as f64) as usize;
+        let gy = ((p2d.y - origin.y) / step)
+            .floor()
+            .clamp(0.0, (ny - 1) as f64) as usize;
+        off_buckets[gy * nx + gx].push(oi);
+    }
+    // Fill interior grid cells near the margin (not direct mesh vertices) by raycasting so
+    // erosion respects margin edges as well as margin vertices.
+    let missing_any = if same_grid {
+        grid.cells
+            .iter()
+            .enumerate()
+            .any(|(i, c)| c.inside && !h0[i].is_finite())
+    } else {
+        true
+    };
+    if missing_any {
+        let bvh = Bvh::build(&surface.mesh);
+        let ceiling = max_h + 1.0;
+        h0 = (0..nx * ny)
+            .into_par_iter()
+            .map(|idx| {
+                if h0[idx].is_finite() {
+                    return h0[idx];
+                }
+                let p2d = origin + DVec2::new((idx % nx) as f64, (idx / nx) as f64) * step;
+                let inside = if same_grid {
+                    grid.cells[idx].inside
+                } else {
+                    polygon.contains(p2d)
+                };
+                if !inside {
+                    return f64::NAN;
+                }
+                bvh.raycast(&surface.mesh, frame.lift(p2d, ceiling), -frame.w)
+                    .map_or(f64::NAN, |hit| frame.height(hit.point))
+            })
+            .collect();
+    }
+
+    // Centers at least `radius` inside the margin polygon never conflict with fixed margin
+    // vertices when lifted.
+    let center_safe: Vec<bool> = (0..cnx * cny)
+        .into_par_iter()
+        .map(|cidx| {
+            let cx = (cidx % cnx) as isize - pad as isize;
+            let cy = (cidx / cnx) as isize - pad as isize;
+            let q = origin + DVec2::new(cx as f64, cy as f64) * step;
+            polygon.contains(q) && polygon.distance(q) >= radius + 1e-5
+        })
+        .collect();
+
+    // Step 1: Erosion over the padded center grid.
+    let mut eroded: Vec<f64> = (0..cnx * cny)
+        .into_par_iter()
+        .map(|cidx| {
+            let cx = (cidx % cnx) as isize - pad as isize;
+            let cy = (cidx / cnx) as isize - pad as isize;
+            let mut best = f64::INFINITY;
+            for &(dx, dy, b) in &stencil {
+                let gx = cx + dx;
+                let gy = cy + dy;
+                if gx >= 0 && gx < nx as isize && gy >= 0 && gy < ny as isize {
+                    let h = h0[gy as usize * nx + gx as usize];
+                    if h.is_finite() {
+                        let v = h - b;
+                        if v < best {
+                            best = v;
+                        }
+                    }
+                }
+            }
+            best
+        })
+        .collect();
+
+    // Erode against all off-grid vertices (margin boundary and refined steep-wall points).
+    for &(p2d, h) in &off_grid {
+        let rel = (p2d - origin) / step + DVec2::splat(pad as f64);
+        let cx_lo = (rel.x - radius / step).floor().max(0.0) as usize;
+        let cx_hi = ((rel.x + radius / step).ceil().max(0.0) as usize).min(cnx - 1);
+        let cy_lo = (rel.y - radius / step).floor().max(0.0) as usize;
+        let cy_hi = ((rel.y + radius / step).ceil().max(0.0) as usize).min(cny - 1);
+        for cy in cy_lo..=cy_hi {
+            let py = origin.y + (cy as isize - pad as isize) as f64 * step;
+            let dy2 = (p2d.y - py).powi(2);
+            if dy2 > r2 {
+                continue;
+            }
+            let row = cy * cnx;
+            for cx in cx_lo..=cx_hi {
+                let px = origin.x + (cx as isize - pad as isize) as f64 * step;
+                let d2 = (p2d.x - px).powi(2) + dy2;
+                if d2 <= r2 {
+                    let v = h - (r2 - d2).max(0.0).sqrt();
+                    if v < eroded[row + cx] {
+                        eroded[row + cx] = v;
+                    }
+                }
+            }
+        }
+    }
+    for v in &mut eroded {
+        if !v.is_finite() {
+            *v = f64::NEG_INFINITY;
+        }
+    }
+
+    let erode_at = |q: DVec2| -> f64 {
+        let gx_lo = (((q.x - radius - origin.x) / step).floor() as isize - 1)
+            .clamp(0, nx as isize - 1) as usize;
+        let gx_hi = (((q.x + radius - origin.x) / step).ceil() as isize + 1)
+            .clamp(0, nx as isize - 1) as usize;
+        let gy_lo = (((q.y - radius - origin.y) / step).floor() as isize - 1)
+            .clamp(0, ny as isize - 1) as usize;
+        let gy_hi = (((q.y + radius - origin.y) / step).ceil() as isize + 1)
+            .clamp(0, ny as isize - 1) as usize;
+        let mut best = f64::INFINITY;
+        for gy in gy_lo..=gy_hi {
+            let py = origin.y + gy as f64 * step;
+            let dy2 = (py - q.y).powi(2);
+            let row = gy * nx;
+            for gx in gx_lo..=gx_hi {
+                let h = h0[row + gx];
+                if h.is_finite() {
+                    let px = origin.x + gx as f64 * step;
+                    let d2 = (px - q.x).powi(2) + dy2;
+                    if d2 <= r2 {
+                        let v = h - (r2 - d2).max(0.0).sqrt();
+                        if v < best {
+                            best = v;
+                        }
+                    }
+                }
+                for &oi in &off_buckets[row + gx] {
+                    let (p2d, oh) = off_grid[oi];
+                    let d2 = p2d.distance_squared(q);
+                    if d2 <= r2 {
+                        let v = oh - (r2 - d2).max(0.0).sqrt();
+                        if v < best {
+                            best = v;
+                        }
+                    }
+                }
+            }
+        }
+        if best.is_finite() {
+            best
+        } else {
+            f64::NEG_INFINITY
+        }
+    };
+
+    // Step 2: For every deficient interior vertex (not already admitted by an unlifted
+    // grid sphere or its continuous tangent sphere), lift the safe center q* maximizing
+    // `eroded[q*] + b(p, q*)` — i.e., minimizing the required over-mill without colliding
+    // with the fixed margin boundary.
+    let lifts: Vec<Option<(usize, f64)>> = verts
+        .par_iter()
+        .enumerate()
+        .skip(boundary_len)
+        .map(|(i, &(p2d, h))| {
+            let rel = (p2d - origin) / step + DVec2::splat(pad as f64);
+            let cx_lo = (rel.x - radius / step).floor().max(0.0) as usize;
+            let cx_hi = ((rel.x + radius / step).ceil().max(0.0) as usize).min(cnx - 1);
+            let cy_lo = (rel.y - radius / step).floor().max(0.0) as usize;
+            let cy_hi = ((rel.y + radius / step).ceil().max(0.0) as usize).min(cny - 1);
+            let mut m = f64::NEG_INFINITY;
+            let mut best_safe: Option<(usize, f64, f64)> = None;
+            for cy in cy_lo..=cy_hi {
+                let py = origin.y + (cy as isize - pad as isize) as f64 * step;
+                let dy2 = (p2d.y - py).powi(2);
+                if dy2 > r2 {
+                    continue;
+                }
+                let row = cy * cnx;
+                for cx in cx_lo..=cx_hi {
+                    let px = origin.x + (cx as isize - pad as isize) as f64 * step;
+                    let d2 = (p2d.x - px).powi(2) + dy2;
+                    if d2 <= r2 {
+                        let cidx = row + cx;
+                        let e = eroded[cidx];
+                        if !e.is_finite() {
+                            continue;
+                        }
+                        let b = (r2 - d2).max(0.0).sqrt();
+                        let val = e + b;
+                        if val > m {
+                            m = val;
+                        }
+                        if center_safe[cidx]
+                            && best_safe.is_none_or(|(_, prev_val, _)| val > prev_val)
+                        {
+                            best_safe = Some((cidx, val, b));
+                        }
+                    }
+                }
+            }
+            if h <= m + 1e-6 {
+                return None;
+            }
+            let n = normals[i];
+            if n.length_squared() > 0.5 {
+                let p3d = surface.mesh.positions[i];
+                let q_tan = frame.project(p3d + n * radius);
+                let cz_tan = erode_at(q_tan);
+                if cz_tan.is_finite() && p3d.distance(frame.lift(q_tan, cz_tan)) <= radius + 1e-4 {
+                    return None;
+                }
+            }
+            let (cidx, _, b) = best_safe?;
+            Some((cidx, h - b))
+        })
+        .collect();
+
+    let mut lifted = eroded.clone();
+    let mut any_lifted = false;
+    for (cidx, target_c) in lifts.into_iter().flatten() {
+        if target_c > lifted[cidx] + 1e-12 {
+            lifted[cidx] = target_c;
+            any_lifted = true;
+        }
+    }
+    if !any_lifted {
+        return;
+    }
+
+    // Step 3: Re-dilate lifted centers onto all interior mesh vertices using exact Euclidean
+    // distances and a tiny equator margin (`r_raise`) so no vertex on `d = R` misses lifting.
+    let raises: Vec<f64> = verts
+        .par_iter()
+        .enumerate()
+        .map(|(i, &(p2d, cur_h))| {
+            if i < boundary_len {
+                return 0.0;
+            }
+            let mut new_h = cur_h;
+            let rel = (p2d - origin) / step + DVec2::splat(pad as f64);
+            let cx_lo = (rel.x - r_raise / step).floor().max(0.0) as usize;
+            let cx_hi = ((rel.x + r_raise / step).ceil().max(0.0) as usize).min(cnx - 1);
+            let cy_lo = (rel.y - r_raise / step).floor().max(0.0) as usize;
+            let cy_hi = ((rel.y + r_raise / step).ceil().max(0.0) as usize).min(cny - 1);
+            for cy in cy_lo..=cy_hi {
+                let py = origin.y + (cy as isize - pad as isize) as f64 * step;
+                let dy2 = (p2d.y - py).powi(2);
+                if dy2 > r_raise2 {
+                    continue;
+                }
+                let row = cy * cnx;
+                for cx in cx_lo..=cx_hi {
+                    let cidx = row + cx;
+                    if lifted[cidx] <= eroded[cidx] + 1e-12 {
+                        continue;
+                    }
+                    let px = origin.x + (cx as isize - pad as isize) as f64 * step;
+                    let d2 = (p2d.x - px).powi(2) + dy2;
+                    if d2 <= r_raise2 {
+                        let cand = lifted[cidx] + (r2 - d2).max(0.0).sqrt();
+                        if cand > new_h {
+                            new_h = cand;
+                        }
+                    }
+                }
+            }
+            (new_h - cur_h).max(0.0)
+        })
+        .collect();
+    for (pos, raise) in surface.mesh.positions.iter_mut().zip(raises) {
+        if raise > 0.0 {
+            *pos += frame.w * raise;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Cell {
     inside: bool,
     distance: f64,
+    gap: f64,
     height: f64,
 }
 
@@ -221,10 +896,21 @@ impl Grid {
         }
     }
 
-    fn set_distances(&mut self, mesh: &TriMesh, distances: &[f64], frame: Frame) {
-        for (&p, &distance) in mesh.positions.iter().zip(distances) {
+    fn set_gaps(
+        &mut self,
+        mesh: &TriMesh,
+        vertex_gaps: &[f64],
+        frame: Frame,
+        params: &InnerSurfaceParams,
+    ) {
+        for cell in &mut self.cells {
+            if cell.inside {
+                cell.gap = gap(cell.distance, params);
+            }
+        }
+        for (&p, &g) in mesh.positions.iter().zip(vertex_gaps) {
             if let Some(i) = self.exact_index(frame.project(p)) {
-                self.cells[i].distance = distance;
+                self.cells[i].gap = g;
             }
         }
     }
@@ -250,6 +936,7 @@ impl Grid {
                 Cell {
                     inside: false,
                     distance: 0.0,
+                    gap: 0.0,
                     height: f64::NAN
                 };
                 nx * ny
@@ -322,7 +1009,7 @@ impl Grid {
         Ok(())
     }
 
-    fn offset(&self, params: &InnerSurfaceParams) -> Vec<f64> {
+    fn offset(&self) -> Vec<f64> {
         self.cells
             .par_iter()
             .enumerate()
@@ -330,7 +1017,7 @@ impl Grid {
                 if !cell.inside {
                     return f64::NAN;
                 }
-                let g = gap(cell.distance, params);
+                let g = cell.gap;
                 let radius = (g / self.step).floor() as usize;
                 let (x, y) = (i % self.nx, i / self.nx);
                 let mut height = cell.height + g;
@@ -1186,7 +1873,6 @@ mod tests {
         }
     }
     use crate::{StumpParams, prepared_stump};
-    use dentcraft_mesh::Bvh;
 
     fn plane() -> (TriMesh, Vec<u32>, Vec<DVec3>) {
         let margin = vec![
@@ -1880,5 +2566,580 @@ mod tests {
         // One Newton step lands within 0.1 µm above the target. Demanding 0.1 nm
         // instead costs a bisection of about 15 queries.
         assert!(queries.get() <= points * 3, "{} queries", queries.get());
+    }
+
+    /// Build a rectangular base plate with a sharp V-shaped ridge along x = 0
+    /// (crest radius 0, height `ridge_height`, half-width `ridge_half_width`).
+    fn sharp_ridge_die(
+        half_extent: f64,
+        ridge_height: f64,
+        ridge_half_width: f64,
+    ) -> (TriMesh, Vec<u32>, Vec<DVec3>) {
+        let xs = [
+            -half_extent,
+            -ridge_half_width,
+            0.0,
+            ridge_half_width,
+            half_extent,
+        ];
+        let ys = [-half_extent, -1.5, -1.2, 1.2, 1.5, half_extent];
+        let mut positions = Vec::new();
+        for &y in &ys {
+            for &x in &xs {
+                let in_y = (1.0 - ((y.abs() - 1.2).max(0.0) / 0.3).clamp(0.0, 1.0)).max(0.0);
+                let in_x = (1.0 - x.abs() / ridge_half_width).max(0.0);
+                let z = ridge_height * in_x * in_y;
+                positions.push(DVec3::new(x, y, z));
+            }
+        }
+        let nx = xs.len() as u32;
+        let mut triangles = Vec::new();
+        for j in 0..(ys.len() as u32 - 1) {
+            for i in 0..(nx - 1) {
+                let a = j * nx + i;
+                let b = a + 1;
+                let c = a + nx;
+                let d = c + 1;
+                triangles.push([a, b, d]);
+                triangles.push([a, d, c]);
+            }
+        }
+        let margin = vec![
+            DVec3::new(-half_extent, -half_extent, 0.0),
+            DVec3::new(half_extent, -half_extent, 0.0),
+            DVec3::new(half_extent, half_extent, 0.0),
+            DVec3::new(-half_extent, half_extent, 0.0),
+        ];
+        let region: Vec<u32> = (0..triangles.len() as u32).collect();
+        (TriMesh::new(positions, triangles), region, margin)
+    }
+
+    /// Independent 3D sphere-admittance check: returns `(worst_reach_gap, worst_mesh_penetration)`
+    /// across all interior vertices of `surface` for spheres of `radius` mm from the die side.
+    fn measure_sphere_admittance(
+        surface: &InnerSurface,
+        margin: &[DVec3],
+        axis: DVec3,
+        radius: f64,
+        step: f64,
+    ) -> (f64, f64) {
+        let axis = unit_axis(axis).unwrap();
+        let frame = Frame::new(margin[0], axis);
+        let polygon = Polygon::new(margin, frame).unwrap();
+        let bvh = Bvh::build(&surface.mesh);
+        let r2 = radius * radius;
+        let pad = (radius / step).ceil() as isize;
+        let nx = ((polygon.max.x - polygon.min.x) / step).ceil() as isize + 1;
+        let ny = ((polygon.max.y - polygon.min.y) / step).ceil() as isize + 1;
+        let cnx = (nx + 2 * pad) as usize;
+        let cny = (ny + 2 * pad) as usize;
+        let verts: Vec<(DVec2, f64)> = surface
+            .mesh
+            .positions
+            .iter()
+            .map(|&p| (frame.project(p), frame.height(p)))
+            .collect();
+        let mut centers = vec![f64::INFINITY; cnx * cny];
+        for &(p2d, h) in &verts {
+            let rel = (p2d - polygon.min) / step + DVec2::splat(pad as f64);
+            let cx_lo = (rel.x - radius / step).floor().max(0.0) as usize;
+            let cx_hi = ((rel.x + radius / step).ceil() as usize).min(cnx - 1);
+            let cy_lo = (rel.y - radius / step).floor().max(0.0) as usize;
+            let cy_hi = ((rel.y + radius / step).ceil() as usize).min(cny - 1);
+            for cy in cy_lo..=cy_hi {
+                let qy = polygon.min.y + (cy as isize - pad) as f64 * step;
+                let dy2 = (p2d.y - qy).powi(2);
+                if dy2 > r2 {
+                    continue;
+                }
+                for cx in cx_lo..=cx_hi {
+                    let qx = polygon.min.x + (cx as isize - pad) as f64 * step;
+                    let d2 = (p2d.x - qx).powi(2) + dy2;
+                    if d2 <= r2 {
+                        let z = h - (r2 - d2).max(0.0).sqrt();
+                        let slot = &mut centers[cy * cnx + cx];
+                        if z < *slot {
+                            *slot = z;
+                        }
+                    }
+                }
+            }
+        }
+        let mut normals = vec![DVec3::ZERO; verts.len()];
+        for (f, tri) in surface.mesh.triangles.iter().enumerate() {
+            let n = surface.mesh.triangle_cross(f);
+            for &v in tri {
+                normals[v as usize] += n;
+            }
+        }
+        for n in &mut normals {
+            *n = n.normalize_or_zero();
+        }
+        let boundary = surface.boundary.len();
+        let search_r = radius + step;
+        let search_r2 = search_r * search_r;
+        let mut worst_reach = 0.0_f64;
+        let mut worst_penetration = 0.0_f64;
+        for (i, &(p2d, _)) in verts.iter().enumerate().skip(boundary) {
+            let p3d = surface.mesh.positions[i];
+            let rel = (p2d - polygon.min) / step + DVec2::splat(pad as f64);
+            let cx_lo = (rel.x - search_r / step).floor().max(0.0) as usize;
+            let cx_hi = ((rel.x + search_r / step).ceil() as usize).min(cnx - 1);
+            let cy_lo = (rel.y - search_r / step).floor().max(0.0) as usize;
+            let cy_hi = ((rel.y + search_r / step).ceil() as usize).min(cny - 1);
+            let mut best_gap = f64::INFINITY;
+            let mut best_center = None;
+            for cy in cy_lo..=cy_hi {
+                let qy = polygon.min.y + (cy as isize - pad) as f64 * step;
+                let dy2 = (p2d.y - qy).powi(2);
+                if dy2 > search_r2 {
+                    continue;
+                }
+                for cx in cx_lo..=cx_hi {
+                    let qx = polygon.min.x + (cx as isize - pad) as f64 * step;
+                    let d2 = (p2d.x - qx).powi(2) + dy2;
+                    if d2 <= search_r2 {
+                        let cz = centers[cy * cnx + cx];
+                        if cz.is_finite() {
+                            let c = frame.lift(DVec2::new(qx, qy), cz);
+                            let gap = (p3d.distance(c) - radius).max(0.0);
+                            if gap < best_gap {
+                                best_gap = gap;
+                                best_center = Some(c);
+                            }
+                        }
+                    }
+                }
+            }
+            if best_gap > 1e-4 && normals[i].length_squared() > 0.5 {
+                let q_tan = frame.project(p3d + normals[i] * radius);
+                let mut cz = f64::INFINITY;
+                for &(vp2d, vh) in &verts {
+                    let d2 = vp2d.distance_squared(q_tan);
+                    if d2 <= r2 {
+                        cz = cz.min(vh - (r2 - d2).max(0.0).sqrt());
+                    }
+                }
+                if cz.is_finite() {
+                    let c = frame.lift(q_tan, cz);
+                    let gap = (p3d.distance(c) - radius).max(0.0);
+                    if gap < best_gap {
+                        best_gap = gap;
+                        best_center = Some(c);
+                    }
+                }
+            }
+            let c = best_center.expect("every interior vertex has a candidate sphere center");
+            worst_reach = worst_reach.max(best_gap);
+            let d_mesh = bvh.closest_point(&surface.mesh, c).unwrap().distance;
+            worst_penetration = worst_penetration.max((radius - d_mesh).max(0.0));
+        }
+        (worst_reach, worst_penetration)
+    }
+
+    #[test]
+    fn tool_compensation_admits_sphere_everywhere_on_sharp_ridge() {
+        let (mut mesh, region, mut margin) = sharp_ridge_die(3.0, 1.5, 0.5);
+        // Rotate off-axis to ensure no coordinate-axis alignment assumption.
+        let rot = glam::DQuat::from_rotation_y(0.41) * glam::DQuat::from_rotation_x(-0.27);
+        for p in &mut mesh.positions {
+            *p = rot * *p;
+        }
+        for p in &mut margin {
+            *p = rot * *p;
+        }
+        let axis = rot * DVec3::Z;
+        let step = 0.08;
+        let diameter = 1.0;
+        let radius = diameter * 0.5;
+
+        // Without compensation, the sharp ridge cannot admit a sphere of radius 0.5 mm.
+        let uncomp = inner_surface(
+            &mesh,
+            &region,
+            &margin,
+            axis,
+            &InnerSurfaceParams {
+                grid_step: step,
+                tool_diameter: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (uncomp_gap, _) = measure_sphere_admittance(&uncomp, &margin, axis, radius, step);
+        assert!(
+            uncomp_gap > 0.2,
+            "uncompensated sharp ridge should block the bur, got gap {uncomp_gap:.4} mm"
+        );
+
+        // With tool compensation, the ridge opens so a sphere of radius 0.5 mm fits everywhere.
+        let comp = inner_surface(
+            &mesh,
+            &region,
+            &margin,
+            axis,
+            &InnerSurfaceParams {
+                grid_step: step,
+                tool_diameter: diameter,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_disk(&comp, axis);
+        for (&v, p) in comp.boundary.iter().zip(&margin) {
+            assert_eq!(comp.mesh.positions[v as usize], *p);
+        }
+        let (comp_gap, comp_pen) = measure_sphere_admittance(&comp, &margin, axis, radius, step);
+        assert!(
+            comp_gap <= 0.015,
+            "compensated sharp ridge still had reach gap {comp_gap:.4} mm"
+        );
+        assert!(
+            comp_pen <= step,
+            "compensated sphere penetrated mesh by {comp_pen:.4} mm"
+        );
+        // Die clearance is never reduced anywhere (vertices, midpoints, centroids).
+        let prep = Region::new(&mesh, &region).unwrap();
+        for tri in &comp.mesh.triangles {
+            let pts = tri.map(|i| comp.mesh.positions[i as usize]);
+            let gaps = tri.map(|i| comp.target_gaps[i as usize]);
+            for w in ALL_WEIGHTS {
+                let p = (0..3).map(|i| pts[i] * w[i]).sum::<DVec3>();
+                let g = (0..3).map(|i| gaps[i] * w[i]).sum::<f64>();
+                assert!(signed_clearance(p, &prep).0 >= g - 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn tool_compensation_admits_sphere_on_tilted_noisy_stump() {
+        let mut die = prepared_stump(&StumpParams {
+            segments: 96,
+            wall_steps: 16,
+            ..Default::default()
+        })
+        .unwrap();
+        let rot = glam::DQuat::from_rotation_y(0.31) * glam::DQuat::from_rotation_z(-0.52);
+        for (i, p) in die.mesh.positions.iter_mut().enumerate() {
+            if p.z > 1.05 && p.z < 4.8 {
+                let radial = DVec3::new(p.x, p.y, 0.0).normalize_or_zero();
+                let hash = ((i as f64 * 12.9898).sin() * 43_758.545_3).fract();
+                *p += radial * (0.008 * (hash - 0.5));
+            }
+            *p = rot * *p;
+        }
+        for p in &mut die.margin {
+            *p = rot * *p;
+        }
+        die.axis = rot * die.axis;
+        let step = 0.08;
+        let diameter = 1.2;
+        let radius = diameter * 0.5;
+        let surface = inner_surface(
+            &die.mesh,
+            &die.region,
+            &die.margin,
+            die.axis,
+            &InnerSurfaceParams {
+                grid_step: step,
+                tool_diameter: diameter,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_disk(&surface, die.axis);
+        let (reach_gap, pen) =
+            measure_sphere_admittance(&surface, &die.margin, die.axis, radius, step);
+        assert!(
+            reach_gap <= 0.02,
+            "stump reach gap after compensation: {reach_gap:.4} mm"
+        );
+        assert!(
+            pen <= step,
+            "stump sphere penetration after compensation: {pen:.4} mm"
+        );
+        let prep = Region::new(&die.mesh, &die.region).unwrap();
+        for tri in &surface.mesh.triangles {
+            let pts = tri.map(|i| surface.mesh.positions[i as usize]);
+            let gaps = tri.map(|i| surface.target_gaps[i as usize]);
+            for w in ALL_WEIGHTS {
+                let p = (0..3).map(|i| pts[i] * w[i]).sum::<DVec3>();
+                let g = (0..3).map(|i| gaps[i] * w[i]).sum::<f64>();
+                assert!(signed_clearance(p, &prep).0 >= g - 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn tool_compensation_leaves_flat_sloped_wall_and_die_groove_unmodified() {
+        // A smooth sloped plane (no artificial vertical step at the margin) needs zero over-milling.
+        let (mut mesh, region, mut margin) = plane();
+        for p in &mut mesh.positions {
+            p.z = p.x * 0.6;
+        }
+        for p in &mut margin {
+            p.z = p.x * 0.6;
+        }
+        let base = inner_surface(
+            &mesh,
+            &region,
+            &margin,
+            DVec3::Z,
+            &InnerSurfaceParams {
+                grid_step: 0.1,
+                tool_diameter: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let comp = inner_surface(
+            &mesh,
+            &region,
+            &margin,
+            DVec3::Z,
+            &InnerSurfaceParams {
+                grid_step: 0.1,
+                tool_diameter: 1.2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let max_diff = base
+            .mesh
+            .positions
+            .iter()
+            .zip(&comp.mesh.positions)
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 0.005,
+            "sloped plane was over-milled by {max_diff:.6} mm"
+        );
+
+        // A pure V-valley on the die (convex protrusion on the crown intaglio) is already millable.
+        let xs = [-3.0, 0.0, 3.0];
+        let ys = [-3.0, 3.0];
+        let mut g_pos = Vec::new();
+        for &y in &ys {
+            for &x in &xs {
+                g_pos.push(DVec3::new(x, y, 0.6 * x.abs()));
+            }
+        }
+        let groove = TriMesh::new(g_pos, vec![[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4]]);
+        let g_region = vec![0, 1, 2, 3];
+        let g_margin = vec![
+            groove.positions[0],
+            groove.positions[1],
+            groove.positions[2],
+            groove.positions[5],
+            groove.positions[4],
+            groove.positions[3],
+        ];
+        let g_base = inner_surface(
+            &groove,
+            &g_region,
+            &g_margin,
+            DVec3::Z,
+            &InnerSurfaceParams {
+                grid_step: 0.1,
+                tool_diameter: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g_comp = inner_surface(
+            &groove,
+            &g_region,
+            &g_margin,
+            DVec3::Z,
+            &InnerSurfaceParams {
+                grid_step: 0.1,
+                tool_diameter: 1.2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g_diff = g_base
+            .mesh
+            .positions
+            .iter()
+            .zip(&g_comp.mesh.positions)
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            g_diff < 0.005,
+            "die valley was unnecessarily over-milled by {g_diff:.6} mm"
+        );
+    }
+
+    #[test]
+    fn gap_zone_map_and_painted_zones_control_clearance() {
+        let die = prepared_stump(&StumpParams::default()).unwrap();
+        let default_map = gap_zone_map(&die.mesh, &die.region, &die.margin, 0.8, &[]).unwrap();
+        assert!(!default_map.vertices.is_empty());
+        assert_eq!(default_map.vertices.len(), default_map.zones.len());
+        assert_eq!(default_map.vertices.len(), default_map.distances.len());
+        // Top centre (z = 5.0) is in the Gap zone; margin band (distance <= 0.8) is NoGap.
+        let top_center = DVec3::new(0.0, 0.0, 5.0);
+        let nearest = |map: &GapZoneMap, target: DVec3| {
+            map.vertices
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    die.mesh.positions[**a as usize]
+                        .distance_squared(target)
+                        .total_cmp(&die.mesh.positions[**b as usize].distance_squared(target))
+                })
+                .unwrap()
+                .0
+        };
+        let top_idx = nearest(&default_map, top_center);
+        assert_eq!(default_map.zones[top_idx], GapZone::Gap);
+        assert!(default_map.zones.contains(&GapZone::NoGap));
+
+        // Paint a NoGap zone covering the top rim near +X, then overlap part of it back to Gap
+        // (last edit wins; rim vertices exist densely around r ~ 2.43 mm, z = 5.0).
+        let rim_pt = DVec3::new(2.43, 0.0, 5.0);
+        let rim_side = DVec3::new(2.35, 0.65, 5.0);
+        let edits = vec![
+            GapZoneEdit {
+                center: rim_pt,
+                radius: 1.0,
+                with_gap: false,
+            },
+            GapZoneEdit {
+                center: rim_pt,
+                radius: 0.35,
+                with_gap: true,
+            },
+        ];
+        let edited_map = gap_zone_map(&die.mesh, &die.region, &die.margin, 0.8, &edits).unwrap();
+        assert_eq!(
+            edited_map.zones[nearest(&edited_map, rim_side)],
+            GapZone::NoGap
+        );
+        assert_eq!(edited_map.zones[nearest(&edited_map, rim_pt)], GapZone::Gap);
+
+        // Now verify inner_surface respects the painted NoGap island on the occlusal top
+        // (gap drops to seal_gap = 0.0 mm inside the island, stays at cement_gap = 0.08 mm away).
+        let no_gap_edit = vec![GapZoneEdit {
+            center: top_center,
+            radius: 1.0,
+            with_gap: false,
+        }];
+        let surface = inner_surface(
+            &die.mesh,
+            &die.region,
+            &die.margin,
+            die.axis,
+            &InnerSurfaceParams {
+                cement_gap: 0.08,
+                seal_gap: 0.0,
+                margin_seal_width: 0.8,
+                transition_width: 0.4,
+                grid_step: 0.1,
+                gap_zones: no_gap_edit,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_disk(&surface, die.axis);
+        let prep = die.mesh.extract_triangles(&die.region);
+        let bvh = Bvh::build(&prep);
+        let mut inside_island = 0;
+        let mut outside_island = 0;
+        for &p in &surface.mesh.positions[die.margin.len()..] {
+            let hit = bvh.closest_point(&prep, p).unwrap();
+            if hit.point.z < 4.8 {
+                continue;
+            }
+            let r = hit.point.truncate().length();
+            if r < 0.7 {
+                assert!(
+                    hit.distance < 0.005,
+                    "painted no-gap island still had gap {:.4} mm",
+                    hit.distance
+                );
+                inside_island += 1;
+            } else if r > 1.6 && r < 2.2 {
+                assert!(
+                    (hit.distance - 0.08).abs() < 0.005,
+                    "outside painted no-gap island gap was {:.4} mm (expected 0.08)",
+                    hit.distance
+                );
+                outside_island += 1;
+            }
+        }
+        assert!(inside_island > 10 && outside_island > 10);
+    }
+
+    #[test]
+    fn invalid_tool_diameter_and_gap_zone_edits_are_rejected() {
+        let (mesh, region, margin) = plane();
+        for bad_tool in [-0.1, 5.1, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                inner_surface(
+                    &mesh,
+                    &region,
+                    &margin,
+                    DVec3::Z,
+                    &InnerSurfaceParams {
+                        grid_step: 0.1,
+                        tool_diameter: bad_tool,
+                        ..Default::default()
+                    }
+                ),
+                Err(DesignError::InvalidParameter(_))
+            ));
+        }
+        for bad_edit in [
+            GapZoneEdit {
+                center: DVec3::NAN,
+                radius: 0.5,
+                with_gap: false,
+            },
+            GapZoneEdit {
+                center: DVec3::ZERO,
+                radius: 0.0,
+                with_gap: false,
+            },
+            GapZoneEdit {
+                center: DVec3::ZERO,
+                radius: -0.2,
+                with_gap: true,
+            },
+            GapZoneEdit {
+                center: DVec3::ZERO,
+                radius: f64::NAN,
+                with_gap: true,
+            },
+        ] {
+            assert!(matches!(
+                inner_surface(
+                    &mesh,
+                    &region,
+                    &margin,
+                    DVec3::Z,
+                    &InnerSurfaceParams {
+                        grid_step: 0.1,
+                        gap_zones: vec![bad_edit],
+                        ..Default::default()
+                    }
+                ),
+                Err(DesignError::InvalidParameter(_))
+            ));
+            assert!(matches!(
+                gap_zone_map(&mesh, &region, &margin, 0.8, &[bad_edit]),
+                Err(DesignError::InvalidParameter(_))
+            ));
+        }
+        assert!(matches!(
+            gap_zone_map(&mesh, &[], &margin, 0.8, &[]),
+            Err(DesignError::EmptyRegion)
+        ));
+        assert!(matches!(
+            gap_zone_map(&mesh, &region, &margin[..2], 0.8, &[]),
+            Err(DesignError::InvalidMargin)
+        ));
     }
 }

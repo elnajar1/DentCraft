@@ -451,6 +451,7 @@ pub fn adapt_to_neighbours(
         .iter()
         .any(|v| !v.is_finite() || *v <= 0.0)
         || params.margin_thickness > params.min_wall.min(params.min_occlusal)
+        || params.border().validate().is_err()
     {
         return Err(DesignError::InvalidParameter("contact adaptation controls"));
     }
@@ -462,7 +463,19 @@ pub fn adapt_to_neighbours(
     let axis = unit_axis(inner.axis)?;
     let inner_edges = validate_surface(&inner.mesh, &inner.boundary)?;
     let offset = inner.mesh.positions.len();
-    if crown.mesh.positions.len() <= offset
+    let border_len = crown.border_vertices.len();
+    let outer_end = crown
+        .mesh
+        .positions
+        .len()
+        .checked_sub(border_len)
+        .ok_or(DesignError::InvalidCrownSurface)?;
+    if outer_end <= offset
+        || crown
+            .border_vertices
+            .iter()
+            .enumerate()
+            .any(|(i, &v)| v as usize != outer_end + i)
         || crown.mesh.positions[..offset] != inner.mesh.positions
         || !crown.mesh.triangles.starts_with(&inner.mesh.triangles)
         || crown.margin_vertices != inner.boundary
@@ -473,12 +486,15 @@ pub fn adapt_to_neighbours(
         return Err(DesignError::InvalidCrownSurface);
     }
     let mut outer = TriMesh::new(
-        crown.mesh.positions[offset..].to_vec(),
+        crown.mesh.positions[offset..outer_end].to_vec(),
         crown
             .mesh
             .triangles
             .iter()
-            .filter(|t| t.iter().all(|&v| v as usize >= offset))
+            .filter(|t| {
+                t.iter()
+                    .all(|&v| (v as usize) >= offset && (v as usize) < outer_end)
+            })
             .map(|t| t.map(|v| v - offset as u32))
             .collect(),
     );
@@ -641,7 +657,7 @@ pub fn adapt_to_neighbours(
         .sum();
     // Commit only after every geometric check succeeds.
     let mut result = crown.mesh.clone();
-    result.positions[offset..].copy_from_slice(&outer.positions);
+    result.positions[offset..outer_end].copy_from_slice(&outer.positions);
     if result.signed_volume() <= 0.0 {
         return Err(DesignError::CrownIntersection);
     }

@@ -412,6 +412,7 @@ mod tests {
         let crown = Arc::new(Crown {
             mesh: dentcraft_mesh::TriMesh::default(),
             margin_vertices: vec![],
+            border_vertices: vec![],
             report: dentcraft_design::CrownReport {
                 min_thickness: 0.6,
                 thickened_area: 0.0,
