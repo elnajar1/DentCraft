@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Design, Fdi, Material};
+use crate::{Design, Fdi, InvalidMaterial, Material};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -155,6 +155,36 @@ pub enum CaseIssue {
     MissingJawScan(&'static str, Fdi),
 }
 
+/// A change [`Case::repair`] made to a hand-edited, old or damaged case so it opens cleanly.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CaseRepair {
+    #[error("removed a second restoration on tooth {0}")]
+    DuplicateUnit(Fdi),
+    #[error("removed connector {0}–{1}, which cannot join those teeth")]
+    Connector(Fdi, Fdi),
+    #[error("cleared the margin of tooth {0}, which had fewer than 3 valid points")]
+    Margin(Fdi),
+    #[error("cleared the insertion axis of tooth {0}, which was zero or invalid")]
+    InsertionAxis(Fdi),
+}
+
+impl CaseRepair {
+    /// One note for the user listing `repairs` ("Opened with 2 fixes: ..."), or `None` when the
+    /// case needed none.
+    pub fn note(repairs: &[CaseRepair]) -> Option<String> {
+        if repairs.is_empty() {
+            return None;
+        }
+        let list: Vec<String> = repairs.iter().map(ToString::to_string).collect();
+        let fixes = if repairs.len() == 1 { "fix" } else { "fixes" };
+        Some(format!(
+            "Opened with {} {fixes}: {}",
+            repairs.len(),
+            list.join("; ")
+        ))
+    }
+}
+
 impl Case {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -212,16 +242,66 @@ impl Case {
             self.connectors.retain(|c| *c != connector);
             return true;
         }
-        let both_connectable = [x, y]
-            .iter()
-            .all(|t| self.unit(*t).is_some_and(|u| u.kind.can_connect()));
-        if !x.is_adjacent(y) || !both_connectable {
+        if !self.can_join(x, y) {
             return false;
         }
         if !self.connectors.contains(&connector) {
             self.connectors.push(connector);
         }
         true
+    }
+
+    /// Whether a connector may join `x` and `y`: neighbours that both carry a connectable unit.
+    fn can_join(&self, x: Fdi, y: Fdi) -> bool {
+        let both_connectable = [x, y]
+            .iter()
+            .all(|t| self.unit(*t).is_some_and(|u| u.kind.can_connect()));
+        x.is_adjacent(y) && both_connectable
+    }
+
+    /// Repairs a hand-edited, old or damaged case in place and returns what it changed: keeps
+    /// the first unit per tooth, drops connectors [`Case::set_connected`] would refuse, and
+    /// clears margins with fewer than 3 or non-finite points and insertion axes that are zero
+    /// or non-finite, so their design steps simply redo them. A material with a minimum
+    /// thickness, cement gap or connector area that is not a positive number is rejected
+    /// before anything is changed.
+    pub fn repair(&mut self) -> Result<Vec<CaseRepair>, InvalidMaterial> {
+        self.material.check()?;
+        let mut repairs = Vec::new();
+
+        let mut seen = std::collections::HashSet::new();
+        self.units.retain(|u| {
+            let first = seen.insert(u.tooth);
+            if !first {
+                repairs.push(CaseRepair::DuplicateUnit(u.tooth));
+            }
+            first
+        });
+
+        for c in std::mem::take(&mut self.connectors) {
+            if !self.set_connected(c.a, c.b, true) {
+                repairs.push(CaseRepair::Connector(c.a, c.b));
+            }
+        }
+
+        for (&tooth, design) in &mut self.design.teeth {
+            let bad_margin = design
+                .margin
+                .as_ref()
+                .is_some_and(|m| m.len() < 3 || m.iter().any(|p| !p.is_finite()));
+            if bad_margin {
+                design.margin = None;
+                repairs.push(CaseRepair::Margin(tooth));
+            }
+            if design
+                .insertion_axis
+                .is_some_and(|a| a.try_normalize().is_none())
+            {
+                design.insertion_axis = None;
+                repairs.push(CaseRepair::InsertionAxis(tooth));
+            }
+        }
+        Ok(repairs)
     }
 
     /// Groups of connected units, each ordered along the arch. Single units are their own group.
@@ -331,6 +411,11 @@ pub enum CaseFileError {
     WrongFormat { path: PathBuf },
     #[error("{path} was written by a newer DentCraft (case version {version})")]
     TooNew { path: PathBuf, version: u32 },
+    #[error("{path} cannot be opened: {source}")]
+    Material {
+        path: PathBuf,
+        source: InvalidMaterial,
+    },
 }
 
 impl Case {
@@ -350,7 +435,14 @@ impl Case {
         })
     }
 
+    /// Reads a case file and repairs it (see [`Case::repair`]).
     pub fn load(path: &Path) -> Result<Case, CaseFileError> {
+        Self::load_with_repairs(path).map(|(case, _)| case)
+    }
+
+    /// Reads a case file, repairs it (see [`Case::repair`]) and returns what was repaired, so
+    /// the caller can tell the user.
+    pub fn load_with_repairs(path: &Path) -> Result<(Case, Vec<CaseRepair>), CaseFileError> {
         let text = std::fs::read_to_string(path).map_err(|source| CaseFileError::Io {
             path: path.into(),
             source,
@@ -369,7 +461,12 @@ impl Case {
                 version: file.version,
             });
         }
-        Ok(file.case)
+        let mut case = file.case;
+        let repairs = case.repair().map_err(|source| CaseFileError::Material {
+            path: path.into(),
+            source,
+        })?;
+        Ok((case, repairs))
     }
 }
 
@@ -572,6 +669,186 @@ mod tests {
         assert!(!reverse.is_connected(t(24), t(25)));
         // Single abutment bridge has no multi-abutment common-axis group.
         assert!(reverse.bridge_abutments(t(26)).is_empty());
+    }
+
+    /// Writes `case_json` (the `case` object) as a version 2 case file and loads it.
+    fn load_case_json(name: &str, case_json: &str) -> Result<(Case, Vec<CaseRepair>), String> {
+        let path = temp_file(name);
+        std::fs::write(
+            &path,
+            format!(r#"{{"format":"dentcraft-case","version":2,"case":{case_json}}}"#),
+        )
+        .unwrap();
+        let loaded = Case::load_with_repairs(&path).map_err(|e| e.to_string());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        loaded
+    }
+
+    #[test]
+    fn repair_keeps_the_first_unit_per_tooth() {
+        let (case, repairs) = load_case_json(
+            "dup",
+            r#"{"name":"x","units":[{"tooth":14,"kind":"crown"},{"tooth":15,"kind":"veneer"},
+                {"tooth":14,"kind":"inlay"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(repairs, vec![CaseRepair::DuplicateUnit(t(14))]);
+        assert_eq!(case.units.len(), 2);
+        assert_eq!(case.unit(t(14)).unwrap().kind, RestorationKind::Crown);
+        assert!(case.validate().is_empty(), "{:?}", case.validate());
+    }
+
+    #[test]
+    fn repair_drops_connectors_that_set_connected_would_refuse() {
+        // 14–15 is fine; 15–16 has no unit on 16; 13–15 are not neighbours; 15–21 is a veneer;
+        // the second 14–15 is a duplicate.
+        let (case, repairs) = load_case_json(
+            "conn",
+            r#"{"name":"x","units":[{"tooth":13,"kind":"crown"},{"tooth":14,"kind":"crown"},
+                {"tooth":15,"kind":"pontic"},{"tooth":21,"kind":"veneer"}],
+              "connectors":[{"a":14,"b":15},{"a":15,"b":16},{"a":13,"b":15},{"a":15,"b":21},
+                {"a":15,"b":14}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            repairs,
+            vec![
+                CaseRepair::Connector(t(15), t(16)),
+                CaseRepair::Connector(t(13), t(15)),
+                CaseRepair::Connector(t(15), t(21)),
+            ]
+        );
+        assert_eq!(case.connectors, vec![Connector::new(t(14), t(15))]);
+        assert!(case.validate().is_empty(), "{:?}", case.validate());
+    }
+
+    #[test]
+    fn repair_clears_short_and_non_finite_margins() {
+        let mut case = designed_bridge();
+        let good = case.design.teeth[&t(14)].margin.clone();
+        case.design.teeth.entry(t(15)).or_default().margin =
+            Some(vec![glam::DVec3::X, glam::DVec3::Y]);
+        case.design.teeth.entry(t(16)).or_default().margin = Some(vec![
+            glam::DVec3::X,
+            glam::DVec3::new(f64::NAN, 0.0, 0.0),
+            glam::DVec3::Y,
+        ]);
+        let repairs = case.repair().unwrap();
+        assert_eq!(
+            repairs,
+            vec![CaseRepair::Margin(t(15)), CaseRepair::Margin(t(16))]
+        );
+        assert_eq!(case.design.teeth[&t(14)].margin, good);
+        assert_eq!(case.design.teeth[&t(15)].margin, None);
+        assert_eq!(case.design.teeth[&t(16)].margin, None);
+
+        // From a file: a two-point margin opens with the margin cleared.
+        let (case, repairs) = load_case_json(
+            "margin",
+            r#"{"name":"x","units":[{"tooth":14,"kind":"crown"}],
+              "design":{"teeth":{"14":{"margin":[[0,0,0],[1,0,0]]}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(repairs, vec![CaseRepair::Margin(t(14))]);
+        assert_eq!(case.design.teeth[&t(14)].margin, None);
+    }
+
+    #[test]
+    fn repair_clears_zero_and_non_finite_insertion_axes() {
+        let mut case = designed_bridge();
+        let good = case.design.teeth[&t(14)].insertion_axis;
+        case.design.teeth.entry(t(15)).or_default().insertion_axis = Some(glam::DVec3::ZERO);
+        case.design.teeth.entry(t(16)).or_default().insertion_axis =
+            Some(glam::DVec3::new(0.0, f64::INFINITY, 1.0));
+        let repairs = case.repair().unwrap();
+        assert_eq!(
+            repairs,
+            vec![
+                CaseRepair::InsertionAxis(t(15)),
+                CaseRepair::InsertionAxis(t(16))
+            ]
+        );
+        assert_eq!(case.design.teeth[&t(14)].insertion_axis, good);
+        assert_eq!(case.design.teeth[&t(15)].insertion_axis, None);
+        assert_eq!(case.design.teeth[&t(16)].insertion_axis, None);
+
+        let (case, repairs) = load_case_json(
+            "axis",
+            r#"{"name":"x","units":[{"tooth":14,"kind":"crown"}],
+              "design":{"teeth":{"14":{"insertion_axis":[0,0,0]}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(repairs, vec![CaseRepair::InsertionAxis(t(14))]);
+        assert_eq!(case.design.teeth[&t(14)].insertion_axis, None);
+    }
+
+    #[test]
+    fn a_material_limit_that_is_not_positive_is_rejected_naming_the_field() {
+        let material = |field: &str, value: &str| {
+            let mut fields = serde_json::to_value(Material::zirconia()).unwrap();
+            fields[field] = serde_json::from_str(value).unwrap();
+            fields.to_string()
+        };
+        for (field, value) in [
+            ("min_wall_thickness", "0"),
+            ("min_occlusal_thickness", "-0.5"),
+            ("cement_gap", "0.0"),
+            ("min_connector_area", "-9"),
+        ] {
+            let json = format!(
+                r#"{{"name":"x","units":[{{"tooth":14,"kind":"crown"}},{{"tooth":14,"kind":"crown"}}],
+                    "material":{}}}"#,
+                material(field, value)
+            );
+            let message = load_case_json("material", &json).unwrap_err();
+            assert!(message.contains(field), "{field}: {message}");
+            assert!(message.contains("preset"), "{field}: {message}");
+        }
+        // Non-finite values cannot be written in JSON, but a case in memory can hold them.
+        let mut case = designed_bridge();
+        case.material.min_wall_thickness = f64::NAN;
+        case.units.push(case.units[0]);
+        let before = case.clone();
+        let err = case.repair().unwrap_err();
+        assert_eq!(err.field, "min_wall_thickness");
+        // NaN is not equal to itself, so compare everything but the material.
+        assert_eq!(
+            (&case.units, &case.connectors, &case.design),
+            (&before.units, &before.connectors, &before.design),
+            "a rejected case is left untouched"
+        );
+        case.material.min_wall_thickness = f64::INFINITY;
+        assert_eq!(case.repair().unwrap_err().field, "min_wall_thickness");
+        // Every preset passes, and a thin but positive minimum is kept.
+        for preset in Material::presets() {
+            preset.check().unwrap();
+        }
+        let (case, repairs) = load_case_json(
+            "thin",
+            &format!(
+                r#"{{"name":"x","material":{}}}"#,
+                material("min_wall_thickness", "0.02")
+            ),
+        )
+        .unwrap();
+        assert!(repairs.is_empty());
+        assert_eq!(case.material.min_wall_thickness, 0.02);
+    }
+
+    #[test]
+    fn a_sound_case_needs_no_repair_and_the_note_counts_fixes() {
+        let mut case = designed_bridge();
+        let before = case.clone();
+        assert!(case.repair().unwrap().is_empty());
+        assert_eq!(case, before);
+        assert_eq!(CaseRepair::note(&[]), None);
+        assert_eq!(
+            CaseRepair::note(&[CaseRepair::DuplicateUnit(t(14))]).unwrap(),
+            "Opened with 1 fix: removed a second restoration on tooth 14"
+        );
+        let note = CaseRepair::note(&[CaseRepair::Margin(t(14)), CaseRepair::InsertionAxis(t(14))])
+            .unwrap();
+        assert!(note.starts_with("Opened with 2 fixes: "), "{note}");
     }
 
     #[test]

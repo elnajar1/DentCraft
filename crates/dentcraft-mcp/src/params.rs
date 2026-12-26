@@ -215,6 +215,9 @@ pub struct CaseInfoOutput {
     pub scans: Vec<ScanInfo>,
     pub validation_issues: Vec<String>,
     pub workflow_progress: [usize; 2],
+    /// What `open_case` repaired in a damaged case file; left out when nothing was.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repairs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

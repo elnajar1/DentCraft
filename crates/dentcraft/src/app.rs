@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dentcraft_case::{Case, Fdi, Material, Scan, ScanRole};
+use dentcraft_case::{Case, CaseRepair, Fdi, Material, Scan, ScanRole};
 use dentcraft_mesh::Aabb;
 use dentcraft_render::{MeshId, ViewPreset};
 use dentcraft_workflow::{Session, StepId, plan};
@@ -1412,9 +1412,12 @@ impl DentCraftApp {
     /// Opens a case file and re-imports its scans with their saved roles.
     fn open_case(&mut self, path: PathBuf) {
         match document::load(&path) {
-            Ok(case) => {
+            Ok((case, repairs)) => {
                 self.show_case(case);
                 self.doc = Document::at(path, &self.case);
+                if let Some(message) = CaseRepair::note(&repairs) {
+                    self.toasts.push(Toast { message });
+                }
             }
             Err(err) => self.fail(err.to_string()),
         }

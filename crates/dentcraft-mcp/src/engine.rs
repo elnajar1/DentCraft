@@ -37,11 +37,14 @@ pub struct Engine {
 impl Engine {
     pub fn open_case(&mut self, args: OpenCaseArgs) -> Result<CaseInfoOutput, String> {
         let mut base_dir: Option<PathBuf> = None;
+        let mut repairs = Vec::new();
         let mut case = if let Some(ref file) = args.case_file {
             let path = PathBuf::from(file);
             base_dir = path.parent().map(Path::to_path_buf);
-            Case::load(&path)
-                .map_err(|e| format!("failed to load case '{}': {e}", path.display()))?
+            let (case, fixed) = Case::load_with_repairs(&path)
+                .map_err(|e| format!("failed to load case '{}': {e}", path.display()))?;
+            repairs = fixed;
+            case
         } else {
             Case::new(args.name.clone().unwrap_or_else(|| "mcp-case".into()))
         };
@@ -133,7 +136,8 @@ impl Engine {
             advance_past_step(&mut state.session, StepId::Scans);
         }
 
-        let info = build_case_info(&state);
+        let mut info = build_case_info(&state);
+        info.repairs = repairs.iter().map(ToString::to_string).collect();
         self.open = Some(state);
         Ok(info)
     }
@@ -1651,6 +1655,7 @@ fn build_case_info(state: &OpenCaseState) -> CaseInfoOutput {
             .map(|i| i.to_string())
             .collect(),
         workflow_progress: [done, total],
+        repairs: Vec::new(),
     }
 }
 

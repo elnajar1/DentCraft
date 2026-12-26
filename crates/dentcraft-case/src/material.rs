@@ -162,6 +162,39 @@ impl Material {
             Self::wax(),
         ]
     }
+
+    /// Checks that the minimum thicknesses, the cement gap and the connector area are positive
+    /// and finite; returns the first one that is not.
+    pub fn check(&self) -> Result<(), InvalidMaterial> {
+        let fields = [
+            ("cement_gap", self.cement_gap),
+            ("min_occlusal_thickness", self.min_occlusal_thickness),
+            ("min_wall_thickness", self.min_wall_thickness),
+            ("min_connector_area", self.min_connector_area),
+        ];
+        for (field, value) in fields {
+            if !(value.is_finite() && value > 0.0) {
+                return Err(InvalidMaterial {
+                    material: self.name.clone(),
+                    field,
+                    value,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A material limit that is not a positive, finite number, found when a case is opened.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[error(
+    "material \"{material}\" has {field} = {value}, which must be a positive number; pick a material preset"
+)]
+pub struct InvalidMaterial {
+    pub material: String,
+    /// The field's name in the case file.
+    pub field: &'static str,
+    pub value: f64,
 }
 
 impl Default for Material {
