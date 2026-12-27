@@ -2644,6 +2644,7 @@ mod tests {
                         tooth: Some(tooth),
                         margin: None,
                         needs_trace: &[],
+                        results: &ToothResults::default(),
                         orient: None,
                         axis: None,
                         inner: None,
