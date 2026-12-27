@@ -56,8 +56,6 @@ case-setup-missing-teeth = Elija un diente
 case-setup-missing-jaw-scan = Añada el escaneo de la arcada preparada
 case-setup-loading-scans = Cargando escaneos…
 case-name-hint = Nombre del caso
-recent-cases-title = Casos recientes
-recent-cases-not-found = no encontrado
 teeth-units =
     { $count ->
         [one] { $count } unidad
@@ -136,6 +134,7 @@ scan-show = Mostrar
 scan-loading = Cargando…
 scan-opacity = Opacidad
 scan-triangles = { $count } triángulos
+scan-collapsed-dropped = Caras degeneradas descartadas al importar: { $count }
 role-upper = Arcada superior
 role-lower = Arcada inferior
 role-upper-pre-op = Arcada superior (preoperatoria)

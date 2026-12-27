@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dentcraft_case::{Case, Fdi, Material, Scan, ScanRole};
+use dentcraft_case::{Case, CaseRepair, Fdi, Material, Scan, ScanRole};
 use dentcraft_mesh::Aabb;
 use dentcraft_render::{MeshId, ViewPreset};
 use dentcraft_workflow::{Session, StepId, plan};
@@ -21,8 +21,7 @@ use crate::axis_step::{self, AXIS, AxisStep};
 use crate::brand::{self, BrandAsset};
 use crate::browser::{self, SECTIONS_KEY, Section, Sections};
 use crate::case_setup::{
-    self, DESIGN_MODE_KEY, DesignMode, LANGUAGE_KEY, RECENT_CASES_KEY, RecentCases, RecentEntry,
-    StoredSettings, THEME_KEY,
+    self, DESIGN_MODE_KEY, DesignMode, LANGUAGE_KEY, StoredSettings, THEME_KEY,
 };
 use crate::chart::{self, ChartEdit};
 use crate::color_maps::{self, ColorMaps, HoverReadout, ToothInput};
@@ -45,13 +44,14 @@ use crate::recovery::{self, Autosave};
 use crate::report::{self, AppReportInput};
 use crate::selection::{self, Object as SelectedObject, Selection};
 use crate::step_parameters;
-use crate::theme::{self, Palette, RADIUS_LG, RADIUS_SM, SIZE_SMALL, ThemeKind};
+use crate::step_view;
+use crate::theme::{self, Palette, RADIUS_LG, SIZE_SMALL, ThemeKind};
 use crate::toolbar::{self, Command, ToolbarView, WorkspaceMenu};
 use crate::tools::{self, MEASURE, Measure, Tools};
 use crate::tooth_view::{self, FrameTrigger};
 use crate::viewport::Viewport;
 use crate::widgets::{Icon, icon_button, paint_icon, small_button, small_icon_button};
-use crate::workflow_panel::{self, StepAction, WorkflowView};
+use crate::workflow_panel::{self, StepAction, ToothResults, WorkflowView};
 
 /// A screenshot run of a full real case designs every step of the tooth: a large preparation takes
 /// about a minute on its own.
@@ -245,10 +245,6 @@ pub struct DentCraftApp {
     about_open: bool,
     /// Open and collapsed sections of the side panels.
     sections: Sections,
-    /// Recently opened or saved case paths, persisted with app settings.
-    recent_cases: RecentCases,
-    /// Cached recent-case rows, refreshed on startup and when Case setup opens.
-    recent_entries: Vec<RecentEntry>,
     /// The active viewport tool.
     tools: Tools,
     /// Points from `--measure`, waiting for the scans to load.
@@ -290,6 +286,7 @@ pub struct DentCraftApp {
     frame_crown: bool,
     /// Frames the tooth once per (step, tooth) entry, when its margin is there.
     tooth_frame: FrameTrigger,
+    step_view: step_view::StepView,
     /// `--export DIR`, waiting for the startup chain to finish.
     pending_export: Option<PathBuf>,
     /// Step errors a screenshot run has already reported (see [`new_step_errors`]).
@@ -344,7 +341,6 @@ impl DentCraftApp {
         theme::install(&cc.egui_ctx, theme);
         let language = start.language.or(stored.language).unwrap_or_default();
         i18n::set_language(language);
-        let recent_entries = stored.recent_cases.entries();
 
         let initial_view = start.view.unwrap_or(ViewPreset::Occlusal);
         let case = Case::new(UNTITLED);
@@ -381,8 +377,6 @@ impl DentCraftApp {
             case_setup: false,
             about_open: start.about_open,
             sections,
-            recent_cases: stored.recent_cases,
-            recent_entries,
             tools: Tools::default(),
             pending_measure: start.measure,
             margin: MarginStep::new(Some(cc.egui_ctx.clone())),
@@ -409,6 +403,7 @@ impl DentCraftApp {
             pending_finish: None,
             frame_crown: false,
             tooth_frame: FrameTrigger::default(),
+            step_view: step_view::StepView::new(start.hide.clone(), start.view.is_some()),
             pending_export: start.export,
             reported_errors: HashSet::new(),
             step_failures: Vec::new(),
@@ -948,12 +943,57 @@ impl DentCraftApp {
                 self.export.simplify = on;
                 return;
             }
+            StepAction::SetAxisZ(on) => {
+                self.export.axis_z = on;
+                return;
+            }
             StepAction::ExportStl => {
                 if let Some(dir) = rfd::FileDialog::new()
                     .set_title("Export crowns as STL")
                     .pick_folder()
                 {
-                    self.export.start(dir, &self.case.name, &self.export_plan());
+                    self.export.start(dir, &self.case, &self.export_plan());
+                }
+                return;
+            }
+            StepAction::ExportZip => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export case as ZIP")
+                    .add_filter("ZIP archive", &["zip"])
+                    .set_file_name(export_step::zip_file_name(&self.case.name))
+                    .save_file()
+                {
+                    let path = export_step::with_zip_extension(path);
+                    self.export
+                        .start_zip(path, self.case.clone(), &self.export_plan());
+                }
+                return;
+            }
+            StepAction::ExportMultiZip => {
+                if let Some(case_files) = rfd::FileDialog::new()
+                    .set_title("Select ready cases to include in ZIP")
+                    .add_filter("DentCraft case", &[document::EXTENSION])
+                    .pick_files()
+                    && !case_files.is_empty()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("Save multi-case ZIP")
+                        .add_filter("ZIP archive", &["zip"])
+                        .set_file_name("dentcraft_cases.zip")
+                        .save_file()
+                {
+                    let path = export_step::with_zip_extension(path);
+                    let plan = self.export_plan();
+                    let open_ready = plan
+                        .iter()
+                        .any(|i| i.crown.is_some())
+                        .then(|| (self.case.clone(), plan));
+                    self.export.start_multi_zip(
+                        path,
+                        open_ready,
+                        self.doc.path(),
+                        case_files,
+                        self.anatomy.tooth_library(),
+                    );
                 }
                 return;
             }
@@ -1331,7 +1371,7 @@ impl DentCraftApp {
                 return;
             }
             let plan = self.export_plan();
-            self.export.start(dir, &self.case.name, &plan);
+            self.export.start(dir, &self.case, &plan);
         }
     }
 
@@ -1448,7 +1488,6 @@ impl DentCraftApp {
     fn new_case(&mut self) {
         self.reset(Case::new(UNTITLED));
         self.doc = Document::untitled(&self.case);
-        self.refresh_recent_entries();
     }
 
     fn request_new(&mut self) {
@@ -1467,11 +1506,6 @@ impl DentCraftApp {
         else {
             return;
         };
-        self.request_open_path(path);
-    }
-
-    /// Opens `path`, asking to confirm first when the current case has unsaved changes.
-    fn request_open_path(&mut self, path: PathBuf) {
         if self.is_dirty() {
             self.confirm_discard = Some(Discard::Open(path));
         } else {
@@ -1479,29 +1513,17 @@ impl DentCraftApp {
         }
     }
 
-    fn refresh_recent_entries(&mut self) {
-        self.recent_entries = self.recent_cases.entries();
-    }
-
-    fn record_recent_case(&mut self, path: &std::path::Path) {
-        if self.screenshot.is_none() {
-            self.recent_cases.record(path);
-            self.refresh_recent_entries();
-        }
-    }
-
     /// Opens a case file and re-imports its scans with their saved roles.
     fn open_case(&mut self, path: PathBuf) {
         match document::load(&path) {
-            Ok(case) => {
-                self.record_recent_case(&path);
+            Ok((case, repairs)) => {
                 self.show_case(case);
                 self.doc = Document::at(path, &self.case);
+                if let Some(message) = CaseRepair::note(&repairs) {
+                    self.toasts.push(Toast { message });
+                }
             }
-            Err(err) => {
-                self.refresh_recent_entries();
-                self.fail(err.to_string());
-            }
+            Err(err) => self.fail(err.to_string()),
         }
     }
 
@@ -1627,7 +1649,6 @@ impl DentCraftApp {
         };
         match document::save(&self.case, &path) {
             Ok(()) => {
-                self.record_recent_case(&path);
                 self.doc.mark_saved(path, &self.case);
                 true
             }
@@ -2162,10 +2183,7 @@ impl DentCraftApp {
             }
             Command::SaveDesignReport => self.save_design_report(),
             Command::Import => self.pick_files(),
-            Command::CaseSetup => {
-                self.case_setup = true;
-                self.refresh_recent_entries();
-            }
+            Command::CaseSetup => self.case_setup = true,
             Command::ToggleExpert => {
                 self.expert_mode = !self.expert_mode;
                 self.saved_mode = self.design_mode();
@@ -2468,9 +2486,8 @@ impl DentCraftApp {
         }
     }
 
-    /// The case setup screen, centred over the window: optional Recent cases on a fresh case,
-    /// case name, three numbered sections (1 Teeth, 2 Scans, 3 Material), and "Start design"
-    /// with a secondary "Close".
+    /// The case setup screen, centred over the window: case name, three numbered sections
+    /// (1 Teeth, 2 Scans, 3 Material), and "Start design" with a secondary "Close".
     fn case_setup_modal(&mut self, ctx: &egui::Context) {
         if !self.case_setup || self.recovery_prompt.is_some() {
             return;
@@ -2478,20 +2495,12 @@ impl DentCraftApp {
         let p = self.palette();
         let screen = ctx.content_rect();
         let width = (screen.width() - 80.0).clamp(480.0, 920.0);
-        let show_recent = !self.recent_entries.is_empty()
-            && case_setup::is_empty_and_untouched(&self.case, &self.doc, &self.objects);
-        let recent_reserve = if show_recent {
-            48.0 + self.recent_entries.len() as f32 * 26.0
-        } else {
-            0.0
-        };
-        let height = (screen.height() - 250.0 - recent_reserve).clamp(200.0, 720.0);
+        let height = (screen.height() - 250.0).clamp(200.0, 720.0);
         let scan_states = case_setup::scan_states(&self.objects);
         let blocker = case_setup::setup_blocker(&self.case, &scan_states);
         let can_start = blocker.is_none();
         let mut close = false;
         let mut start_design = false;
-        let mut open_recent: Option<PathBuf> = None;
         let modal_id = egui::Id::unique("case_setup");
         let modal = egui::Modal::new(modal_id)
             .area(egui::Modal::default_area(modal_id).fade_in(false))
@@ -2514,10 +2523,6 @@ impl DentCraftApp {
                         .size(SIZE_SMALL)
                         .color(p.text_dim),
                 );
-                if show_recent {
-                    ui.add_space(8.0);
-                    open_recent = recent_cases_panel(ui, &self.recent_entries, &p);
-                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label(
@@ -2649,9 +2654,7 @@ impl DentCraftApp {
                     );
                 }
             });
-        if let Some(path) = open_recent {
-            self.request_open_path(path);
-        } else if start_design {
+        if start_design {
             self.case_setup = false;
             self.workflow_error = None;
             case_setup::advance_to_first_unfinished(&mut self.session);
@@ -2959,6 +2962,19 @@ impl DentCraftApp {
             .filter(|s| s.id == StepId::Connectors)
             .map(|_| self.connectors.card(&self.case));
         let needs_trace = self.margin.needs_trace();
+        let results = self
+            .session
+            .current()
+            .map_or_else(ToothResults::default, |s| {
+                tooth_results(
+                    &s.teeth,
+                    &self.case,
+                    &self.objects,
+                    &self.inner,
+                    &self.anatomy,
+                    &self.contacts,
+                )
+            });
         let margin_card = self.tooth.map(|t| self.margin.card(t));
         let can_auto_design = self.auto_design.is_none()
             && self.session.current().is_some_and(|s| {
@@ -2993,6 +3009,7 @@ impl DentCraftApp {
             tooth: self.tooth,
             margin: margin_card,
             needs_trace: &needs_trace,
+            results: &results,
             orient: Some(self.orient.card(self.case.design.jaw_frame.is_some())),
             axis: self.tooth.map(|t| {
                 let abutments = self.case.bridge_abutments(t).len();
@@ -3173,14 +3190,14 @@ impl DentCraftApp {
                 self.viewport.go_to(preset, bounds.as_ref());
             }
         }
+        let step = self.session.current().map(|s| s.id);
+        self.step_view.update(step, self.tooth, &mut self.objects);
         let options = self.palette().render_options(self.theme);
-        let hidden_arch = hidden_arch_for_frame(
-            !self.expert_mode,
-            self.session.current().map(|s| s.id),
-            self.tooth,
-            self.design_objects.auto_hide,
-            &self.viewport.camera,
-        );
+        let hidden_arch = self
+            .design_objects
+            .auto_hide
+            .then(|| design_objects::auto_hidden_arch(&self.viewport.camera))
+            .flatten();
         for obj in &mut self.objects {
             obj.auto_hidden =
                 hidden_arch.is_some() && design_objects::role_arch(obj.role) == hidden_arch;
@@ -3923,36 +3940,6 @@ fn next_untraced_margin_tooth(case: &Case, session: &Session) -> Option<Fdi> {
         .find(|t| case.design.teeth.get(t).is_none_or(|d| d.margin.is_none()))
 }
 
-/// Which arch is auto-hidden for this frame (per-frame only; never modifies `obj.visible`).
-/// In Guided mode on Margin, Insertion axis or Inner surface, hides the arch opposite the active
-/// tooth regardless of camera angle so the opposing jaw never obscures the preparation.
-/// On all other steps (including Occlusion & contacts) and in Expert mode, uses the camera rule.
-fn hidden_arch_for_frame(
-    guided: bool,
-    step: Option<StepId>,
-    tooth: Option<Fdi>,
-    auto_hide: bool,
-    camera: &dentcraft_render::Camera,
-) -> Option<dentcraft_case::Arch> {
-    if guided
-        && step.is_some_and(|s| {
-            matches!(
-                s,
-                StepId::Margin | StepId::InsertionAxis | StepId::InnerSurface
-            )
-        })
-        && let Some(t) = tooth
-    {
-        return Some(match t.arch() {
-            dentcraft_case::Arch::Upper => dentcraft_case::Arch::Lower,
-            dentcraft_case::Arch::Lower => dentcraft_case::Arch::Upper,
-        });
-    }
-    auto_hide
-        .then(|| design_objects::auto_hidden_arch(camera))
-        .flatten()
-}
-
 /// Current crown or shaped pontic mesh for `tooth` (with contact adaptation when present),
 /// shared by export and connector cross-section checks.
 fn resolve_unit_crown(
@@ -3972,6 +3959,32 @@ fn resolve_unit_crown(
             .adapted(case, objects, tooth, &base)
             .unwrap_or(base),
     )
+}
+
+/// Which of `teeth` have a current result in the Inner surface, Anatomy and Occlusion & contacts
+/// steps, for the done marks of the wizard's tooth chips. Each step's own staleness check decides:
+/// a result built before a change it depends on (margin, axis, material) is not current.
+pub(crate) fn tooth_results(
+    teeth: &[Fdi],
+    case: &Case,
+    objects: &[SceneObject],
+    inner: &InnerStep,
+    anatomy: &AnatomyStep,
+    contacts: &ContactsStep,
+) -> ToothResults {
+    let mut results = ToothResults::default();
+    for &tooth in teeth {
+        if inner.built(&case.design, &case.material, tooth).is_some() {
+            results.inner_surface.push(tooth);
+        }
+        if let Some(crown) = anatomy.crown(case, tooth) {
+            results.crown.push(tooth);
+            if contacts.settled(case, objects, tooth, &crown) {
+                results.contacts.push(tooth);
+            }
+        }
+    }
+    results
 }
 
 /// The `(step, error)` pairs of one tooth's step cards as `step on tooth: message` lines, each
@@ -4061,110 +4074,17 @@ fn object_row(ui: &mut egui::Ui, obj: &mut SceneObject, hovered: bool, p: &Palet
         .size(SIZE_SMALL)
         .color(p.text_dim),
     );
+    if let Some(dropped) = obj.loaded().map(|l| l.collapsed_dropped).filter(|&n| n > 0) {
+        ui.label(
+            RichText::new(tr!(
+                "scan-collapsed-dropped",
+                count = group_thousands(dropped)
+            ))
+            .size(SIZE_SMALL)
+            .color(p.text_dim),
+        );
+    }
     remove
-}
-
-/// Short list of recently opened or saved cases shown at the top of Case setup on a fresh case.
-/// Returns the path of an existing case that was clicked.
-fn recent_cases_panel(ui: &mut egui::Ui, entries: &[RecentEntry], p: &Palette) -> Option<PathBuf> {
-    let mut chosen = None;
-    egui::Frame::new()
-        .fill(p.panel_header)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(RADIUS_SM))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(tr!("recent-cases-title"))
-                    .size(SIZE_SMALL)
-                    .strong()
-                    .color(p.text),
-            );
-            ui.add_space(4.0);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for entry in entries {
-                let sense = if entry.exists {
-                    egui::Sense::click()
-                } else {
-                    egui::Sense::hover()
-                };
-                let (rect, response) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 24.0), sense);
-                if ui.is_rect_visible(rect) {
-                    if entry.exists && response.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(RADIUS_SM), p.hover);
-                    }
-                    let mut row = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(rect.shrink2(vec2(6.0, 0.0)))
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    let name_color = if entry.exists {
-                        p.text
-                    } else {
-                        p.text_dim.gamma_multiply(0.75)
-                    };
-                    let dim_color = if entry.exists {
-                        p.text_dim
-                    } else {
-                        p.text_dim.gamma_multiply(0.75)
-                    };
-                    row.add(
-                        egui::Label::new(
-                            RichText::new(&entry.file_name).strong().color(name_color),
-                        )
-                        .selectable(false),
-                    );
-                    row.add_space(4.0);
-                    if !entry.exists {
-                        row.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(tr!("recent-cases-not-found"))
-                                        .size(SIZE_SMALL)
-                                        .italics()
-                                        .color(dim_color),
-                                )
-                                .selectable(false),
-                            );
-                            if !entry.folder.is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&entry.folder)
-                                            .size(SIZE_SMALL)
-                                            .color(dim_color),
-                                    )
-                                    .truncate()
-                                    .selectable(false),
-                                );
-                            }
-                        });
-                    } else if !entry.folder.is_empty() {
-                        row.add(
-                            egui::Label::new(
-                                RichText::new(&entry.folder)
-                                    .size(SIZE_SMALL)
-                                    .color(dim_color),
-                            )
-                            .truncate()
-                            .selectable(false),
-                        );
-                    }
-                }
-                let response = if entry.exists {
-                    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-                } else {
-                    response
-                };
-                let response = response.on_hover_text(entry.path.display().to_string());
-                if entry.exists && response.clicked() {
-                    chosen = Some(entry.path.clone());
-                }
-            }
-        });
-    chosen
 }
 
 /// Undo or redo button of the app bar: enabled with `tip` when there is a step to take.
@@ -4296,7 +4216,6 @@ impl eframe::App for DentCraftApp {
             storage.set_string(THEME_KEY, self.theme.key().to_owned());
             storage.set_string(LANGUAGE_KEY, self.language.key().to_owned());
             storage.set_string(SECTIONS_KEY, self.sections.to_key());
-            storage.set_string(RECENT_CASES_KEY, self.recent_cases.to_storage());
             storage.set_string(DESIGN_MODE_KEY, self.saved_mode.key().to_owned());
         }
     }
@@ -4480,6 +4399,7 @@ mod tests {
             state: ObjectState::Ready(Box::new(Loaded {
                 bvh: Bvh::build(&jaw),
                 render: Arc::new(MeshData::from_mesh(&jaw)),
+                collapsed_dropped: 0,
                 mesh: jaw,
             })),
         }];
@@ -4735,71 +4655,5 @@ mod tests {
             .position(|s| s.id == StepId::Finish)
             .unwrap();
         assert_eq!(session.status(finish_idx), StepStatus::Pending);
-    }
-
-    #[test]
-    fn guided_hides_opposite_arch_on_prep_steps_without_touching_visibility() {
-        use dentcraft_case::{Arch, RestorationKind};
-        use dentcraft_render::Camera;
-
-        let t16 = Fdi::new(16).unwrap();
-        let t46 = Fdi::new(46).unwrap();
-        let mut case = Case::new("upper-and-lower");
-        case.set_unit(t16, RestorationKind::Crown);
-        case.set_unit(t46, RestorationKind::Crown);
-
-        // Camera looking straight up/down with auto_hide disabled so the camera rule returns None.
-        let camera = Camera::default();
-        assert_eq!(
-            hidden_arch_for_frame(false, Some(StepId::Margin), Some(t46), false, &camera),
-            None
-        );
-
-        // In Guided mode on Margin, InsertionAxis, and InnerSurface, tooth 46 (lower) hides the
-        // upper arch regardless of camera angle or auto_hide setting.
-        for step in [StepId::Margin, StepId::InsertionAxis, StepId::InnerSurface] {
-            let hidden = hidden_arch_for_frame(true, Some(step), Some(t46), false, &camera);
-            assert_eq!(hidden, Some(Arch::Upper), "{step:?} on tooth 46");
-            let hidden_upper = hidden_arch_for_frame(true, Some(step), Some(t16), false, &camera);
-            assert_eq!(hidden_upper, Some(Arch::Lower), "{step:?} on tooth 16");
-        }
-
-        // Not on Occlusion & contacts (or Anatomy): falls back to the camera rule.
-        assert_eq!(
-            hidden_arch_for_frame(true, Some(StepId::Occlusion), Some(t46), false, &camera),
-            None
-        );
-
-        // Applying `hidden_arch` only updates the per-frame `auto_hidden` flag; user `visible`
-        // choices stay untouched.
-        let mut upper = SceneObject {
-            id: MeshId(1),
-            name: "upper".into(),
-            path: PathBuf::from("upper.stl"),
-            role: ScanRole::Upper,
-            color: objects::STONE,
-            visible: true,
-            opacity: 1.0,
-            auto_hidden: false,
-            state: ObjectState::Loading,
-        };
-        let mut lower = SceneObject {
-            id: MeshId(2),
-            name: "lower".into(),
-            path: PathBuf::from("lower.stl"),
-            role: ScanRole::Lower,
-            color: objects::STONE,
-            visible: true,
-            opacity: 1.0,
-            auto_hidden: false,
-            state: ObjectState::Loading,
-        };
-        let hidden = hidden_arch_for_frame(true, Some(StepId::Margin), Some(t46), false, &camera);
-        for obj in [&mut upper, &mut lower] {
-            obj.auto_hidden = hidden.is_some() && design_objects::role_arch(obj.role) == hidden;
-        }
-        assert!(upper.auto_hidden && upper.visible);
-        assert!(!lower.auto_hidden && lower.visible);
-        assert!(!upper.shown() && lower.shown());
     }
 }
