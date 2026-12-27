@@ -102,8 +102,9 @@ fn reorder_single_line(line: &str, out: &mut String) {
     }
 }
 
-/// Inserts a temporary Left-to-Right Mark (U+200E) before any numeric value followed by
-/// whitespace and a Latin/SI unit (e.g. `2.5 mm`, `-0.05 mm`, `9 mm²`).
+/// Inserts a temporary Left-to-Right Mark (U+200E) before any signed number, so the sign stays
+/// on its left, and before any number followed by whitespace and a Latin/SI unit (e.g. `2.5 mm`,
+/// `-0.05 mm`, `9 mm²`).
 ///
 /// Under UAX #9 Rule W2, European digits following Arabic letters become Arabic Numbers (AN),
 /// which causes the space between the number and a Latin unit to resolve RTL and flip `2.5 mm`
@@ -118,7 +119,7 @@ fn mark_number_with_unit(line: &str) -> (Cow<'_, str>, bool) {
         let starts_num = !prev_alnum
             && (ch.is_ascii_digit()
                 || (is_sign && iter.peek().is_some_and(|&(_, n)| n.is_ascii_digit())));
-        if starts_num && number_followed_by_latin_unit(&line[idx..]) {
+        if starts_num && (is_sign || number_followed_by_latin_unit(&line[idx..])) {
             positions.push(idx);
         }
         prev_alnum = ch.is_alphanumeric();
@@ -611,5 +612,11 @@ mod tests {
         assert!(pos_of('.') < pos_of('5'));
         assert!(pos_of('5') < pos_of('m'));
         assert!(pos_of('m') < pos_of('س'));
+    }
+
+    #[test]
+    fn a_minus_sign_stays_on_the_left_of_its_number() {
+        assert_eq!(reorder("المسافة -0.1 – +0.3 mm"), "-0.1 – +0.3 mm المسافة");
+        assert_eq!(reorder("الإزاحة -0.5"), "-0.5 الإزاحة");
     }
 }

@@ -33,7 +33,7 @@ use crate::design_objects::{self, DesignObjects, DesignPart, PartGeometry, PartK
 use crate::document::{self, Document};
 use crate::export_step::{self, ExportStep, PlanItem};
 use crate::history::History;
-use crate::i18n::{self, Language, tr};
+use crate::i18n::{self, Language, tr, tr_logical};
 use crate::inner_step::{self, INNER, InnerStep};
 use crate::loader::Loader;
 use crate::margin_step::{self, MARGIN, MarginStep, StepFrame};
@@ -45,13 +45,16 @@ use crate::recovery::{self, Autosave};
 use crate::report::{self, AppReportInput};
 use crate::selection::{self, Object as SelectedObject, Selection};
 use crate::step_parameters;
-use crate::theme::{self, Palette, RADIUS_LG, RADIUS_SM, SIZE_SMALL, ThemeKind};
+use crate::theme::{
+    self, Palette, RADIUS_LG, RADIUS_SM, SIZE_BODY, SIZE_HEADING, SIZE_SMALL, ThemeKind,
+};
 use crate::toolbar::{self, Command, ToolbarView, WorkspaceMenu};
 use crate::tools::{self, MEASURE, Measure, Tools};
 use crate::tooth_view::{self, FrameTrigger};
 use crate::viewport::Viewport;
 use crate::widgets::{
     Icon, icon_button, paint_icon, small_button, small_icon_button, wrapped_label,
+    wrapped_label_strong,
 };
 use crate::workflow_panel::{self, StepAction, WorkflowView};
 
@@ -700,7 +703,7 @@ impl DentCraftApp {
                         self.tooth,
                     )
                 {
-                    self.workflow_error = Some(workflow_panel::localized_blocker(why));
+                    self.workflow_error = Some(workflow_panel::localized_blocker_logical(why));
                     return;
                 }
                 if let Some(t) = walks_teeth
@@ -722,7 +725,8 @@ impl DentCraftApp {
                                 !self.case.units.is_empty(),
                             ) =>
                         {
-                            self.workflow_error = Some(why.to_owned());
+                            self.workflow_error =
+                                Some(workflow_panel::localized_blocker_logical(why));
                             return;
                         }
                         _ => (self.session.complete_working(), None),
@@ -1191,7 +1195,7 @@ impl DentCraftApp {
                     base.as_ref(),
                     inner
                         .busy
-                        .or(self.anatomy.busy().then_some("Building crown\u{2026}")),
+                        .or_else(|| self.anatomy.busy().then(|| tr!("anatomy-busy"))),
                 );
                 let done = !card.outdated && (card.report.is_some() || card.note.is_some());
                 (
@@ -1557,22 +1561,23 @@ impl DentCraftApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(360.0);
-                ui.label(
-                    RichText::new("DentCraft closed unexpectedly.")
-                        .heading()
-                        .color(p.text),
+                ui.label(RichText::new(tr!("recovery-title")).heading().color(p.text));
+                wrapped_label(
+                    ui,
+                    refused.unwrap_or(question),
+                    egui::FontId::proportional(SIZE_BODY),
+                    p.text_dim,
                 );
-                ui.label(RichText::new(refused.unwrap_or(question)).color(p.text_dim));
                 ui.add_space(12.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if refused.is_some() {
-                        acknowledged = small_button(ui, "OK", true, true).clicked();
+                        acknowledged = small_button(ui, &tr!("action-ok"), true, true).clicked();
                         return;
                     }
-                    if small_button(ui, "Restore", true, true).clicked() {
+                    if small_button(ui, &tr!("recovery-restore"), true, true).clicked() {
                         restore = Some(true);
                     }
-                    if small_button(ui, "Discard", true, false).clicked() {
+                    if small_button(ui, &tr!("recovery-discard"), true, false).clicked() {
                         restore = Some(false);
                     }
                 });
@@ -1698,11 +1703,11 @@ impl DentCraftApp {
             return;
         };
         let p = self.palette();
-        let action = match pending {
-            Discard::New => "starting a new case",
-            Discard::Open(_) => "opening another case",
-        };
         let name = document::display_name(&self.case).to_owned();
+        let body = match pending {
+            Discard::New => tr_logical!("discard-body-new", name = name.as_str()),
+            Discard::Open(_) => tr_logical!("discard-body-open", name = name.as_str()),
+        };
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::unique("discard_changes"))
             .frame(
@@ -1714,24 +1719,14 @@ impl DentCraftApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(360.0);
-                ui.label(
-                    RichText::new("Discard unsaved changes?")
-                        .heading()
-                        .color(p.text),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "\u{201c}{name}\u{201d} has changes that are not saved. \
-                         They will be lost by {action}."
-                    ))
-                    .color(p.text_dim),
-                );
+                ui.label(RichText::new(tr!("discard-title")).heading().color(p.text));
+                wrapped_label(ui, &body, egui::FontId::proportional(SIZE_BODY), p.text_dim);
                 ui.add_space(12.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_button(ui, "Discard changes", true, true).clicked() {
+                    if small_button(ui, &tr!("discard-confirm"), true, true).clicked() {
                         choice = Some(true);
                     }
-                    if small_button(ui, "Keep editing", true, false).clicked() {
+                    if small_button(ui, &tr!("discard-cancel"), true, false).clicked() {
                         choice = Some(false);
                     }
                 });
@@ -1793,29 +1788,27 @@ impl DentCraftApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(360.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Save changes to \u{201c}{name}\u{201d} before closing?"
-                    ))
-                    .heading()
-                    .color(p.text),
+                wrapped_label_strong(
+                    ui,
+                    &tr_logical!("close-title", name = name.as_str()),
+                    egui::FontId::proportional(SIZE_HEADING),
+                    p.text,
                 );
-                ui.label(
-                    RichText::new(
-                        "The case has changes that are not saved. They will be lost if you \
-                         close without saving.",
-                    )
-                    .color(p.text_dim),
+                wrapped_label(
+                    ui,
+                    &tr_logical!("close-body"),
+                    egui::FontId::proportional(SIZE_BODY),
+                    p.text_dim,
                 );
                 ui.add_space(12.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_button(ui, "Save", true, true).clicked() {
+                    if small_button(ui, &tr!("file-save"), true, true).clicked() {
                         choice = Some(CloseChoice::Save);
                     }
-                    if small_button(ui, "Don't save", true, false).clicked() {
+                    if small_button(ui, &tr!("close-dont-save"), true, false).clicked() {
                         choice = Some(CloseChoice::DontSave);
                     }
-                    if small_button(ui, "Cancel", true, false).clicked() {
+                    if small_button(ui, &tr!("auto-design-cancel"), true, false).clicked() {
                         choice = Some(CloseChoice::Cancel);
                     }
                 });
@@ -1963,15 +1956,15 @@ impl DentCraftApp {
             let undo = self
                 .history
                 .undo_label()
-                .map(|l| format!("Undo {l}  (Ctrl+Z)"));
-            if history_button(ui, Icon::Undo, undo, "Nothing to undo").clicked() {
+                .map(|l| tr!("undo-tip", action = l));
+            if history_button(ui, Icon::Undo, undo, &tr!("undo-empty")).clicked() {
                 self.undo();
             }
             let redo = self
                 .history
                 .redo_label()
-                .map(|l| format!("Redo {l}  (Ctrl+Y)"));
-            if history_button(ui, Icon::Redo, redo, "Nothing to redo").clicked() {
+                .map(|l| tr!("redo-tip", action = l));
+            if history_button(ui, Icon::Redo, redo, &tr!("redo-empty")).clicked() {
                 self.redo();
             }
             ui.add_space(4.0);
@@ -1983,12 +1976,16 @@ impl DentCraftApp {
             )
             .on_hover_text(match self.doc.path() {
                 Some(path) => path.display().to_string(),
-                None => "Not saved yet".to_owned(),
+                None => tr!("case-not-saved"),
             });
             if self.is_dirty() {
                 let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot.center(), 3.5, p.accent);
-                ui.label(RichText::new("Unsaved").size(SIZE_SMALL).color(p.text_dim));
+                ui.label(
+                    RichText::new(tr!("case-unsaved"))
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1997,7 +1994,7 @@ impl DentCraftApp {
                     ThemeKind::Light => Icon::Moon,
                 };
                 if icon_button(ui, icon, 24.0)
-                    .on_hover_text("Switch between dark and light theme")
+                    .on_hover_text(tr!("theme-toggle-tip"))
                     .clicked()
                 {
                     self.theme = self.theme.toggled();
@@ -2009,7 +2006,10 @@ impl DentCraftApp {
                 self.language_picker(ui);
                 ui.add_space(6.0);
                 let mut chosen = None;
-                let current = self.viewport.preset.map_or("Custom", |v| v.label());
+                let current = self
+                    .viewport
+                    .preset
+                    .map_or_else(|| tr!("view-custom"), i18n::view_preset);
                 egui::ComboBox::from_id_salt("view_preset")
                     .selected_text(current)
                     .width(96.0)
@@ -2017,8 +2017,12 @@ impl DentCraftApp {
                         for (n, preset) in ViewPreset::ALL.into_iter().enumerate() {
                             let on = self.viewport.preset == Some(preset);
                             if ui
-                                .selectable_label(on, preset.label())
-                                .on_hover_text(format!("{} view  ({})", preset.label(), n + 1))
+                                .selectable_label(on, i18n::view_preset(preset))
+                                .on_hover_text(tr!(
+                                    "view-preset-tip",
+                                    view = i18n::view_preset_logical(preset),
+                                    key = n + 1
+                                ))
                                 .clicked()
                             {
                                 chosen = Some(preset);
@@ -2026,8 +2030,12 @@ impl DentCraftApp {
                         }
                     })
                     .response
-                    .on_hover_text("Camera view");
-                ui.label(RichText::new("View").size(SIZE_SMALL).color(p.text_dim));
+                    .on_hover_text(tr!("view-tip"));
+                ui.label(
+                    RichText::new(tr!("view-label"))
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
                 if let Some(preset) = chosen {
                     self.run(Command::View(preset));
                 }
@@ -2747,7 +2755,12 @@ impl DentCraftApp {
                     }
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.label(RichText::new(tr!("about-support")).color(p.text));
+                        wrapped_label(
+                            ui,
+                            &tr_logical!("about-support"),
+                            egui::FontId::proportional(SIZE_BODY),
+                            p.text,
+                        );
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.hyperlink_to(tr!("about-website"), brand::SUPPORT_URL);
@@ -2770,31 +2783,35 @@ impl DentCraftApp {
                         .color(p.text),
                 );
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(tr!("about-credits-crates"))
-                        .size(SIZE_SMALL)
-                        .color(p.text_dim),
+                wrapped_label(
+                    ui,
+                    &tr_logical!("about-credits-crates"),
+                    egui::FontId::proportional(SIZE_SMALL),
+                    p.text_dim,
                 );
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(tr!(
+                wrapped_label(
+                    ui,
+                    &tr_logical!(
                         "about-credits-library",
                         library = self.anatomy.library_label()
-                    ))
-                    .size(SIZE_SMALL)
-                    .color(p.text_dim),
+                    ),
+                    egui::FontId::proportional(SIZE_SMALL),
+                    p.text_dim,
                 );
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(tr!("about-brand-note"))
-                        .size(SIZE_SMALL)
-                        .color(p.text_dim),
+                wrapped_label(
+                    ui,
+                    &tr_logical!("about-brand-note"),
+                    egui::FontId::proportional(SIZE_SMALL),
+                    p.text_dim,
                 );
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new(tr!("about-disclaimer"))
-                        .size(SIZE_SMALL)
-                        .color(p.text_dim),
+                wrapped_label(
+                    ui,
+                    &tr_logical!("about-disclaimer"),
+                    egui::FontId::proportional(SIZE_SMALL),
+                    p.text_dim,
                 );
 
                 ui.add_space(14.0);
@@ -3045,7 +3062,7 @@ impl DentCraftApp {
                     base.as_ref(),
                     inner
                         .busy
-                        .or(self.anatomy.busy().then_some("Building crown\u{2026}")),
+                        .or_else(|| self.anatomy.busy().then(|| tr!("anatomy-busy"))),
                 )
             }),
             connectors,
@@ -3160,21 +3177,21 @@ impl DentCraftApp {
                         .monospace()
                         .color(p.text),
                     ),
-                    None => ui.label(small("Hover a scan to measure its position".to_owned())),
+                    None => ui.label(small(tr!("status-hover-hint"))),
                 };
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ms = frame.info().cpu_usage.unwrap_or(0.0) * 1000.0;
-                ui.label(small(format!("frame {ms:.1} ms")));
+                ui.label(small(tr!("status-frame-ms", ms = format!("{ms:.1}"))));
                 ui.label(small("·".to_owned()));
                 let triangles: usize = self.objects.iter().map(|o| o.triangle_count()).sum();
-                ui.label(small(format!("{} triangles", group_thousands(triangles))));
+                ui.label(small(tr!(
+                    "scan-triangles",
+                    count = group_thousands(triangles)
+                )));
                 ui.label(small("·".to_owned()));
                 let n = self.objects.len();
-                ui.label(small(format!(
-                    "{n} object{}",
-                    if n == 1 { "" } else { "s" }
-                )));
+                ui.label(small(tr!("status-objects", count = n)));
             });
         });
     }
@@ -3542,16 +3559,13 @@ impl DentCraftApp {
                     );
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new("Drop STL, PLY or OBJ scans here")
+                        RichText::new(tr!("viewport-drop-title"))
                             .heading()
                             .color(p.text),
                     );
-                    ui.label(
-                        RichText::new("Upper and lower jaws, bite registrations and pre-op scans")
-                            .color(p.text_dim),
-                    );
+                    ui.label(RichText::new(tr!("viewport-drop-subtitle")).color(p.text_dim));
                     ui.add_space(12.0);
-                    clicked = small_button(ui, "Import scans…", true, true).clicked();
+                    clicked = small_button(ui, &tr!("file-import"), true, true).clicked();
                 });
             });
             if clicked {
@@ -3676,7 +3690,7 @@ impl DentCraftApp {
                             ui.painter().circle_filled(dot.center(), 4.0, p.danger);
                             ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
                                 if icon_button(ui, Icon::Close, 22.0)
-                                    .on_hover_text("Dismiss")
+                                    .on_hover_text(tr!("toast-dismiss"))
                                     .clicked()
                                 {
                                     dismissed = Some(index);
@@ -3684,7 +3698,12 @@ impl DentCraftApp {
                                 ui.with_layout(
                                     Layout::left_to_right(Align::TOP).with_main_wrap(true),
                                     |ui| {
-                                        ui.label(RichText::new(&toast.message).color(p.text));
+                                        wrapped_label(
+                                            ui,
+                                            &toast.message,
+                                            egui::FontId::proportional(SIZE_BODY),
+                                            p.text,
+                                        );
                                     },
                                 );
                             });

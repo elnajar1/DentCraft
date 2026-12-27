@@ -15,7 +15,7 @@ use eframe::egui;
 use glam::{DVec3, Quat, Vec3};
 
 use crate::history::History;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_logical};
 use crate::objects::SceneObject;
 use crate::theme::Palette;
 use crate::tools::{Tool, rgb};
@@ -180,10 +180,6 @@ pub fn camera_upper(frame: Option<&JawFrame>, teeth: &[Fdi]) -> bool {
         .unwrap_or_else(|| is_upper_jaw(teeth))
 }
 
-/// Shown when the front of the arch is a guess.
-pub const ESTIMATED_NOTE: &str =
-    "Front of the arch estimated — check the view and use Reset if it is wrong";
-
 /// What helps place the front of an arch that does not determine it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrontHints {
@@ -316,7 +312,7 @@ impl OrientStep {
 
     pub fn card(&self, has_frame: bool) -> OrientCard {
         OrientCard {
-            busy: self.running.then_some("Finding the occlusal plane…"),
+            busy: self.running.then(|| tr!("orient-busy")),
             error: self.error.clone(),
             note: self.note.clone(),
             has_frame,
@@ -332,7 +328,7 @@ impl OrientStep {
             .and_then(|i| objects[i].loaded())
             .map(|l| l.mesh.clone())
         else {
-            self.error = Some(tr!("error-no-jaw-orient"));
+            self.error = Some(tr_logical!("error-no-jaw-orient"));
             self.note = None;
             return;
         };
@@ -368,7 +364,7 @@ impl OrientStep {
             match result {
                 Ok((found, estimated)) => {
                     self.error = None;
-                    self.note = estimated.then(|| ESTIMATED_NOTE.to_owned());
+                    self.note = estimated.then(|| tr_logical!("orient-estimated-note"));
                     set_frame(
                         design,
                         history,

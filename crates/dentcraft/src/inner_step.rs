@@ -22,7 +22,7 @@ use glam::DVec3;
 
 use crate::axis_step::{prep_region, region_centroid, region_seed};
 use crate::history::{EditGroup, History};
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_logical};
 use crate::margin_step::{MarginStep, arch_scan};
 use crate::objects::SceneObject;
 use crate::theme::Palette;
@@ -64,13 +64,21 @@ impl InnerParam {
         }
     }
 
-    pub fn label(self) -> String {
-        crate::i18n::message(match self {
+    fn label_id(self) -> &'static str {
+        match self {
             Self::CementGap => "inner-cement-gap",
             Self::SealGap => "inner-seal-gap",
             Self::SealWidth => "inner-seal-width",
             Self::TransitionWidth => "inner-transition-width",
-        })
+        }
+    }
+
+    pub fn label(self) -> String {
+        crate::i18n::message(self.label_id())
+    }
+
+    pub fn label_logical(self) -> String {
+        crate::i18n::message_logical(self.label_id())
     }
 
     /// Decimals shown and kept: micrometres for gaps, hundredths for widths.
@@ -524,7 +532,7 @@ impl InnerStep {
             param_overridden: InnerParam::ALL.map(|p| p.is_overridden(overrides)),
             overridden: !overrides.is_empty(),
             section: self.section,
-            busy: (current && self.busy()).then_some("Computing inner surface…"),
+            busy: (current && self.busy()).then(|| tr!("inner-busy")),
             error: self.error.clone().filter(|_| current),
         }
     }
@@ -624,7 +632,7 @@ impl InnerStep {
             return;
         }
         let Some(scan) = arch_scan(f.objects, key.tooth) else {
-            self.error = Some(tr!("error-no-jaw-tooth"));
+            self.error = Some(tr_logical!("error-no-jaw-tooth"));
             self.failed = Some(key);
             return;
         };
@@ -632,7 +640,7 @@ impl InnerStep {
             Ok(Some(t)) => t,
             Ok(None) => return,
             Err(e) => {
-                self.error = Some(tr!("error-scan-unusable", reason = e.to_string()));
+                self.error = Some(tr_logical!("error-scan-unusable", reason = e.to_string()));
                 self.failed = Some(key);
                 return;
             }
@@ -646,7 +654,7 @@ impl InnerStep {
             return;
         };
         let Some(seed) = region_seed(&key.margin, key.axis, &loaded.bvh, &loaded.mesh) else {
-            self.error = Some(tr!("error-no-preparation"));
+            self.error = Some(tr_logical!("error-no-preparation"));
             self.failed = Some(key);
             return;
         };

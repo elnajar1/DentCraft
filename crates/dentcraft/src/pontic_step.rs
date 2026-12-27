@@ -57,15 +57,13 @@ pub fn to_base_type(kind: PonticBaseKind) -> PonticBaseType {
     }
 }
 
-/// Short clinical explanation shown beneath the base type selector.
-pub fn base_type_hint(kind: PonticBaseKind) -> &'static str {
-    match kind {
-        PonticBaseKind::Ovate => "Convex underside seating gently onto the ridge.",
-        PonticBaseKind::ModifiedRidgeLap => {
-            "Contacts the facial ridge slope; relieved lingually for flossing."
-        }
-        PonticBaseKind::Sanitary => "Hygienic ~2 mm gap above the ridge for cleansability.",
-    }
+/// Short clinical explanation shown beneath the base type selector (logical order).
+pub fn base_type_hint(kind: PonticBaseKind) -> String {
+    crate::i18n::message_logical(match kind {
+        PonticBaseKind::Ovate => "pontic-hint-ovate",
+        PonticBaseKind::ModifiedRidgeLap => "pontic-hint-ridge-lap",
+        PonticBaseKind::Sanitary => "pontic-hint-sanitary",
+    })
 }
 
 /// Effective target clearance at the tissue-facing underside, in millimetres.
@@ -152,7 +150,7 @@ pub struct PonticBaseCard {
     /// Measured distances of the shaped pontic base, once computed.
     pub report: Option<PonticBaseReport>,
     /// What the step is busy with.
-    pub busy: Option<&'static str>,
+    pub busy: Option<String>,
     pub error: Option<String>,
 }
 
@@ -719,7 +717,7 @@ impl PonticStep {
             adjusted: !design.is_default(),
             has_jaw_scan,
             report,
-            busy: (current && self.busy()).then_some("Shaping pontic base\u{2026}"),
+            busy: (current && self.busy()).then(|| crate::i18n::tr!("pontic-busy")),
             error: self.error.clone().filter(|_| current),
         }
     }

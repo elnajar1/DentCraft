@@ -22,7 +22,7 @@ use eframe::egui;
 use glam::DVec3;
 
 use crate::history::{EditGroup, History};
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_logical};
 use crate::margin_step::{MarginStep, arch_scan};
 use crate::objects::SceneObject;
 use crate::orient_step::arrow_points;
@@ -158,7 +158,7 @@ pub fn prep_region(
     let margin = tracer.follow(curve).map_err(|e| e.to_string())?;
     let region = tracer.region(&margin, seed);
     if region.is_empty() {
-        Err(tr!("error-no-preparation"))
+        Err(tr_logical!("error-no-preparation"))
     } else {
         Ok(region)
     }
@@ -528,9 +528,9 @@ impl AxisStep {
             undercut_mm2: metrics.map(|m| m.0),
             min_draft_deg: metrics.map(|m| m.1),
             busy: if self.busy() && self.prep.is_none() {
-                Some("Finding the preparation…")
+                Some(tr!("axis-busy-prep"))
             } else if self.busy() {
-                Some("Mapping undercuts…")
+                Some(tr!("axis-busy-undercuts"))
             } else {
                 None
             },
@@ -675,7 +675,7 @@ impl AxisStep {
             return;
         }
         let Some(scan) = arch_scan(f.objects, key.0) else {
-            self.error = Some(tr!("error-no-jaw-tooth"));
+            self.error = Some(tr_logical!("error-no-jaw-tooth"));
             self.waiting = None;
             return;
         };
@@ -683,7 +683,7 @@ impl AxisStep {
             Ok(Some(t)) => t,
             Ok(None) => return,
             Err(e) => {
-                self.error = Some(tr!("error-scan-unusable", reason = e.to_string()));
+                self.error = Some(tr_logical!("error-scan-unusable", reason = e.to_string()));
                 self.waiting = None;
                 return;
             }
@@ -700,7 +700,7 @@ impl AxisStep {
         let mut seeds = Vec::with_capacity(key.1.len());
         for (_, curve) in &key.1 {
             let Some(seed) = region_seed(curve, up, &loaded.bvh, &loaded.mesh) else {
-                self.error = Some(tr!("error-no-preparation"));
+                self.error = Some(tr_logical!("error-no-preparation"));
                 self.waiting = None;
                 self.failed = true;
                 return;

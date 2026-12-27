@@ -21,7 +21,7 @@ use eframe::egui;
 use glam::{DVec2, DVec3};
 
 use crate::history::{EditGroup, History};
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_logical};
 use crate::margin_edit::{control_points, curve_length, default_control_count, insertion_index};
 use crate::objects::SceneObject;
 use crate::theme::{Palette, RADIUS_LG, SIZE_SMALL};
@@ -44,6 +44,10 @@ const PREVIEW_MAX_CHORD_MM: f64 = 15.0;
 const MIN_CONTROLS: usize = 3;
 /// Step size, in millimetres, when nudging the whole margin up or down (`G1e`).
 pub const MARGIN_NUDGE_MM: f64 = 0.05;
+/// Shown when automatic detection used a fallback pass and the margin needs visual checking.
+#[cfg(test)]
+const FALLBACK_NOTE: &str =
+    "Check this margin: it was found with a fallback search and may sit above the finish line.";
 
 /// An edit of the margin, named for the Undo tooltip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,9 +118,9 @@ fn plausible(margin: &[DVec3], seed: DVec3) -> bool {
 }
 
 /// Shown in the step when automatic detection found nothing usable; manual tracing starts at
-/// the same time. A note on what to do, not an error.
+/// the same time. A note on what to do, not an error (logical order for `wrapped_label`).
 fn trace_note() -> String {
-    tr!("margin-trace-note")
+    tr_logical!("margin-trace-note")
 }
 
 /// The note for a hand trace that starts from `kept` points of a partial detection: how many
@@ -125,7 +129,7 @@ fn trace_note_for(kept: usize) -> String {
     if kept == 0 {
         trace_note()
     } else {
-        tr!("margin-trace-note-kept", count = kept)
+        tr_logical!("margin-trace-note-kept", count = kept)
     }
 }
 
@@ -143,10 +147,6 @@ fn starting_points(margin: &[DVec3], seed: DVec3) -> Vec<DVec3> {
     }
     control_points(margin, default_control_count(length))
 }
-
-/// Shown on the card while the tooth's margin is one a fallback detection pass found.
-const FALLBACK_NOTE: &str = "Check this margin: it was found with a fallback search and may sit \
-                             above the finish line.";
 
 impl Edit {
     pub fn label(self, tooth: Fdi) -> String {
@@ -1040,16 +1040,16 @@ impl MarginStep {
                 && !self.busy()
                 && s.waypoints.len() >= 3,
             busy: if building {
-                Some("Preparing scan…")
+                Some(tr!("margin-busy-preparing"))
             } else if self.busy() {
-                Some("Tracing margin…")
+                Some(tr!("margin-busy-tracing"))
             } else {
                 None
             },
             error: self
                 .error
                 .clone()
-                .or_else(|| fallback.then(|| FALLBACK_NOTE.to_owned())),
+                .or_else(|| fallback.then(|| tr_logical!("margin-fallback-note"))),
             can_detect_again: s.mode == Mode::Manual || self.seeds.contains_key(&tooth),
             note: (s.mode == Mode::Manual && s.tooth == Some(tooth))
                 .then(|| self.note.clone())
@@ -1718,7 +1718,7 @@ impl MarginStep {
                         s.leave_manual(Mode::Edit);
                     }
                 }
-                Ok(_) => self.error = Some(tr!("error-no-margin-there")),
+                Ok(_) => self.error = Some(tr_logical!("error-no-margin-there")),
                 Err(e) => self.error = Some(e),
             }
             return;
@@ -1738,7 +1738,7 @@ impl MarginStep {
                 }
                 Ok(_) => {
                     s.manual_curve.clear();
-                    self.error = Some(tr!("error-no-margin-there"));
+                    self.error = Some(tr_logical!("error-no-margin-there"));
                 }
                 Err(e) => {
                     s.manual_curve.clear();
@@ -1804,7 +1804,7 @@ impl MarginStep {
         let margin = match result {
             Ok(m) if m.points.len() >= 3 => m.points,
             Ok(_) => {
-                self.error = Some(tr!("error-no-margin-there"));
+                self.error = Some(tr_logical!("error-no-margin-there"));
                 return;
             }
             Err(e) => {
@@ -1913,7 +1913,7 @@ impl MarginStep {
             Some(Slot::Ready(t, _)) => Ok(Some(t.clone())),
             Some(Slot::Failed(e)) => Err(e.clone()),
             Some(Slot::Building) => Ok(None),
-            None => Err(tr!("error-scan-unloaded")),
+            None => Err(tr_logical!("error-scan-unloaded")),
         }
     }
 
@@ -1937,9 +1937,7 @@ impl MarginStep {
             let occlusal = dentcraft_design::occlusal_direction(&mesh).ok();
             MarginTracer::new(mesh).map(|t| (t, occlusal)).map_err(|e| {
                 eprintln!("dentcraft: margin tracer: {e}");
-                "This scan can't be traced: it has no usable surface. Check the scan, or \
-                     load it again."
-                    .to_owned()
+                tr_logical!("margin-err-unusable")
             })
         };
         crate::crash::spawn_worker("margin tracer", work, move |result| {
@@ -1968,7 +1966,7 @@ impl MarginStep {
                 return;
             }
             None => {
-                self.error = Some(tr!("error-scan-unloaded"));
+                self.error = Some(tr_logical!("error-scan-unloaded"));
                 self.waiting.pop_front();
                 return;
             }
@@ -2055,27 +2053,17 @@ pub fn proposal_axis(
     valid(sum)
 }
 
-/// A short sentence for the panel, with the next thing to try. Internal reasons stay in the log.
+/// A short sentence for the panel (logical order), with the next thing to try. Internal reasons
+/// stay in the log.
 fn user_message(kind: &JobKind, error: &DesignError) -> String {
     match (kind, error) {
         (
             _,
             DesignError::EmptyRegion | DesignError::DegenerateRegion | DesignError::InvalidMesh,
-        ) => {
-            "This scan can't be traced: it has no usable surface here. Check the scan, or load it \
-             again."
-                .to_owned()
-        }
+        ) => tr_logical!("margin-err-unusable"),
         (JobKind::Propose { .. }, _) => trace_note(),
-        (JobKind::ProposeGuides { .. }, _) => {
-            "Couldn't include that guide point. Click closer to the finish line, or drag a handle."
-                .to_owned()
-        }
-        (JobKind::Trace(_) | JobKind::TraceMixed(_), _) => {
-            "Couldn't run the margin through these points. Move the handles onto the finish \
-             line, or click Detect again."
-                .to_owned()
-        }
+        (JobKind::ProposeGuides { .. }, _) => tr_logical!("margin-err-guide"),
+        (JobKind::Trace(_) | JobKind::TraceMixed(_), _) => tr_logical!("margin-err-trace"),
     }
 }
 
@@ -2170,7 +2158,8 @@ fn paint_bubble(
     }
 
     let font = egui::FontId::proportional(SIZE_SMALL - 1.0);
-    let scale_text = format!("Section · {:.1} mm", 2.0 * section.half_extent_mm);
+    let span = format!("{:.1}", 2.0 * section.half_extent_mm);
+    let scale_text = tr!("margin-bubble-section", span = span);
     painter.text(
         egui::pos2(rect.left() + 10.0, rect.bottom() - 12.0),
         egui::Align2::LEFT_CENTER,
@@ -2180,9 +2169,9 @@ fn paint_bubble(
     );
     if magnetic_mode {
         let (badge, color) = if ctrl {
-            ("Free (Ctrl)", p.text_dim)
+            (tr!("margin-bubble-free"), p.text_dim)
         } else {
-            ("Snap", p.accent)
+            (tr!("margin-bubble-snap"), p.accent)
         };
         painter.text(
             egui::pos2(rect.right() - 10.0, rect.bottom() - 12.0),

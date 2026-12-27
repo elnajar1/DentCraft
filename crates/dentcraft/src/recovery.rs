@@ -272,10 +272,10 @@ pub fn startup_prompt(path: &Path, screenshot: bool) -> Option<SystemTime> {
     Some(meta.modified().unwrap_or_else(|_| SystemTime::now()))
 }
 
-/// The prompt's question, with the save time in local time.
+/// The prompt's question, with the save time in local time (logical reading order).
 pub fn prompt_text(saved: SystemTime) -> String {
-    let at = DateTime::<Local>::from(saved).format("%H:%M");
-    format!("Restore your last unsaved case (saved {at})?")
+    let at = DateTime::<Local>::from(saved).format("%H:%M").to_string();
+    crate::i18n::tr_logical!("recovery-prompt", time = at)
 }
 
 /// Writes the open case to the recovery file while it has unsaved changes.

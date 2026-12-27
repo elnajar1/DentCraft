@@ -4,11 +4,6 @@
 use eframe::egui::Color32;
 
 use crate::theme::Palette;
-use crate::toolbar;
-
-/// Footer note under the workspace list.
-pub const FOOTER: &str = "Every workspace works on the same case, scans and teeth; only the \
-    toolbar changes. Planned workspaces are on the roadmap.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -29,12 +24,12 @@ pub enum Status {
 
 impl Status {
     /// Text of the badge next to the workspace title.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Current => "Current",
-            Self::Available => "Available",
-            Self::Planned => "Planned",
-        }
+    pub fn label(self) -> String {
+        crate::i18n::message(match self {
+            Self::Current => "workspace-status-current",
+            Self::Available => "workspace-status-available",
+            Self::Planned => "workspace-status-planned",
+        })
     }
 }
 
@@ -67,27 +62,36 @@ impl Workspace {
             .unwrap_or(Self::CrownBridge)
     }
 
-    /// Title in the workspace menu.
-    pub fn title(self) -> &'static str {
+    fn title_id(self) -> &'static str {
         match self {
-            Self::CrownBridge => "Crown & Bridge",
-            Self::ModelBuilder => "Model Builder",
-            Self::Implant => "Implant",
-            Self::Splint => "Splint",
-            Self::Denture => "Denture",
-            Self::SmileDesign => "Smile Design",
+            Self::CrownBridge => "workspace-crown-bridge",
+            Self::ModelBuilder => "workspace-model-builder",
+            Self::Implant => "workspace-implant",
+            Self::Splint => "workspace-splint",
+            Self::Denture => "workspace-denture",
+            Self::SmileDesign => "workspace-smile-design",
         }
     }
 
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::CrownBridge => "Crowns, bridges, inlays, onlays and veneers on prepared teeth",
-            Self::ModelBuilder => "Printable models with bases, dies and labels",
-            Self::Implant => "Custom abutments, screw-retained crowns and bars",
-            Self::Splint => "Night guards and occlusal splints",
-            Self::Denture => "Full and partial dentures",
-            Self::SmileDesign => "Smile previews and mock-ups from photos",
-        }
+    /// Title in the workspace menu.
+    pub fn title(self) -> String {
+        crate::i18n::message(self.title_id())
+    }
+
+    /// Logical (un-reordered) title, for interpolation into another message.
+    pub fn title_logical(self) -> String {
+        crate::i18n::message_logical(self.title_id())
+    }
+
+    pub fn description(self) -> String {
+        crate::i18n::message(match self {
+            Self::CrownBridge => "workspace-crown-bridge-desc",
+            Self::ModelBuilder => "workspace-model-builder-desc",
+            Self::Implant => "workspace-implant-desc",
+            Self::Splint => "workspace-splint-desc",
+            Self::Denture => "workspace-denture-desc",
+            Self::SmileDesign => "workspace-smile-design-desc",
+        })
     }
 
     pub fn status(self) -> Status {
@@ -105,7 +109,7 @@ impl Workspace {
     /// The toolbar groups of a workspace that ships, joined for the menu; planned ones have none.
     pub fn tabs(self) -> Option<String> {
         match self {
-            Self::CrownBridge => Some(toolbar::GROUPS.join(" \u{b7} ")),
+            Self::CrownBridge => Some(crate::i18n::message("workspace-tabs-crown-bridge")),
             _ => None,
         }
     }

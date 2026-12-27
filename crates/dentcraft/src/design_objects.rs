@@ -30,21 +30,31 @@ pub enum PartKind {
 impl PartKind {
     pub const ALL: [Self; 3] = [Self::Margin, Self::Inner, Self::Crown];
 
-    /// Name of the group.
-    pub fn label(self) -> &'static str {
+    fn label_id(self) -> &'static str {
         match self {
-            Self::Margin => "Margins",
-            Self::Inner => "Inner surfaces",
-            Self::Crown => "Crowns",
+            Self::Margin => "part-margins",
+            Self::Inner => "part-inners",
+            Self::Crown => "part-crowns",
         }
     }
 
-    /// Name of one part.
+    /// Name of the group in the current interface language.
+    pub fn label(self) -> String {
+        crate::i18n::message(self.label_id())
+    }
+
+    /// Logical (un-reordered) name of the group, for interpolation into another message.
+    pub fn label_logical(self) -> String {
+        crate::i18n::message_logical(self.label_id())
+    }
+
+    /// Name of one part in the current interface language.
     pub fn item(self, tooth: Fdi) -> String {
+        let tooth = tooth.to_string();
         match self {
-            Self::Margin => format!("Margin {tooth}"),
-            Self::Inner => format!("Inner surface {tooth}"),
-            Self::Crown => format!("Crown {tooth}"),
+            Self::Margin => crate::i18n::tr!("part-margin-item", tooth = tooth),
+            Self::Inner => crate::i18n::tr!("part-inner-item", tooth = tooth),
+            Self::Crown => crate::i18n::tr!("part-crown-item", tooth = tooth),
         }
     }
 

@@ -9,10 +9,11 @@ use eframe::egui::{
 };
 
 use crate::design_objects::{DesignObjects, PartKind};
+use crate::i18n::{self, tr, tr_logical};
 use crate::objects::{self, SceneObject};
 use crate::theme::{RADIUS_LG, RADIUS_SM, SIZE_SMALL};
 use crate::toolbar::{HEIGHT, INSET};
-use crate::widgets::{self, Icon, paint_icon};
+use crate::widgets::{self, Icon, paint_icon, wrapped_label};
 
 /// Width of the panel.
 pub const WIDTH: f32 = 230.0;
@@ -119,14 +120,14 @@ fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
             .map(|&(kind, tooth)| HiddenItem::Part(kind, tooth)),
     );
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Objects").strong().color(p.text));
+        ui.label(RichText::new(tr!("objects-title")).strong().color(p.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add_enabled(
                     !hidden.is_empty(),
-                    egui::Button::new(small("Show all".to_owned())),
+                    egui::Button::new(small(tr!("objects-show-all"))),
                 )
-                .on_hover_text("Show every object")
+                .on_hover_text(tr!("objects-show-all-tip"))
                 .clicked()
             {
                 for obj in objects.iter_mut() {
@@ -138,22 +139,32 @@ fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
     });
     ui.horizontal(|ui| {
         let on = design.objects.auto_hide;
-        if check_box(ui, auto_hide_check_id(), on)
-            .on_hover_text("Hide the opposite jaw while the view looks at it from behind")
-            .clicked()
+        if widgets::hover_tooltip(
+            check_box(ui, auto_hide_check_id(), on),
+            &tr_logical!("objects-auto-hide-tip"),
+        )
+        .clicked()
         {
             design.objects.auto_hide = !on;
         }
-        ui.label(small("Hide opposite jaw from behind".to_owned()));
+        wrapped_label(
+            ui,
+            &tr_logical!("objects-auto-hide"),
+            egui::FontId::proportional(SIZE_SMALL),
+            p.text_dim,
+        );
     });
     if objects.is_empty() && design.parts.is_empty() {
-        ui.label(small(
-            "No scans yet. Import them or drop STL, PLY or OBJ files here.".to_owned(),
-        ));
+        wrapped_label(
+            ui,
+            &tr_logical!("objects-empty"),
+            egui::FontId::proportional(SIZE_SMALL),
+            p.text_dim,
+        );
         return;
     }
     if !objects.is_empty() {
-        ui.label(small("Scans".to_owned()));
+        ui.label(small(tr!("section-scans")));
     }
     for role in ScanRole::ALL {
         let count = objects.iter().filter(|o| o.role == role).count();
@@ -163,7 +174,7 @@ fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
     }
     if !design.parts.is_empty() {
         ui.add_space(4.0);
-        ui.label(small("Design".to_owned()));
+        ui.label(small(tr!("toolbar-design")));
         for kind in PartKind::ALL {
             let teeth: Vec<Fdi> = design
                 .parts
@@ -178,7 +189,7 @@ fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
     }
     if !hidden.is_empty() {
         ui.add_space(4.0);
-        egui::CollapsingHeader::new(small(format!("Hidden ({})", hidden.len())))
+        egui::CollapsingHeader::new(small(tr!("objects-hidden", count = hidden.len())))
             .id_salt("objects_hidden")
             .default_open(false)
             .show(ui, |ui| {
@@ -190,7 +201,7 @@ fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(RichText::new(name).color(p.text)).truncate());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Show").clicked() {
+                            if ui.small_button(tr!("scan-show")).clicked() {
                                 match item {
                                     HiddenItem::Scan(i) => objects[i].visible = true,
                                     HiddenItem::Part(kind, tooth) => {
@@ -221,11 +232,11 @@ fn part_group(ui: &mut Ui, kind: PartKind, teeth: &[Fdi], design: &mut DesignObj
     let (_, header, _) = state
         .show_header(ui, |ui| {
             if check_box(ui, part_group_check_id(kind), visible)
-                .on_hover_text(if visible {
-                    "Hide the group"
+                .on_hover_text(tr!(if visible {
+                    "objects-hide-group"
                 } else {
-                    "Show the group"
-                })
+                    "objects-show-group"
+                }))
                 .clicked()
             {
                 design.set_group(kind, !visible);
@@ -239,7 +250,7 @@ fn part_group(ui: &mut Ui, kind: PartKind, teeth: &[Fdi], design: &mut DesignObj
                 .sense(Sense::click()),
             );
             let label = if kind.has_opacity() {
-                label.on_hover_text("Right-click for the group's transparency")
+                widgets::hover_tooltip(label, &tr_logical!("objects-transparency-tip"))
             } else {
                 label
             };
@@ -255,20 +266,29 @@ fn part_group(ui: &mut Ui, kind: PartKind, teeth: &[Fdi], design: &mut DesignObj
                 ui.horizontal(|ui| {
                     let shown = design.shown(kind, tooth);
                     if check_box(ui, part_check_id(kind, tooth), shown)
-                        .on_hover_text(if shown { "Hide" } else { "Show" })
+                        .on_hover_text(tr!(if shown { "scan-hide" } else { "scan-show" }))
                         .clicked()
                     {
                         design.set_shown(kind, tooth, teeth, !shown);
                     }
                     let ink = if shown { p.text } else { p.text_dim };
-                    ui.label(RichText::new(format!("Tooth {tooth}")).color(ink));
+                    ui.label(
+                        RichText::new(tr!("tooth-menu-title", tooth = tooth.to_string()))
+                            .color(ink),
+                    );
                 });
             }
         });
     if kind.has_opacity() {
         header.inner.context_menu(|ui| {
             let mut transparency = 1.0 - design.opacity(kind);
-            ui.label(RichText::new(format!("{} transparency", kind.label())).color(p.text));
+            ui.label(
+                RichText::new(tr!(
+                    "objects-group-transparency",
+                    group = kind.label_logical()
+                ))
+                .color(p.text),
+            );
             if ui
                 .add(
                     egui::Slider::new(&mut transparency, 0.0..=1.0)
@@ -292,25 +312,26 @@ fn group(ui: &mut Ui, role: ScanRole, count: usize, objects: &mut [SceneObject])
     let (_, header, _) = state
         .show_header(ui, |ui| {
             if check_box(ui, group_check_id(role), visible)
-                .on_hover_text(if visible {
-                    "Hide the group"
+                .on_hover_text(tr!(if visible {
+                    "objects-hide-group"
                 } else {
-                    "Show the group"
-                })
+                    "objects-show-group"
+                }))
                 .clicked()
             {
                 objects::set_role_visible(objects, role, !visible);
             }
-            let label = ui
-                .add(
-                    egui::Label::new(RichText::new(role.label()).color(if visible {
+            let label = widgets::hover_tooltip(
+                ui.add(
+                    egui::Label::new(RichText::new(i18n::scan_role(role)).color(if visible {
                         p.text
                     } else {
                         p.text_dim
                     }))
                     .sense(Sense::click()),
-                )
-                .on_hover_text("Right-click for the group's transparency");
+                ),
+                &tr_logical!("objects-transparency-tip"),
+            );
             ui.label(
                 RichText::new(count.to_string())
                     .size(SIZE_SMALL)
@@ -325,7 +346,11 @@ fn group(ui: &mut Ui, role: ScanRole, count: usize, objects: &mut [SceneObject])
                 }
                 ui.horizontal(|ui| {
                     if check_box(ui, object_check_id(index, obj.id.0), obj.visible)
-                        .on_hover_text(if obj.visible { "Hide" } else { "Show" })
+                        .on_hover_text(tr!(if obj.visible {
+                            "scan-hide"
+                        } else {
+                            "scan-show"
+                        }))
                         .clicked()
                     {
                         obj.visible = !obj.visible;
@@ -340,7 +365,13 @@ fn group(ui: &mut Ui, role: ScanRole, count: usize, objects: &mut [SceneObject])
         let with_role = || objects.iter().filter(|o| o.role == role);
         let mut opacity = with_role().map(|o| o.opacity).sum::<f32>() / count as f32;
         let mut transparency = 1.0 - opacity;
-        ui.label(RichText::new(format!("{} transparency", role.label())).color(p.text));
+        ui.label(
+            RichText::new(tr!(
+                "objects-group-transparency",
+                group = i18n::scan_role_logical(role)
+            ))
+            .color(p.text),
+        );
         if ui
             .add(
                 egui::Slider::new(&mut transparency, 0.0..=1.0)

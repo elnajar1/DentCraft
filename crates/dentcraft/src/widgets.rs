@@ -346,23 +346,72 @@ pub fn small_text(painter: &egui::Painter, pos: Pos2, text: &str, color: Color32
 ///
 /// English and Spanish strings bypass bidi work and use egui's normal wrapping unchanged.
 pub fn wrapped_label(ui: &mut Ui, logical_text: &str, font_id: FontId, color: Color32) -> Response {
+    wrapped_label_rich(ui, logical_text, font_id, color, false, false)
+}
+
+/// Bold variant of [`wrapped_label`].
+pub fn wrapped_label_strong(
+    ui: &mut Ui,
+    logical_text: &str,
+    font_id: FontId,
+    color: Color32,
+) -> Response {
+    wrapped_label_rich(ui, logical_text, font_id, color, true, false)
+}
+
+/// Italic variant of [`wrapped_label`].
+pub fn wrapped_label_italics(
+    ui: &mut Ui,
+    logical_text: &str,
+    font_id: FontId,
+    color: Color32,
+) -> Response {
+    wrapped_label_rich(ui, logical_text, font_id, color, false, true)
+}
+
+fn wrapped_label_rich(
+    ui: &mut Ui,
+    logical_text: &str,
+    font_id: FontId,
+    color: Color32,
+    strong: bool,
+    italics: bool,
+) -> Response {
+    let make = |text: String| {
+        let mut rt = egui::RichText::new(text).font(font_id.clone()).color(color);
+        if strong {
+            rt = rt.strong();
+        }
+        if italics {
+            rt = rt.italics();
+        }
+        rt
+    };
     if !crate::bidi::has_rtl(logical_text) {
-        return ui.add(
-            egui::Label::new(egui::RichText::new(logical_text).font(font_id).color(color)).wrap(),
-        );
+        return ui.add(egui::Label::new(make(logical_text.to_owned())).wrap());
     }
     let max_width = ui.available_width().max(1.0);
     let wrapped = crate::bidi::wrap_and_reorder(logical_text, max_width, |candidate| {
-        ui.fonts_mut(|f| {
-            f.layout_no_wrap(candidate.to_owned(), font_id.clone(), color)
-                .size()
-                .x
-        })
+        let visual = crate::bidi::reorder_line(candidate);
+        ui.fonts_mut(|f| f.layout_no_wrap(visual, font_id.clone(), color).size().x)
     });
-    ui.add(
-        egui::Label::new(egui::RichText::new(wrapped).font(font_id).color(color))
-            .wrap_mode(egui::TextWrapMode::Extend),
-    )
+    ui.add(egui::Label::new(make(wrapped)).wrap_mode(egui::TextWrapMode::Extend))
+}
+
+/// Attaches a hover tooltip from *logical* (un-reordered) text, wrapping RTL lines in logical
+/// reading order so multi-line Arabic tooltips never wrap upside down.
+pub fn hover_tooltip(response: Response, logical_text: &str) -> Response {
+    if !crate::bidi::has_rtl(logical_text) {
+        return response.on_hover_text(logical_text);
+    }
+    let text = logical_text.to_owned();
+    response.on_hover_ui(move |ui| {
+        let width = ui.style().spacing.tooltip_width.min(360.0);
+        ui.set_max_width(width);
+        let font_id = TextStyle::Body.resolve(ui.style());
+        let color = ui.visuals().text_color();
+        wrapped_label(ui, &text, font_id, color);
+    })
 }
 
 /// `value` with `decimals` decimals, never "-0.0": a value that rounds to zero loses its sign.

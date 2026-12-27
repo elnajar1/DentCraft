@@ -16,7 +16,7 @@ use crate::anatomy_step::ANATOMY;
 use crate::axis_step::AXIS;
 use crate::color_maps::ColorMapKind;
 use crate::contacts_step::CONTACTS;
-use crate::i18n::tr;
+use crate::i18n::{self, tr, tr_logical};
 use crate::inner_step::INNER;
 use crate::margin_step::MARGIN;
 use crate::orient_step::ORIENT;
@@ -48,11 +48,9 @@ pub const INSET: f32 = 10.0;
 /// Height of the toolbar panel.
 pub const HEIGHT: f32 = BUTTON + 2.0 * PAD;
 /// Width of the rows of the Design and Tools menus.
-const MENU_ROW_WIDTH: f32 = 220.0;
+const MENU_ROW_WIDTH: f32 = 244.0;
 /// Width of the rows of the workspace menu.
 const MENU_WIDTH: f32 = 450.0;
-/// Names of the toolbar's groups, for the workspace menu.
-pub const GROUPS: [&str; 4] = ["File", "Design", "Tools", "Views"];
 
 /// Open state and keyboard highlight of the workspace menu, kept by the app between frames.
 #[derive(Debug, Default)]
@@ -253,7 +251,7 @@ impl ToolbarView<'_> {
                 Slot::Workspace => workspace_switcher(ui, rect, self.workspace_menu),
                 Slot::New => {
                     if tool_button(ui, rect, Icon::NewDoc, true, false)
-                        .on_hover_text("New case: start a new, empty case")
+                        .on_hover_text(tr!("toolbar-new-tip"))
                         .clicked()
                     {
                         command = Some(Command::New);
@@ -261,7 +259,7 @@ impl ToolbarView<'_> {
                 }
                 Slot::Open => {
                     if tool_button(ui, rect, Icon::FolderOpen, true, false)
-                        .on_hover_text("Open: a .dentcraft case and its scans")
+                        .on_hover_text(tr!("toolbar-open-tip"))
                         .clicked()
                     {
                         command = Some(Command::Open);
@@ -269,8 +267,8 @@ impl ToolbarView<'_> {
                 }
                 Slot::Save => {
                     let tip = match &self.save_path {
-                        Some(path) => format!("Save to {path}"),
-                        None => "Save the case as a .dentcraft file".to_owned(),
+                        Some(path) => tr!("toolbar-save-to-tip", path = path.as_str()),
+                        None => tr!("toolbar-save-tip"),
                     };
                     if tool_button(ui, rect, Icon::Save, true, false)
                         .on_hover_text(tip)
@@ -281,7 +279,7 @@ impl ToolbarView<'_> {
                 }
                 Slot::Import => {
                     if tool_button(ui, rect, Icon::Import, true, false)
-                        .on_hover_text("Import scans: add STL, PLY or OBJ files to the case")
+                        .on_hover_text(tr!("toolbar-import-tip"))
                         .clicked()
                     {
                         command = Some(Command::Import);
@@ -289,7 +287,7 @@ impl ToolbarView<'_> {
                 }
                 Slot::CaseSetup => {
                     if tool_button(ui, rect, Icon::CaseSetup, true, false)
-                        .on_hover_text("Case setup: teeth and restorations, material and scans")
+                        .on_hover_text(tr!("toolbar-case-setup-tip"))
                         .clicked()
                     {
                         command = Some(Command::CaseSetup);
@@ -301,30 +299,33 @@ impl ToolbarView<'_> {
                     }
                 }
                 Slot::DesignMenu => {
-                    let response = menu_button(ui, rect, "Design", false)
-                        .on_hover_text("Workflow steps and design tools");
+                    let response = menu_button(ui, rect, "design", &tr!("toolbar-design"), false)
+                        .on_hover_text(tr!("toolbar-design-tip"));
                     egui::Popup::menu(&response)
                         .align(RectAlign::BOTTOM_START)
                         .gap(4.0)
                         .show(|ui| self.design_menu(ui, &mut command));
                 }
                 Slot::ToolsMenu => {
-                    let response = menu_button(ui, rect, "Tools", false)
-                        .on_hover_text("Measuring, framing, colour maps and scan visibility");
+                    let response = widgets::hover_tooltip(
+                        menu_button(ui, rect, "tools", &tr!("toolbar-tools"), false),
+                        &tr_logical!("toolbar-tools-tip"),
+                    );
                     egui::Popup::menu(&response)
                         .align(RectAlign::BOTTOM_START)
                         .gap(4.0)
                         .show(|ui| self.tools_menu(ui, &mut command));
                 }
                 Slot::MapsMenu => {
-                    let response = menu_button(
-                        ui,
-                        rect,
-                        "Maps",
-                        self.maps_available && self.active_map.is_some(),
-                    )
-                    .on_hover_text(
-                        "Viewport colour maps: wall thickness, proximal contacts and occlusal clearance",
+                    let response = widgets::hover_tooltip(
+                        menu_button(
+                            ui,
+                            rect,
+                            "maps",
+                            &tr!("toolbar-maps"),
+                            self.maps_available && self.active_map.is_some(),
+                        ),
+                        &tr_logical!("toolbar-maps-tip"),
                     );
                     egui::Popup::menu(&response)
                         .align(RectAlign::BOTTOM_START)
@@ -339,7 +340,11 @@ impl ToolbarView<'_> {
         for (n, (preset, rect)) in buttons.into_iter().enumerate() {
             let on = self.preset == Some(preset);
             if tool_button(ui, rect, Icon::View(preset), true, on)
-                .on_hover_text(format!("{} view  ({})", preset.label(), n + 1))
+                .on_hover_text(tr!(
+                    "view-preset-tip",
+                    view = i18n::view_preset_logical(preset),
+                    key = n + 1
+                ))
                 .clicked()
             {
                 command = Some(Command::View(preset));
@@ -359,7 +364,7 @@ impl ToolbarView<'_> {
             session.previous_working_index().is_some(),
             false,
         )
-        .on_hover_text("Re-open the previous step")
+        .on_hover_text(tr!("design-back-tip"))
         .clicked()
         {
             *command = Some(Command::Step(StepAction::Back));
@@ -377,91 +382,94 @@ impl ToolbarView<'_> {
         );
         let next = match step {
             Some(_) => next
-                .on_hover_text("Complete this step")
-                .on_disabled_hover_text(blocker.unwrap_or(workflow_panel::NEEDS_JAW_SCAN)),
-            None => next.on_disabled_hover_text("Every step is done"),
+                .on_hover_text(tr!("design-next-tip"))
+                .on_disabled_hover_text(workflow_panel::localized_blocker(
+                    blocker.unwrap_or(workflow_panel::NEEDS_JAW_SCAN),
+                )),
+            None => next.on_disabled_hover_text(tr!("workflow-all-done")),
         };
         if next.clicked() {
             *command = Some(Command::Step(StepAction::Next));
         }
         let optional = step.is_some_and(|s| s.id.is_optional());
         if menu_item(ui, Icon::Skip, &tr!("workflow-skip"), "", optional, false)
-            .on_hover_text("Leave this step out")
-            .on_disabled_hover_text("Only optional steps can be skipped")
+            .on_hover_text(tr!("design-skip-tip"))
+            .on_disabled_hover_text(tr!("design-skip-disabled"))
             .clicked()
         {
             *command = Some(Command::Step(StepAction::Skip));
         }
         ui.separator();
         let planned = |id: StepId| session.steps().iter().any(|s| s.id == id);
+        let esc_leaves = tr!("design-esc-leaves");
         let tools = [
             (
                 Command::Orient,
                 Icon::Orient,
-                "Orient",
+                tr!("design-orient"),
                 StepId::Orient,
                 ORIENT,
-                "Find the jaw's occlusal plane and midline",
-                "The case has no Orientation step",
+                tr!("design-orient-tip"),
+                tr!("design-orient-disabled"),
             ),
             (
                 Command::Margin,
                 Icon::Margin,
-                "Margin",
+                tr!("design-margin"),
                 StepId::Margin,
                 MARGIN,
-                "Trace the margin line on the current tooth",
-                "No crown, coping, inlay, onlay or veneer in the case",
+                tr!("design-margin-tip"),
+                tr!("design-margin-disabled"),
             ),
             (
                 Command::Axis,
                 Icon::Axis,
-                "Insertion axis",
+                tr!("step-title-axis"),
                 StepId::InsertionAxis,
                 AXIS,
-                "Set the insertion axis of the current tooth",
-                "The case has no Insertion axis step",
+                tr!("design-axis-tip"),
+                tr!("design-axis-disabled"),
             ),
             (
                 Command::Inner,
                 Icon::Inner,
-                "Inner surface",
+                tr!("step-title-inner"),
                 StepId::InnerSurface,
                 INNER,
-                "Build the inner surface of the current tooth",
-                "The case has no Inner surface step",
+                tr!("design-inner-tip"),
+                tr!("design-inner-disabled"),
             ),
             (
                 Command::Anatomy,
                 Icon::Anatomy,
-                "Anatomy",
+                tr!("step-title-anatomy"),
                 StepId::Anatomy,
                 ANATOMY,
-                "Place and shape the crown of the current tooth",
-                "The case has no Anatomy step",
+                tr!("design-anatomy-tip"),
+                tr!("design-anatomy-disabled"),
             ),
             (
                 Command::PonticBase,
                 Icon::Anatomy,
-                "Pontic base",
+                tr!("step-title-pontic"),
                 StepId::PonticBase,
                 PONTIC_BASE,
-                "Shape the pontic where it meets the gingiva",
-                "No pontic in the case",
+                tr!("design-pontic-tip"),
+                tr!("design-pontic-disabled"),
             ),
             (
                 Command::Contacts,
                 Icon::Contacts,
-                "Contacts",
+                tr!("design-contacts"),
                 StepId::Occlusion,
                 CONTACTS,
-                "Adapt the crown to its neighbours and the antagonist",
-                "The case has no Occlusion & contacts step",
+                tr!("design-contacts-tip"),
+                tr!("design-contacts-disabled"),
             ),
         ];
         for (cmd, icon, label, id, tool, tip, missing) in tools {
             let on = self.active_tool == Some(tool);
-            if menu_item(ui, icon, label, "Esc leaves", planned(id), on)
+            if menu_item(ui, icon, &label, &esc_leaves, planned(id), on)
                 .on_hover_text(tip)
                 .on_disabled_hover_text(missing)
                 .clicked()
@@ -470,8 +478,8 @@ impl ToolbarView<'_> {
             }
         }
         let on = step.is_some_and(|s| s.id == StepId::Finish);
-        if menu_item(ui, Icon::Export, "Export STL", "", true, on)
-            .on_hover_text("Write the finished crowns as STL files")
+        if menu_item(ui, Icon::Export, &tr!("design-export"), "", true, on)
+            .on_hover_text(tr!("design-export-tip"))
             .clicked()
         {
             *command = Some(Command::Export);
@@ -480,15 +488,15 @@ impl ToolbarView<'_> {
 
     fn tools_menu(&self, ui: &mut Ui, command: &mut Option<Command>) {
         let on = self.active_tool == Some(MEASURE);
-        if menu_item(ui, Icon::Ruler, "Measure", "Esc", true, on)
-            .on_hover_text("Measure between two points on the scans  (Esc or Delete clears)")
+        if menu_item(ui, Icon::Ruler, &tr!("tools-measure"), "Esc", true, on)
+            .on_hover_text(tr!("tools-measure-tip"))
             .clicked()
         {
             *command = Some(Command::Measure);
         }
         ui.separator();
-        if menu_item(ui, Icon::Fit, "Fit all", "F", true, false)
-            .on_hover_text("Fit the scene in view  (F outside the tooth steps, or double-click)")
+        if menu_item(ui, Icon::Fit, &tr!("tools-fit-all"), "F", true, false)
+            .on_hover_text(tr!("tools-fit-all-tip"))
             .clicked()
         {
             *command = Some(Command::Fit);
@@ -497,30 +505,44 @@ impl ToolbarView<'_> {
             .session
             .current()
             .is_some_and(|s| crate::tooth_view::is_tooth_step(s.id));
-        if menu_item(ui, Icon::FitTooth, "Fit tooth", "F", on_tooth, false)
-            .on_hover_text("Frame the tooth being designed  (F)")
-            .on_disabled_hover_text("Available in the per-tooth steps")
-            .clicked()
+        if menu_item(
+            ui,
+            Icon::FitTooth,
+            &tr!("tools-fit-tooth"),
+            "F",
+            on_tooth,
+            false,
+        )
+        .on_hover_text(tr!("tools-fit-tooth-tip"))
+        .on_disabled_hover_text(tr!("tools-fit-tooth-disabled"))
+        .clicked()
         {
             *command = Some(Command::FitTooth);
         }
         ui.separator();
-        for (role, jaw, icon, visible) in [
-            (ScanRole::Upper, "upper", Icon::UpperJaw, self.upper_visible),
-            (ScanRole::Lower, "lower", Icon::LowerJaw, self.lower_visible),
+        for (role, label_id, tip_id, disabled_id, icon, visible) in [
+            (
+                ScanRole::Upper,
+                "tools-show-upper",
+                "tools-show-upper-tip",
+                "tools-show-upper-disabled",
+                Icon::UpperJaw,
+                self.upper_visible,
+            ),
+            (
+                ScanRole::Lower,
+                "tools-show-lower",
+                "tools-show-lower-tip",
+                "tools-show-lower-disabled",
+                Icon::LowerJaw,
+                self.lower_visible,
+            ),
         ] {
             let on = visible.unwrap_or(false);
-            if menu_item(
-                ui,
-                icon,
-                &format!("Show {jaw} jaw"),
-                "",
-                visible.is_some(),
-                on,
-            )
-            .on_hover_text(format!("Show or hide the {jaw} jaw scans"))
-            .on_disabled_hover_text(format!("No {jaw} jaw scan in the case"))
-            .clicked()
+            if menu_item(ui, icon, &tr!(label_id), "", visible.is_some(), on)
+                .on_hover_text(tr!(tip_id))
+                .on_disabled_hover_text(tr!(disabled_id))
+                .clicked()
             {
                 *command = Some(Command::ShowRole(role, !on));
             }
@@ -532,18 +554,19 @@ impl ToolbarView<'_> {
     fn maps_menu(&self, ui: &mut Ui, command: &mut Option<Command>) {
         for kind in ColorMapKind::ALL {
             let on = self.maps_available && self.active_map == Some(kind);
-            if menu_item(ui, kind.icon(), kind.label(), "", self.maps_available, on)
-                .on_hover_text(kind.description())
-                .on_disabled_hover_text("Available from the Anatomy step once a crown is built")
-                .clicked()
-            {
+            let resp = widgets::hover_tooltip(
+                menu_item(ui, kind.icon(), &kind.label(), "", self.maps_available, on),
+                &kind.description_logical(),
+            )
+            .on_disabled_hover_text(tr!("maps-disabled"));
+            if resp.clicked() {
                 *command = Some(Command::ToggleColorMap(kind));
             }
         }
         if self.maps_available && self.active_map.is_some() {
             ui.separator();
-            if menu_item(ui, Icon::Close, "Hide colour map", "", true, false)
-                .on_hover_text("Turn off the active colour map")
+            if menu_item(ui, Icon::Close, &tr!("map-hide"), "", true, false)
+                .on_hover_text(tr!("map-hide-tip"))
                 .clicked()
             {
                 *command = Some(Command::ClearColorMap);
@@ -621,15 +644,15 @@ pub fn expert_strip(
             ui.painter().text(
                 panel.center(),
                 Align2::CENTER_CENTER,
-                "Expert",
+                tr!("mode-expert"),
                 FontId::proportional(SIZE_SMALL),
                 widgets::palette(ui).text_dim,
             );
             return;
         }
         ui.horizontal(|ui| {
-            if widgets::small_button(ui, "Pin", true, *pinned)
-                .on_hover_text("Keep the Expert strip open")
+            if widgets::small_button(ui, &tr!("expert-pin"), true, *pinned)
+                .on_hover_text(tr!("expert-pin-tip"))
                 .clicked()
             {
                 *pinned = !*pinned;
@@ -671,14 +694,14 @@ pub fn expert_strip(
                                     workflow_panel::reachable(session, index),
                                     next == Some(index),
                                 )
-                                .on_hover_text(step.id.title())
+                                .on_hover_text(workflow_panel::step_title(step.id))
                                 .clicked()
                                 {
                                     command = Some(Command::Step(StepAction::GoTo(index)));
                                 }
                             });
                         }
-                        if widgets::small_button(ui, "Measure", true, false).clicked() {
+                        if widgets::small_button(ui, &tr!("tools-measure"), true, false).clicked() {
                             command = Some(Command::Measure);
                         }
                     });
@@ -700,11 +723,11 @@ pub fn context_menu(
     let mut command =
         workflow_panel::navigation(ui, session, has_jaw_scan, has_units).map(Command::Step);
     ui.separator();
-    if ui.button("Fit view").clicked() {
+    if ui.button(tr!("context-fit-view")).clicked() {
         command = Some(Command::Fit);
     }
     if ui
-        .add_enabled(has_units, egui::Button::new("Fit current tooth"))
+        .add_enabled(has_units, egui::Button::new(tr!("context-fit-tooth")))
         .clicked()
     {
         command = Some(Command::FitTooth);
@@ -731,7 +754,7 @@ pub fn context_menu(
             }
         }
         ui.separator();
-        if ui.button("Measure").clicked() {
+        if ui.button(tr!("tools-measure")).clicked() {
             command = Some(Command::Measure);
         }
     }
@@ -747,27 +770,47 @@ fn selection_commands(ui: &mut Ui, selection: &crate::selection::Actions) -> Opt
         return None;
     }
     let mut command = None;
-    ui.label(format!("{} selected", selection.count));
-    for (label, action) in [
-        ("Fit selected", Command::FitSelection),
-        ("Hide selected", Command::HideSelection),
-        ("Clear selection", Command::ClearSelection),
+    ui.label(tr!("selection-count", count = selection.count));
+    for (id, action) in [
+        ("selection-fit", Command::FitSelection),
+        ("selection-hide", Command::HideSelection),
+        ("selection-clear", Command::ClearSelection),
     ] {
-        if widgets::small_button(ui, label, true, false).clicked() {
+        if widgets::small_button(ui, &tr!(id), true, false).clicked() {
             command = Some(action);
         }
     }
     if let Some((index, tooth)) = selection.edit
-        && widgets::small_button(ui, &format!("Edit tooth {tooth}"), true, false).clicked()
+        && widgets::small_button(
+            ui,
+            &tr!("selection-edit-tooth", tooth = tooth.to_string()),
+            true,
+            false,
+        )
+        .clicked()
     {
         command = Some(Command::Step(StepAction::Tooth(index, tooth)));
     }
     if selection.apply_count > 0
         && let Some(source) = selection.source
-        && widgets::small_button(ui, &format!("Copy settings from {source} to {} selected teeth", selection.apply_count), true, false)
-            .on_hover_text("Copy this step's settings, then review changed teeth with Next. Anatomy keeps each tooth's placement. Undo reverts the whole group.")
-            .clicked() {
-        command = Some(Command::Step(StepAction::ApplyParameters(crate::step_parameters::Scope::Selection)));
+        && widgets::hover_tooltip(
+            widgets::small_button(
+                ui,
+                &tr!(
+                    "selection-copy-settings",
+                    source = source.to_string(),
+                    count = selection.apply_count
+                ),
+                true,
+                false,
+            ),
+            &tr_logical!("selection-copy-settings-tip"),
+        )
+        .clicked()
+    {
+        command = Some(Command::Step(StepAction::ApplyParameters(
+            crate::step_parameters::Scope::Selection,
+        )));
     }
     command
 }
@@ -798,10 +841,11 @@ fn tool_button(ui: &mut Ui, rect: Rect, icon: Icon, enabled: bool, selected: boo
 /// inactive side (or activated the switch without a pointer position) to switch modes.
 fn mode_switch(ui: &mut Ui, rect: Rect, expert: bool) -> bool {
     let p = widgets::palette(ui);
-    let response = ui
-        .interact(rect, ui.scope_id().with("mode_switch"), Sense::click())
-        .on_hover_text(tr!("mode-switch-tip"))
-        .on_hover_cursor(CursorIcon::PointingHand);
+    let response = widgets::hover_tooltip(
+        ui.interact(rect, ui.scope_id().with("mode_switch"), Sense::click()),
+        &tr_logical!("mode-switch-tip"),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand);
     let mid_x = rect.center().x;
     let left_rect = Rect::from_min_max(rect.min, pos2(mid_x, rect.bottom())).shrink(2.0);
     let right_rect = Rect::from_min_max(pos2(mid_x, rect.top()), rect.max).shrink(2.0);
@@ -860,11 +904,11 @@ fn mode_switch(ui: &mut Ui, rect: Rect, expert: bool) -> bool {
 }
 
 /// Text button with a dropdown arrow at `rect`, which opens a menu.
-fn menu_button(ui: &mut Ui, rect: Rect, label: &str, active: bool) -> Response {
+fn menu_button(ui: &mut Ui, rect: Rect, id_key: &str, label: &str, active: bool) -> Response {
     let p = widgets::palette(ui);
     let response = ui.interact(
         rect,
-        ui.scope_id().with(("menu_button", label)),
+        ui.scope_id().with(("menu_button", id_key)),
         Sense::click(),
     );
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
@@ -964,7 +1008,10 @@ fn workspace_switcher(ui: &mut Ui, block: Rect, menu: &mut WorkspaceMenu) {
         Stroke::NONE,
     ));
     let response = response
-        .on_hover_text(format!("Workspace: {}. Change workspace", current.title()))
+        .on_hover_text(tr!(
+            "workspace-switcher-tip",
+            title = current.title_logical()
+        ))
         .on_hover_cursor(CursorIcon::PointingHand);
 
     // Up and Down move a highlight over the rows that can be picked; Enter picks.
@@ -1016,7 +1063,7 @@ fn workspace_menu(ui: &mut Ui, key_row: Option<usize>, max_height: f32) -> Optio
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.add_space(4.0);
     ui.label(
-        RichText::new("WORKSPACE")
+        RichText::new(tr!("workspace-heading"))
             .size(SIZE_SMALL)
             .color(p.text_dim),
     );
@@ -1035,13 +1082,11 @@ fn workspace_menu(ui: &mut Ui, key_row: Option<usize>, max_height: f32) -> Optio
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(6.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new(workspace::FOOTER)
-                .size(SIZE_SMALL)
-                .color(p.text_dim),
-        )
-        .wrap(),
+    widgets::wrapped_label(
+        ui,
+        &tr_logical!("workspace-footer"),
+        FontId::proportional(SIZE_SMALL),
+        p.text_dim,
     );
     ui.add_space(4.0);
     picked
@@ -1089,15 +1134,11 @@ fn workspace_row(ui: &mut Ui, w: Workspace, key_highlight: bool) -> bool {
     let text = if enabled { p.text } else { p.text_dim };
     let x = r.left() + 74.0;
     let y = r.top() + 17.0;
-    let title = painter.layout_no_wrap(
-        w.title().to_owned(),
-        FontId::proportional(SIZE_HEADING),
-        text,
-    );
+    let title = painter.layout_no_wrap(w.title(), FontId::proportional(SIZE_HEADING), text);
     let badge_x = x + title.size().x + 9.0;
     semibold(painter, pos2(x, y - title.size().y * 0.5), title, text);
     let badge = painter.layout_no_wrap(
-        status.label().to_owned(),
+        status.label(),
         FontId::proportional(SIZE_SMALL),
         if current { p.on_accent } else { accent },
     );
@@ -1111,7 +1152,7 @@ fn workspace_row(ui: &mut Ui, w: Workspace, key_highlight: bool) -> bool {
         job.wrap.max_rows = 1;
         painter.galley(pos2(x, y), painter.layout_job(job), text);
     };
-    line(w.description().to_owned(), r.top() + 29.0);
+    line(w.description(), r.top() + 29.0);
     if let Some(tabs) = w.tabs() {
         line(tabs, r.top() + 47.0);
     }

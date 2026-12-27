@@ -11,6 +11,8 @@ use dentcraft_design::Crown;
 use dentcraft_mesh::{DecimateOptions, decimate};
 use eframe::egui;
 
+use crate::i18n::{tr, tr_logical};
+
 /// Largest distance simplification may move the crown's surface, in millimetres.
 pub const MAX_ERROR_MM: f64 = 0.002;
 
@@ -139,6 +141,21 @@ impl Summary {
         }
         text
     }
+
+    /// Logical (un-reordered) localized summary line for the step card.
+    pub fn localized_line_logical(&self) -> String {
+        let size = format_bytes(self.bytes);
+        if self.failed > 0 {
+            tr_logical!(
+                "export-summary-failed",
+                files = self.files,
+                size = size,
+                failed = self.failed
+            )
+        } else {
+            tr_logical!("export-summary", files = self.files, size = size)
+        }
+    }
 }
 
 /// One row of the step card.
@@ -216,7 +233,7 @@ impl ExportStep {
         self.rx = Some(rx);
         self.results.clear();
         self.summary = None;
-        self.progress = Some("Starting export\u{2026}".to_owned());
+        self.progress = Some(tr!("export-starting"));
         self.dir = Some(dir);
         let simplify = self.simplify;
         let repaint = self.repaint.clone();
@@ -231,11 +248,22 @@ impl ExportStep {
         let work = move || {
             let total = jobs.len();
             for (n, (tooth, path, crown)) in jobs.into_iter().enumerate() {
-                let verb = if simplify { "Simplifying" } else { "Writing" };
-                let _ = tx.send(Message::Progress(format!(
-                    "{verb} {tooth}\u{2026} {}/{total}",
-                    n + 1
-                )));
+                let progress = if simplify {
+                    tr!(
+                        "export-simplifying",
+                        tooth = tooth.to_string(),
+                        current = n + 1,
+                        total = total
+                    )
+                } else {
+                    tr!(
+                        "export-writing",
+                        tooth = tooth.to_string(),
+                        current = n + 1,
+                        total = total
+                    )
+                };
+                let _ = tx.send(Message::Progress(progress));
                 poke();
                 let result = write_crown(&crown, &path, simplify).map(|w| (w, crown));
                 let _ = tx.send(Message::Done(tooth, result));
@@ -329,7 +357,7 @@ impl ExportStep {
                 .collect(),
             simplify: self.simplify,
             busy: self.progress.clone(),
-            summary: self.summary.as_ref().map(Summary::line),
+            summary: self.summary.as_ref().map(Summary::localized_line_logical),
             folder: self.summary.as_ref().map(|s| s.dir.clone()),
         }
     }
