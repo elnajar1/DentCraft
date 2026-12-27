@@ -237,8 +237,6 @@ case-setup-missing-teeth = اختر سناً
 case-setup-missing-jaw-scan = أضف مسح فك السن المحضّر
 case-setup-loading-scans = جارٍ تحميل المسح…
 case-name-hint = اسم الحالة
-recent-cases-title = الحالات الأخيرة
-recent-cases-not-found = غير موجود
 teeth-units =
     { $count ->
         [one] { $count } وحدة
@@ -319,6 +317,7 @@ scan-show = إظهار
 scan-loading = جارٍ التحميل…
 scan-opacity = العتامة
 scan-triangles = { $count } مثلث
+scan-collapsed-dropped = مثلثات منعدمة المساحة أُزيلت عند الاستيراد: { $count }
 role-upper = الفك العلوي
 role-lower = الفك السفلي
 role-upper-pre-op = الفك العلوي (قبل التحضير)
@@ -397,6 +396,9 @@ workflow-add-restoration = أضف ترميماً من إعداد الحالة ف
 chip-hover = { $tooth } · { $kind }
 chip-hover-margin-done = { $tooth } · { $kind } · تم خط الإنهاء
 chip-hover-axis-done = { $tooth } · { $kind } · تم محور الإدخال
+chip-hover-inner-done = { $tooth } · { $kind } · تم بناء السطح الداخلي
+chip-hover-anatomy-done = { $tooth } · { $kind } · تم بناء التاج
+chip-hover-contacts-done = { $tooth } · { $kind } · تمت نقاط التماس
 chip-hover-done = { $tooth } · { $kind } · مكتمل
 chip-hover-needs-trace = { $tooth } · { $kind } · يحتاج تتبّعاً يدوياً
 step-apply-other-teeth = تطبيق على { $count } أسنان أخرى
@@ -580,10 +582,18 @@ connector-pending-one = ابنِ الوحدة { $tooth } أولاً للقياس
 export-stl = تصدير STL…
 export-stl-tip = اختر مجلداً لتصدير ملف STL لكل تاج
 export-stl-disabled = لم يُبنَ أي تاج بعد
+export-zip = تصدير ZIP…
+export-zip-tip = حفظ ملفات STL لكل وحدة وبيانات JSON المفتوحة في أرشيف ZIP واحد
+export-multi-zip = ZIP لعدة حالات…
+export-multi-zip-tip = تجميع حالة .dentcraft جاهزة أو أكثر في أرشيف ZIP واحد
 export-open-folder = فتح المجلد
 export-open-folder-tip = إظهار الملفات في متصفح الملفات
 export-simplify = تبسيط (أقصى خطأ 0.002 mm)
 export-simplify-tip = عدد أقل من المثلثات مع بقاء خط الإنهاء في موضعه تماماً
+export-axis-z = محاذاة محور الإدخال إلى +Z (CAM)
+export-axis-z-tip = تدوير الشبكات المصدّرة بحيث يكون محور الإدخال +Z (0, 0, 1) لأغراض CAM
+export-warning = تحذير: { $warning }
+export-open-case-left-out = تم استبعاد ملف الحالة المفتوحة لأنها مدرجة بالفعل في ZIP
 export-no-restorations = لا تحتوي الحالة على ترميمات.
 export-status-written = تم التصدير
 export-status-failed = فشل
@@ -596,6 +606,14 @@ export-anatomy-tip = ابنِ تاج هذا السن في خطوة شكل الس
 export-starting = جارٍ بدء التصدير…
 export-simplifying = جارٍ تبسيط { $tooth }… { $current }/{ $total }
 export-writing = جارٍ كتابة { $tooth }… { $current }/{ $total }
+export-preparing-cases = جارٍ تجهيز الحالات…
+export-preparing-case = جارٍ تجهيز { $name }…
+export-building-case = جارٍ بناء { $name }… { $current }/{ $total }
+export-packaging-zip = جارٍ حزم ملف ZIP…
+export-writing-zip = جارٍ كتابة ملف ZIP…
+export-simplify-failed = فشل التبسيط: { $reason }
+export-write-failed = فشل الكتابة: { $reason }
+export-zip-failed = فشل تصدير ZIP: { $reason }
 export-summary =
     { $files ->
         [one] تم تصدير { $files } ملف، { $size }
@@ -609,6 +627,20 @@ export-summary-failed =
         [two] تم تصدير ملفين، { $size } · فشل { $failed }
         [few] تم تصدير { $files } ملفات، { $size } · فشل { $failed }
        *[other] تم تصدير { $files } ملف، { $size } · فشل { $failed }
+    }
+export-zip-summary =
+    { $files ->
+        [one] تم تصدير { $name } (شبكة واحدة، { $size })
+        [two] تم تصدير { $name } (شبكتان، { $size })
+        [few] تم تصدير { $name } ({ $files } شبكات، { $size })
+       *[other] تم تصدير { $name } ({ $files } شبكة، { $size })
+    }
+export-zip-summary-failed =
+    { $files ->
+        [one] تم تصدير { $name } (شبكة واحدة، { $size }) · فشل { $failed }
+        [two] تم تصدير { $name } (شبكتان، { $size }) · فشل { $failed }
+        [few] تم تصدير { $name } ({ $files } شبكات، { $size }) · فشل { $failed }
+       *[other] تم تصدير { $name } ({ $files } شبكة، { $size }) · فشل { $failed }
     }
 margin-hint = انقر أعلى السن المحضّر
 margin-manual-hint = انقر 4–8 نقاط على امتداد خط الإنهاء حول السن. يتبع الخط الحافة بينها.

@@ -504,6 +504,7 @@ mod tests {
             ("size", "410.0 kB".into()),
             ("files", 2.into()),
             ("failed", 1.into()),
+            ("warning", "X".into()),
         ])
     }
 

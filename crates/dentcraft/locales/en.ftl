@@ -237,8 +237,6 @@ case-setup-missing-teeth = Choose a tooth
 case-setup-missing-jaw-scan = Add the scan of the prepared jaw
 case-setup-loading-scans = Loading scans…
 case-name-hint = Case name
-recent-cases-title = Recent cases
-recent-cases-not-found = not found
 teeth-units =
     { $count ->
         [one] { $count } unit
@@ -319,6 +317,8 @@ scan-loading = Loading…
 scan-opacity = Opacity
 # $count is already formatted with thousands separators.
 scan-triangles = { $count } triangles
+# $count is already formatted with thousands separators.
+scan-collapsed-dropped = Collapsed faces dropped on import: { $count }
 role-upper = Upper jaw
 role-lower = Lower jaw
 role-upper-pre-op = Upper jaw (pre-op)
@@ -398,6 +398,9 @@ workflow-add-restoration = Add a restoration in Case setup from the toolbar.
 chip-hover = { $tooth } · { $kind }
 chip-hover-margin-done = { $tooth } · { $kind } · margin done
 chip-hover-axis-done = { $tooth } · { $kind } · axis set
+chip-hover-inner-done = { $tooth } · { $kind } · inner surface built
+chip-hover-anatomy-done = { $tooth } · { $kind } · crown built
+chip-hover-contacts-done = { $tooth } · { $kind } · contacts done
 chip-hover-done = { $tooth } · { $kind } · done
 chip-hover-needs-trace = { $tooth } · { $kind } · needs your trace
 step-apply-other-teeth = Apply to { $count } other teeth
@@ -581,10 +584,18 @@ connector-pending-one = Build unit { $tooth } first to measure.
 export-stl = Export STL…
 export-stl-tip = Choose a folder and write one STL per crown
 export-stl-disabled = No crown is built yet
+export-zip = Export ZIP…
+export-zip-tip = Save per-unit STLs and open JSON metadata into one ZIP archive
+export-multi-zip = Multi-case ZIP…
+export-multi-zip-tip = Bundle one or more ready .dentcraft cases into a single ZIP archive
 export-open-folder = Open folder
 export-open-folder-tip = Show the files in the file browser
 export-simplify = Simplify (max error 0.002 mm)
 export-simplify-tip = Fewer triangles; the margin stays exactly where it is
+export-axis-z = Align insertion axis to +Z (CAM)
+export-axis-z-tip = Rotate exported meshes so the insertion axis is +Z (0, 0, 1) for CAM
+export-warning = Warning: { $warning }
+export-open-case-left-out = The open case's own file was left out: the open case is already in the ZIP
 export-no-restorations = The case has no restorations.
 export-status-written = Written
 export-status-failed = Failed
@@ -597,6 +608,14 @@ export-anatomy-tip = Build this tooth's crown in the Anatomy step
 export-starting = Starting export…
 export-simplifying = Simplifying { $tooth }… { $current }/{ $total }
 export-writing = Writing { $tooth }… { $current }/{ $total }
+export-preparing-cases = Preparing cases…
+export-preparing-case = Preparing { $name }…
+export-building-case = Building { $name }… { $current }/{ $total }
+export-packaging-zip = Packaging ZIP…
+export-writing-zip = Writing ZIP…
+export-simplify-failed = Simplify failed: { $reason }
+export-write-failed = Write failed: { $reason }
+export-zip-failed = ZIP export failed: { $reason }
 export-summary =
     { $files ->
         [one] Wrote { $files } file, { $size }
@@ -606,6 +625,16 @@ export-summary-failed =
     { $files ->
         [one] Wrote { $files } file, { $size } · { $failed } failed
        *[other] Wrote { $files } files, { $size } · { $failed } failed
+    }
+export-zip-summary =
+    { $files ->
+        [one] Wrote { $name } ({ $files } mesh, { $size })
+       *[other] Wrote { $name } ({ $files } meshes, { $size })
+    }
+export-zip-summary-failed =
+    { $files ->
+        [one] Wrote { $name } ({ $files } mesh, { $size }) · { $failed } failed
+       *[other] Wrote { $name } ({ $files } meshes, { $size }) · { $failed } failed
     }
 margin-hint = Click the top of the preparation
 margin-manual-hint = Click 4–8 points along the finish line around the tooth. The line follows the edge between them.

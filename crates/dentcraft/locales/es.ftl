@@ -236,8 +236,6 @@ case-setup-missing-teeth = Elija un diente
 case-setup-missing-jaw-scan = Añada el escaneo de la arcada preparada
 case-setup-loading-scans = Cargando escaneos…
 case-name-hint = Nombre del caso
-recent-cases-title = Casos recientes
-recent-cases-not-found = no encontrado
 teeth-units =
     { $count ->
         [one] { $count } unidad
@@ -316,6 +314,7 @@ scan-show = Mostrar
 scan-loading = Cargando…
 scan-opacity = Opacidad
 scan-triangles = { $count } triángulos
+scan-collapsed-dropped = Caras degeneradas descartadas al importar: { $count }
 role-upper = Arcada superior
 role-lower = Arcada inferior
 role-upper-pre-op = Arcada superior (preoperatoria)
@@ -394,6 +393,9 @@ workflow-add-restoration = Añada una restauración en Configuración del caso d
 chip-hover = { $tooth } · { $kind }
 chip-hover-margin-done = { $tooth } · { $kind } · margen listo
 chip-hover-axis-done = { $tooth } · { $kind } · eje definido
+chip-hover-inner-done = { $tooth } · { $kind } · superficie interna generada
+chip-hover-anatomy-done = { $tooth } · { $kind } · corona generada
+chip-hover-contacts-done = { $tooth } · { $kind } · contactos listos
 chip-hover-done = { $tooth } · { $kind } · listo
 chip-hover-needs-trace = { $tooth } · { $kind } · necesita su trazado
 step-apply-other-teeth = Aplicar a otros { $count } dientes
@@ -577,10 +579,18 @@ connector-pending-one = Genere primero la unidad { $tooth } para medir.
 export-stl = Exportar STL…
 export-stl-tip = Elegir una carpeta y guardar un STL por corona
 export-stl-disabled = Aún no se ha generado ninguna corona
+export-zip = Exportar ZIP…
+export-zip-tip = Guardar un STL por unidad y metadatos JSON abiertos en un archivo ZIP
+export-multi-zip = ZIP de varios casos…
+export-multi-zip-tip = Empaquetar uno o más casos .dentcraft listos en un solo archivo ZIP
 export-open-folder = Abrir carpeta
 export-open-folder-tip = Mostrar los archivos en el explorador de archivos
 export-simplify = Simplificar (error máx. 0.002 mm)
 export-simplify-tip = Menos triángulos; el margen permanece exactamente en su lugar
+export-axis-z = Alinear eje de inserción a +Z (CAM)
+export-axis-z-tip = Rotar las mallas exportadas para que el eje de inserción sea +Z (0, 0, 1) para CAM
+export-warning = Advertencia: { $warning }
+export-open-case-left-out = Se omitió el archivo del caso abierto: el caso abierto ya está en el ZIP
 export-no-restorations = El caso no tiene restauraciones.
 export-status-written = Escrito
 export-status-failed = Error
@@ -593,6 +603,14 @@ export-anatomy-tip = Genere la corona de este diente en el paso de Anatomía
 export-starting = Iniciando exportación…
 export-simplifying = Simplificando { $tooth }… { $current }/{ $total }
 export-writing = Escribiendo { $tooth }… { $current }/{ $total }
+export-preparing-cases = Preparando casos…
+export-preparing-case = Preparando { $name }…
+export-building-case = Generando { $name }… { $current }/{ $total }
+export-packaging-zip = Empaquetando ZIP…
+export-writing-zip = Escribiendo ZIP…
+export-simplify-failed = Error al simplificar: { $reason }
+export-write-failed = Error al escribir: { $reason }
+export-zip-failed = Error al exportar ZIP: { $reason }
 export-summary =
     { $files ->
         [one] Se escribió { $files } archivo, { $size }
@@ -602,6 +620,16 @@ export-summary-failed =
     { $files ->
         [one] Se escribió { $files } archivo, { $size } · { $failed } falló
        *[other] Se escribieron { $files } archivos, { $size } · { $failed } fallaron
+    }
+export-zip-summary =
+    { $files ->
+        [one] Se escribió { $name } ({ $files } malla, { $size })
+       *[other] Se escribió { $name } ({ $files } mallas, { $size })
+    }
+export-zip-summary-failed =
+    { $files ->
+        [one] Se escribió { $name } ({ $files } malla, { $size }) · { $failed } falló
+       *[other] Se escribió { $name } ({ $files } mallas, { $size }) · { $failed } fallaron
     }
 margin-hint = Haga clic en la parte superior de la preparación
 margin-manual-hint = Haga clic en 4–8 puntos a lo largo de la línea de terminación alrededor del diente. La línea sigue el borde entre ellos.

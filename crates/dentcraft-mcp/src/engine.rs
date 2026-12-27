@@ -8,14 +8,17 @@ use std::path::{Path, PathBuf};
 
 use dentcraft_anatomy::{CrownParams as ShapeParams, CrownTemplate, ToothLibrary, crown};
 use dentcraft_case::{
-    AnatomyDesign, Arch, Case, Connector, Fdi, InnerSurfaceOverrides, Material, RestorationKind,
-    Scan, ScanRole, ToothType, Unit,
+    AnatomyDesign, Arch, Case, Connector, Fdi, InnerSurfaceOverrides, Material, PonticBaseKind,
+    RestorationKind, Scan, ScanRole, ToothType, Unit,
 };
 use dentcraft_design::{
-    AdaptParams, Crown, CrownParams as BuildParams, CrownPlacement, DesignError, InnerSurface,
-    InnerSurfaceParams, Margin, adapt_to_neighbours, auto_placement, average_normal,
-    best_insertion_axis_with_margin, build_crown, inner_surface, jaw_frame, occlusal_direction,
-    original_size_placement,
+    AbutmentRef, AdaptParams, ConnectorStatus, Crown, CrownParams as BuildParams, CrownPlacement,
+    CrownReport, DesignError, GINGIVA_LATERAL_PAD_MM, InnerSurface, InnerSurfaceParams, Margin,
+    PONTIC_CLEARANCE_MAX_MM, PONTIC_CLEARANCE_MIN_MM, PonticBaseParams, PonticBaseType, PonticGap,
+    adapt_to_neighbours, auto_placement, average_normal, best_common_insertion_axis,
+    best_insertion_axis_with_margin, build_crown, check_units_connector_area, crop_gingiva_patch,
+    inner_surface, jaw_frame, occlusal_direction, original_size_placement, place_pontic_template,
+    pontic_base,
 };
 use dentcraft_io::{load_mesh, save_mesh};
 use dentcraft_mesh::{Aabb, TriMesh};
@@ -37,11 +40,14 @@ pub struct Engine {
 impl Engine {
     pub fn open_case(&mut self, args: OpenCaseArgs) -> Result<CaseInfoOutput, String> {
         let mut base_dir: Option<PathBuf> = None;
+        let mut repairs = Vec::new();
         let mut case = if let Some(ref file) = args.case_file {
             let path = PathBuf::from(file);
             base_dir = path.parent().map(Path::to_path_buf);
-            Case::load(&path)
-                .map_err(|e| format!("failed to load case '{}': {e}", path.display()))?
+            let (case, fixed) = Case::load_with_repairs(&path)
+                .map_err(|e| format!("failed to load case '{}': {e}", path.display()))?;
+            repairs = fixed;
+            case
         } else {
             Case::new(args.name.clone().unwrap_or_else(|| "mcp-case".into()))
         };
@@ -62,9 +68,8 @@ impl Engine {
         for [a, b] in args.connectors {
             let fa = parse_fdi(a)?;
             let fb = parse_fdi(b)?;
-            let conn = Connector::new(fa, fb);
-            if !case.connectors.contains(&conn) {
-                case.connectors.push(conn);
+            if !case.set_connected(fa, fb, true) {
+                return Err(connector_refusal(&case, fa, fb));
             }
         }
 
@@ -133,7 +138,8 @@ impl Engine {
             advance_past_step(&mut state.session, StepId::Scans);
         }
 
-        let info = build_case_info(&state);
+        let mut info = build_case_info(&state);
+        info.repairs = repairs.iter().map(ToString::to_string).collect();
         self.open = Some(state);
         Ok(info)
     }
@@ -325,6 +331,38 @@ impl Engine {
             .ok_or_else(|| format!("'tooth' is required when setting '{param}'"))?;
         let tooth = parse_fdi(tooth_code)?;
         ensure_unit_exists(&state.case, tooth)?;
+
+        if param == "pontic_base" || param == "pontic_clearance" {
+            ensure_pontic(&state.case, tooth, &param)?;
+        }
+        if param == "pontic_base" {
+            let name = args.string_value.as_deref().ok_or_else(|| {
+                "string_value is required when setting 'pontic_base' \
+                 (ovate, modified_ridge_lap, or sanitary)"
+                    .to_string()
+            })?;
+            let kind = parse_pontic_base(name)?;
+            state
+                .case
+                .design
+                .teeth
+                .entry(tooth)
+                .or_default()
+                .pontic_base
+                .kind = kind;
+            state.teeth.entry(tooth).or_default().crown = None;
+            return Ok(SetParameterOutput {
+                tooth: Some(tooth.code()),
+                parameter: param,
+                unit: "preset".into(),
+                requested: None,
+                applied: None,
+                clamped: false,
+                min: None,
+                max: None,
+                string_value: Some(pontic_base_name(kind).into()),
+            });
+        }
         let requested = args
             .value
             .ok_or_else(|| format!("numeric 'value' is required when setting '{param}'"))?;
@@ -351,19 +389,21 @@ impl Engine {
                     .min_wall_thickness
                     .min(material.min_occlusal_thickness)
                     .max(0.08);
-                (0.04, cap, "mm")
+                (dentcraft_design::MIN_LEDGE_OVERRIDE, cap, "mm")
             }
             "proximal_contact" | "occlusal_clearance" => (-0.2, 0.3, "mm"),
             "mesiodistal" | "buccolingual" | "height" => (0.5, 2.0, "factor"),
             "cusp_height" => (0.3, 2.0, "factor"),
             "wear" => (0.0, 1.0, "factor"),
             "rotation_deg" => (-90.0, 90.0, "deg"),
+            "pontic_clearance" => (PONTIC_CLEARANCE_MIN_MM, PONTIC_CLEARANCE_MAX_MM, "mm"),
             other => {
                 return Err(format!(
                     "unknown parameter '{other}' (expected cement_gap, seal_gap, seal_width, \
                      transition_width, min_occlusal_thickness, min_wall_thickness, \
                      margin_thickness, proximal_contact, occlusal_clearance, mesiodistal, \
-                     buccolingual, height, cusp_height, wear, rotation_deg, or material)"
+                     buccolingual, height, cusp_height, wear, rotation_deg, material, \
+                     pontic_base, or pontic_clearance)"
                 ));
             }
         };
@@ -456,6 +496,10 @@ impl Engine {
                 designed.crown = None;
                 designed.adapt_report = None;
             }
+            "pontic_clearance" => {
+                tooth_design.pontic_base.clearance = applied;
+                designed.crown = None;
+            }
             _ => unreachable!(),
         }
 
@@ -486,31 +530,7 @@ impl Engine {
         let mut notes = Vec::new();
 
         // Ensure we have a traced Margin (rebuilding from saved points if loaded from a case file).
-        let saved_points = state
-            .case
-            .design
-            .teeth
-            .get(&tooth)
-            .and_then(|t| t.margin.clone());
-        let existing_margin = state.teeth.get(&tooth).and_then(|t| t.margin.clone());
-
-        let margin = match (existing_margin, saved_points) {
-            (Some(m), _) => m,
-            (None, Some(pts)) => {
-                let scan = state.scans.get_mut(&role).ok_or_else(|| {
-                    format!("no {} scan loaded for tooth {tooth}", scan_role_name(role))
-                })?;
-                let tracer = scan.tracer()?;
-                let m = tracer.follow(&pts).map_err(|e| e.to_string())?;
-                state.teeth.entry(tooth).or_default().margin = Some(m.clone());
-                m
-            }
-            (None, None) => {
-                return Err(format!(
-                    "tooth {tooth} has no margin yet; call detect_margin or set_margin_points first"
-                ));
-            }
-        };
+        let margin = ensure_margin(state, tooth, role)?;
 
         let explicit_axis = match args.insertion_axis {
             Some(a) => Some(
@@ -556,28 +576,7 @@ impl Engine {
                 format!("no {} scan loaded for tooth {tooth}", scan_role_name(role))
             })?;
             let curve = margin.points.clone();
-            let seed = match args.prep_seed_mm {
-                Some(s) => {
-                    let v = DVec3::from_array(s);
-                    if !v.is_finite() {
-                        return Err("prep_seed_mm must be finite".into());
-                    }
-                    v
-                }
-                None => region_seed(&curve, initial_axis, &scan.bvh, &scan.mesh)
-                    .or_else(|| region_seed(&curve, -initial_axis, &scan.bvh, &scan.mesh))
-                    .ok_or_else(|| {
-                        "could not raycast a preparation seed inside the margin; pass prep_seed_mm"
-                            .to_string()
-                    })?,
-            };
-            let tracer = scan.tracer()?;
-            let region = tracer.region(&margin, seed);
-            if region.is_empty() {
-                return Err(format!(
-                    "could not find preparation triangles inside margin for tooth {tooth}"
-                ));
-            }
+            let region = prep_region(scan, tooth, &margin, initial_axis, args.prep_seed_mm)?;
             let axis = if let Some(a) = explicit_axis {
                 a
             } else if let Some(stored) = state
@@ -745,46 +744,236 @@ impl Engine {
         Ok(output)
     }
 
-    pub fn design_bridge(&self, args: DesignBridgeArgs) -> Result<DesignBridgeOutput, String> {
+    /// Designs one connected bridge end to end, as the app's bridge workflow does: a common
+    /// insertion axis across the crown abutments, each abutment crown, each pontic placed in its
+    /// gap with its base shaped against the gingiva, and the connector cross-section check.
+    pub fn design_bridge(&mut self, args: DesignBridgeArgs) -> Result<DesignBridgeOutput, String> {
         let state = self.require_case()?;
-        let teeth: Vec<u8> = if args.teeth.is_empty() {
-            state
-                .case
-                .bridges()
-                .into_iter()
-                .find(|g| g.len() > 1)
-                .map(|g| g.into_iter().map(|t| t.code()).collect())
-                .unwrap_or_default()
-        } else {
-            for &t in &args.teeth {
-                parse_fdi(t)?;
+        let group = resolve_bridge(&state.case, &args.teeth)?;
+        let mut abutments = Vec::new();
+        let mut pontics = Vec::new();
+        for &tooth in &group {
+            let kind = ensure_unit_exists(&state.case, tooth)?.kind;
+            match kind {
+                RestorationKind::Crown => abutments.push(tooth),
+                RestorationKind::Pontic => pontics.push(tooth),
+                other => {
+                    return Err(format!(
+                        "design_bridge designs crown abutments and pontics; tooth {tooth} is a {} \
+                         (design it separately or change the unit to crown)",
+                        other.label().to_ascii_lowercase()
+                    ));
+                }
             }
-            args.teeth
+        }
+        if abutments.is_empty() {
+            return Err(format!(
+                "bridge {} has no crown abutment to carry its pontics",
+                teeth_label(&group)
+            ));
+        }
+        let explicit_axis = match args.insertion_axis {
+            Some(a) => Some(
+                DVec3::from_array(a)
+                    .try_normalize()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| "insertion_axis must be finite and non-zero".to_string())?,
+            ),
+            None => None,
+        };
+        let use_common = args.common_axis.unwrap_or(true);
+        if !use_common && explicit_axis.is_some() {
+            return Err("insertion_axis sets the common axis; it needs common_axis true".into());
+        }
+
+        let common_axis = if use_common {
+            Some(self.common_bridge_axis(&abutments, explicit_axis)?)
+        } else {
+            None
         };
 
-        let connectors: Vec<[u8; 2]> = state
+        let mut units = Vec::new();
+        for &tooth in &abutments {
+            let crown = self.design_crown(DesignCrownArgs {
+                tooth: tooth.code(),
+                insertion_axis: common_axis.as_ref().map(|c| c.axis),
+                prep_seed_mm: None,
+                adapt_contacts: args.adapt_contacts,
+                grid_step_mm: args.grid_step_mm,
+            })?;
+            if common_axis.is_some() {
+                // The searched common axis follows the margins (recomputed when one changes);
+                // only an axis the caller gave is kept fixed.
+                let state = self.require_case_mut()?;
+                state.teeth.entry(tooth).or_default().explicit_axis = explicit_axis.is_some();
+            }
+            units.push(BridgeUnitOutput {
+                tooth: crown.tooth,
+                kind: "crown".into(),
+                template_source: crown.template_source,
+                insertion_axis: Some(crown.insertion_axis),
+                vertices: crown.vertices,
+                triangles: crown.triangles,
+                closed: crown.closed,
+                size_mm: crown.size_mm,
+                volume_mm3: crown.volume_mm3,
+                min_thickness_mm: Some(crown.min_thickness_mm),
+                pontic_base: None,
+                notes: crown.notes,
+            });
+        }
+
+        let state = self.require_case_mut()?;
+        // Pontics are rebuilt in arch order, so a pontic next to another one never anchors on
+        // the neighbour's mesh from an earlier call.
+        for tooth in &pontics {
+            if let Some(d) = state.teeth.get_mut(tooth) {
+                d.crown = None;
+            }
+        }
+        for &tooth in &pontics {
+            units.push(design_pontic(state, tooth)?);
+        }
+        if !pontics.is_empty() {
+            advance_past_step(&mut state.session, StepId::PonticBase);
+        }
+
+        let min_area = state.case.material.min_connector_area;
+        let mut group_connectors: Vec<Connector> = state
             .case
             .connectors
             .iter()
-            .map(|c| [c.a.code(), c.b.code()])
+            .copied()
+            .filter(|c| group.contains(&c.a) && group.contains(&c.b))
             .collect();
-        let issues: Vec<String> = state
-            .case
-            .validate()
-            .into_iter()
-            .map(|i| i.to_string())
-            .collect();
+        group_connectors.sort_by_key(|c| (c.a.arch_index().min(c.b.arch_index()), c.a.code()));
+        let mut connector_checks = Vec::new();
+        for c in &group_connectors {
+            let mesh = |t: Fdi| {
+                state
+                    .teeth
+                    .get(&t)
+                    .and_then(|d| d.crown.as_ref())
+                    .map(|c| &c.mesh)
+                    .ok_or_else(|| format!("unit {t} was not designed"))
+            };
+            let (a, b) = (mesh(c.a)?, mesh(c.b)?);
+            connector_checks.push(match check_units_connector_area(a, b, min_area) {
+                Ok(check) => ConnectorCheckOutput {
+                    teeth: [c.a.code(), c.b.code()],
+                    area_mm2: Some(check.area_mm2),
+                    min_area_mm2: min_area,
+                    status: connector_status_name(check.status).into(),
+                    note: match check.status {
+                        ConnectorStatus::Ok => None,
+                        ConnectorStatus::Marginal => Some(
+                            "within 10 % of the material minimum; consider a larger connector"
+                                .into(),
+                        ),
+                        ConnectorStatus::BelowMinimum => Some(format!(
+                            "below the {} minimum of {min_area} mm2; the units do not join \
+                             with enough cross-section",
+                            state.case.material.name
+                        )),
+                    },
+                },
+                Err(e) => ConnectorCheckOutput {
+                    teeth: [c.a.code(), c.b.code()],
+                    area_mm2: None,
+                    min_area_mm2: min_area,
+                    status: "error".into(),
+                    note: Some(format!("could not measure connector: {e}")),
+                },
+            });
+        }
+        advance_past_step(&mut state.session, StepId::Connectors);
 
+        let status = if connector_checks.iter().any(|c| c.status == "error") {
+            "connector_error"
+        } else if connector_checks.iter().any(|c| c.status == "below_minimum") {
+            "connector_below_minimum"
+        } else {
+            "designed"
+        };
+        let message = format!(
+            "Designed bridge {}: {} abutment crown(s){}, {} pontic(s) and {} connector check(s). \
+             Export each unit with export_stl (target crown); a single merged bridge STL is not \
+             available over MCP yet.",
+            teeth_label(&group),
+            abutments.len(),
+            if common_axis.is_some() {
+                " on one common insertion axis"
+            } else {
+                ""
+            },
+            pontics.len(),
+            connector_checks.len()
+        );
         Ok(DesignBridgeOutput {
-            status: "not_implemented_phase4".into(),
-            message: "Bridge geometry (common insertion axis, pontic base, connectors and \
-                      watertight bridge merge) is scheduled for Phase 4 in docs/plan.md. \
-                      Single-crown abutments can already be designed with design_crown."
-                .into(),
-            teeth,
-            connectors,
-            min_connector_area_mm2: state.case.material.min_connector_area,
-            validation_issues: issues,
+            status: status.into(),
+            message,
+            teeth: group.iter().map(|t| t.code()).collect(),
+            connectors: group_connectors
+                .iter()
+                .map(|c| [c.a.code(), c.b.code()])
+                .collect(),
+            min_connector_area_mm2: min_area,
+            common_axis,
+            units,
+            connector_checks,
+            validation_issues: state
+                .case
+                .validate()
+                .into_iter()
+                .map(|i| i.to_string())
+                .collect(),
+        })
+    }
+
+    /// The bridge's shared insertion axis over every crown abutment: searched like the app's
+    /// common axis, or `fixed` with its metrics evaluated.
+    fn common_bridge_axis(
+        &mut self,
+        abutments: &[Fdi],
+        fixed: Option<DVec3>,
+    ) -> Result<CommonAxisOutput, String> {
+        let state = self.require_case_mut()?;
+        let role = arch_role(abutments[0]);
+        let mut preps = Vec::with_capacity(abutments.len());
+        for &tooth in abutments {
+            let margin = ensure_margin(state, tooth, role)?;
+            let initial = estimate_occlusal_axis(state, role, tooth)?;
+            let scan = state.scans.get_mut(&role).ok_or_else(|| {
+                format!("no {} scan loaded for tooth {tooth}", scan_role_name(role))
+            })?;
+            let region = prep_region(scan, tooth, &margin, initial, None)?;
+            preps.push((margin, region));
+        }
+        let scan = state
+            .scans
+            .get(&role)
+            .ok_or_else(|| format!("no {} scan loaded", scan_role_name(role)))?;
+        let refs: Vec<AbutmentRef<'_>> = preps
+            .iter()
+            .map(|(margin, region)| AbutmentRef {
+                region,
+                margin: Some(margin.points.as_slice()),
+            })
+            .collect();
+        let result = match fixed {
+            Some(axis) => best_common_insertion_axis(&scan.mesh, &refs, Some(axis), 0.0),
+            None => best_common_insertion_axis(&scan.mesh, &refs, None, 30.0),
+        }
+        .map_err(|e| format!("common insertion axis failed: {e}"))?;
+        advance_past_step(&mut state.session, StepId::InsertionAxis);
+        Ok(CommonAxisOutput {
+            axis: result.axis.to_array(),
+            fixed: fixed.is_some(),
+            total_undercut_area_mm2: result.total_undercut_area,
+            min_draft_deg: result.min_draft_deg,
+            max_margin_overhang_mm: result.max_margin_overhang_mm,
+            tilt_deg: result.tilt_deg,
+            abutments: abutments.iter().map(|t| t.code()).collect(),
         })
     }
 
@@ -1224,6 +1413,82 @@ fn antagonist_role(tooth: Fdi) -> ScanRole {
     }
 }
 
+/// Why [`Case::set_connected`] refused to connect `a` and `b`.
+fn connector_refusal(case: &Case, a: Fdi, b: Fdi) -> String {
+    if !a.is_adjacent(b) {
+        return format!(
+            "cannot connect {a} and {b}: a connector joins two adjacent teeth of the same arch"
+        );
+    }
+    for t in [a, b] {
+        match case.unit(t) {
+            None => {
+                return format!(
+                    "cannot connect {a} and {b}: tooth {t} has no unit; add it to 'units' \
+                     (crown, coping or pontic) first"
+                );
+            }
+            Some(u) if !u.kind.can_connect() => {
+                return format!(
+                    "cannot connect {a} and {b}: tooth {t} is a{} {}; only crown, coping and \
+                     pontic units can be connected",
+                    if u.kind == RestorationKind::Inlay || u.kind == RestorationKind::Onlay {
+                        "n"
+                    } else {
+                        ""
+                    },
+                    u.kind.label().to_ascii_lowercase()
+                );
+            }
+            Some(_) => {}
+        }
+    }
+    format!("cannot connect {a} and {b}")
+}
+
+fn ensure_pontic(case: &Case, tooth: Fdi, param: &str) -> Result<(), String> {
+    match case.unit(tooth) {
+        Some(u) if u.kind == RestorationKind::Pontic => Ok(()),
+        Some(u) => Err(format!(
+            "'{param}' applies to pontic units; tooth {tooth} is a {}",
+            u.kind.label().to_ascii_lowercase()
+        )),
+        None => Err(format!("tooth {tooth} is not in the case chart")),
+    }
+}
+
+fn parse_pontic_base(text: &str) -> Result<PonticBaseKind, String> {
+    match text
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-'], "_")
+        .as_str()
+    {
+        "ovate" => Ok(PonticBaseKind::Ovate),
+        "modified_ridge_lap" | "ridge_lap" => Ok(PonticBaseKind::ModifiedRidgeLap),
+        "sanitary" => Ok(PonticBaseKind::Sanitary),
+        other => Err(format!(
+            "unknown pontic base '{other}' (expected ovate, modified_ridge_lap, or sanitary)"
+        )),
+    }
+}
+
+fn pontic_base_name(kind: PonticBaseKind) -> &'static str {
+    match kind {
+        PonticBaseKind::Ovate => "ovate",
+        PonticBaseKind::ModifiedRidgeLap => "modified_ridge_lap",
+        PonticBaseKind::Sanitary => "sanitary",
+    }
+}
+
+fn pontic_base_type(kind: PonticBaseKind) -> PonticBaseType {
+    match kind {
+        PonticBaseKind::Ovate => PonticBaseType::Ovate,
+        PonticBaseKind::ModifiedRidgeLap => PonticBaseType::ModifiedRidgeLap,
+        PonticBaseKind::Sanitary => PonticBaseType::Sanitary,
+    }
+}
+
 fn ensure_unit_exists(case: &Case, tooth: Fdi) -> Result<&Unit, String> {
     case.unit(tooth)
         .ok_or_else(|| format!("tooth {tooth} is not configured in the open case"))
@@ -1252,16 +1517,9 @@ fn resolve_crown_params(material: &Material, overrides: &ThicknessOverrides) -> 
         .min_wall
         .unwrap_or(material.min_wall_thickness)
         .max(material.min_wall_thickness);
-    let mut params = BuildParams::new(min_occlusal, min_wall);
-    // The cervical ledge may not exceed either full thickness. A case file can carry a
-    // material thinner than the default ledge or the 0.04 mm floor, so cap the ledge at the
-    // thinner minimum instead of failing the build (or panicking in `clamp`).
-    let cap = min_wall.min(min_occlusal);
-    let ledge = overrides
-        .margin_thickness
-        .map_or(params.margin_thickness, |t| t.max(0.04));
-    params.margin_thickness = ledge.min(cap);
-    params
+    // A case file can carry a material thinner than the default ledge or the 0.04 mm floor:
+    // the shared helper caps the ledge at the thinner minimum instead of failing the build.
+    BuildParams::with_capped_ledge(min_occlusal, min_wall, overrides.margin_thickness).0
 }
 
 /// `value` limited to `[lo, hi]`; when `hi < lo` (a material minimum above a fixed cap) the
@@ -1313,6 +1571,67 @@ fn estimate_occlusal_axis(
         return Ok(occ);
     }
     Ok(DVec3::Z)
+}
+
+/// The traced margin of `tooth`, rebuilt from the case's saved points when only those exist.
+fn ensure_margin(state: &mut OpenCaseState, tooth: Fdi, role: ScanRole) -> Result<Margin, String> {
+    if let Some(m) = state.teeth.get(&tooth).and_then(|t| t.margin.clone()) {
+        return Ok(m);
+    }
+    let Some(pts) = state
+        .case
+        .design
+        .teeth
+        .get(&tooth)
+        .and_then(|t| t.margin.clone())
+    else {
+        return Err(format!(
+            "tooth {tooth} has no margin yet; call detect_margin or set_margin_points first"
+        ));
+    };
+    let scan = state
+        .scans
+        .get_mut(&role)
+        .ok_or_else(|| format!("no {} scan loaded for tooth {tooth}", scan_role_name(role)))?;
+    let tracer = scan.tracer()?;
+    let m = tracer.follow(&pts).map_err(|e| e.to_string())?;
+    state.teeth.entry(tooth).or_default().margin = Some(m.clone());
+    Ok(m)
+}
+
+/// Preparation triangles inside `margin`, flood-filled from `prep_seed` or from a seed raycast
+/// along `initial_axis` (either way) through the margin centroid.
+fn prep_region(
+    scan: &mut LoadedScan,
+    tooth: Fdi,
+    margin: &Margin,
+    initial_axis: DVec3,
+    prep_seed: Option<[f64; 3]>,
+) -> Result<Vec<u32>, String> {
+    let curve = &margin.points;
+    let seed = match prep_seed {
+        Some(s) => {
+            let v = DVec3::from_array(s);
+            if !v.is_finite() {
+                return Err("prep_seed_mm must be finite".into());
+            }
+            v
+        }
+        None => region_seed(curve, initial_axis, &scan.bvh, &scan.mesh)
+            .or_else(|| region_seed(curve, -initial_axis, &scan.bvh, &scan.mesh))
+            .ok_or_else(|| {
+                "could not raycast a preparation seed inside the margin; pass prep_seed_mm"
+                    .to_string()
+            })?,
+    };
+    let tracer = scan.tracer()?;
+    let region = tracer.region(margin, seed);
+    if region.is_empty() {
+        return Err(format!(
+            "could not find preparation triangles inside margin for tooth {tooth}"
+        ));
+    }
+    Ok(region)
 }
 
 fn region_seed(
@@ -1508,6 +1827,214 @@ fn build_tooth_crown(
     Ok((built, "parametric"))
 }
 
+/// The connected bridge named by `teeth` (any order), or the case's first multi-unit bridge.
+fn resolve_bridge(case: &Case, teeth: &[u8]) -> Result<Vec<Fdi>, String> {
+    let bridges: Vec<Vec<Fdi>> = case.bridges().into_iter().filter(|g| g.len() > 1).collect();
+    if teeth.is_empty() {
+        return bridges.into_iter().next().ok_or_else(|| {
+            "the case has no bridge; connect adjacent crown and pontic units with \
+             open_case 'connectors'"
+                .to_string()
+        });
+    }
+    let mut wanted = Vec::with_capacity(teeth.len());
+    for &code in teeth {
+        let tooth = parse_fdi(code)?;
+        ensure_unit_exists(case, tooth)?;
+        if !wanted.contains(&tooth) {
+            wanted.push(tooth);
+        }
+    }
+    bridges
+        .into_iter()
+        .find(|g| g.len() == wanted.len() && wanted.iter().all(|t| g.contains(t)))
+        .ok_or_else(|| {
+            let known: Vec<String> = case
+                .bridges()
+                .into_iter()
+                .filter(|g| g.len() > 1)
+                .map(|g| teeth_label(&g))
+                .collect();
+            format!(
+                "teeth {} are not one connected bridge (case bridges: {})",
+                teeth_label(&wanted),
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            )
+        })
+}
+
+fn teeth_label(teeth: &[Fdi]) -> String {
+    let codes: Vec<String> = teeth.iter().map(|t| t.code().to_string()).collect();
+    format!("[{}]", codes.join(", "))
+}
+
+fn connector_status_name(status: ConnectorStatus) -> &'static str {
+    match status {
+        ConnectorStatus::Ok => "ok",
+        ConnectorStatus::Marginal => "marginal",
+        ConnectorStatus::BelowMinimum => "below_minimum",
+    }
+}
+
+/// `(tooth, centre)` of the units connected to `tooth` that already have a designed mesh or a
+/// margin, ordered along the arch (the app's `neighbour_anchors`).
+fn bridge_neighbours(state: &OpenCaseState, tooth: Fdi) -> Vec<(Fdi, DVec3)> {
+    let mut neighbours: Vec<Fdi> = state
+        .case
+        .connectors
+        .iter()
+        .filter_map(|c| {
+            if c.a == tooth {
+                Some(c.b)
+            } else if c.b == tooth {
+                Some(c.a)
+            } else {
+                None
+            }
+        })
+        .collect();
+    neighbours.sort_by_key(|t| t.arch_index());
+    neighbours
+        .into_iter()
+        .filter_map(|n| {
+            let designed = state.teeth.get(&n);
+            if let Some(b) = designed
+                .and_then(|d| d.crown.as_ref())
+                .and_then(|c| c.mesh.bounds())
+            {
+                return Some((n, b.center()));
+            }
+            let points = designed
+                .and_then(|d| d.margin.as_ref())
+                .map(|m| m.points.clone())
+                .or_else(|| state.case.design.teeth.get(&n)?.margin.clone())?;
+            (!points.is_empty()).then(|| {
+                (
+                    n,
+                    points.iter().copied().sum::<DVec3>() / points.len() as f64,
+                )
+            })
+        })
+        .collect()
+}
+
+/// Builds the pontic of `tooth`: a template placed in its gap, its base shaped against the
+/// gingiva under it with the tooth's pontic base design, stored as the unit's mesh.
+fn design_pontic(state: &mut OpenCaseState, tooth: Fdi) -> Result<BridgeUnitOutput, String> {
+    let role = arch_role(tooth);
+    let occlusal = estimate_occlusal_axis(state, role, tooth)?;
+    let forward = state
+        .case
+        .design
+        .jaw_frame
+        .map(|jf| DVec3::from_array(jf.forward));
+    let neighbours = bridge_neighbours(state, tooth);
+    let tooth_design = state.case.design.teeth.get(&tooth);
+    let anatomy = tooth_design.map(|t| t.anatomy).unwrap_or_default();
+    let base = tooth_design.map(|t| t.pontic_base).unwrap_or_default();
+    let shape = ShapeParams {
+        mesiodistal: anatomy.mesiodistal,
+        buccolingual: anatomy.buccolingual,
+        height: anatomy.height,
+        wear: anatomy.wear,
+        cusp_height: anatomy.cusp_height,
+    };
+    let mut notes = Vec::new();
+    let mut source = "parametric";
+    let mut template = None;
+    if let Some(lib) = state.library.as_ref() {
+        match lib.crown_with_repair(tooth, &shape) {
+            Ok(Some((t, repair))) => {
+                notes.extend(repair.note());
+                template = Some(t);
+                source = "library";
+            }
+            Ok(None) => notes.push(format!(
+                "Tooth {tooth} not present in user library; used parametric library."
+            )),
+            Err(e) => notes.push(format!(
+                "Could not load user library tooth {tooth} ({e}); used parametric library."
+            )),
+        }
+    }
+    let template = template.unwrap_or_else(|| crown(tooth, &shape));
+    let jaw = state
+        .scans
+        .get(&role)
+        .ok_or_else(|| format!("no {} scan loaded for pontic {tooth}", scan_role_name(role)))?;
+    let w = occlusal.try_normalize().unwrap_or(DVec3::Z);
+    let neighbours: Vec<(u8, DVec3)> = neighbours
+        .iter()
+        .map(|&(t, p)| (t.arch_index(), p))
+        .collect();
+    let gap = PonticGap {
+        arch_index: tooth.arch_index(),
+        lower_arch: tooth.arch() == Arch::Lower,
+        neighbours: &neighbours,
+        frame_x_hint: forward.and_then(|f| template_x_hint(tooth, w, f)),
+    };
+    let (placed, facial) = place_pontic_template(&template.mesh, &jaw.mesh, occlusal, &gap, |p| {
+        adjust_placement(p, tooth, &anatomy)
+    });
+    let patch = crop_gingiva_patch(&jaw.mesh, &placed, occlusal, GINGIVA_LATERAL_PAD_MM)
+        .ok_or_else(|| {
+            format!(
+                "no gingiva surface found under the pontic gap at tooth {tooth} in the {} scan",
+                scan_role_name(role)
+            )
+        })?;
+    let params = PonticBaseParams {
+        base_type: pontic_base_type(base.kind),
+        clearance: base.clearance,
+        occlusal,
+        facial: Some(facial),
+        ..PonticBaseParams::default()
+    };
+    let built = pontic_base(&patch, &placed, &params)
+        .map_err(|e| format!("pontic base for tooth {tooth} failed: {e}"))?;
+    let mesh = built.mesh;
+    let closed = mesh.is_closed();
+    let output = BridgeUnitOutput {
+        tooth: tooth.code(),
+        kind: "pontic".into(),
+        template_source: source.into(),
+        insertion_axis: None,
+        vertices: mesh.vertex_count(),
+        triangles: mesh.triangle_count(),
+        closed,
+        size_mm: mesh.bounds().map(|b| b.size().to_array()),
+        volume_mm3: closed.then(|| mesh.signed_volume()),
+        min_thickness_mm: None,
+        pontic_base: Some(PonticBaseOutput {
+            kind: pontic_base_name(base.kind).into(),
+            clearance_mm: base.clearance,
+            target_clearance_mm: built.report.target_clearance,
+            min_distance_mm: built.report.min_distance,
+            mean_contact_distance_mm: built.report.mean_contact_distance,
+            max_shortfall_mm: built.report.max_shortfall,
+            clamped_vertices: built.report.clamped_vertices,
+        }),
+        notes,
+    };
+    let entry = state.teeth.entry(tooth).or_default();
+    entry.inner_surface = None;
+    entry.adapt_report = None;
+    entry.crown = Some(Crown {
+        mesh,
+        margin_vertices: Vec::new(),
+        report: CrownReport {
+            min_thickness: 0.0,
+            thickened_area: 0.0,
+            max_thickening: 0.0,
+        },
+    });
+    Ok(output)
+}
+
 fn margin_output(tooth: Fdi, mode: &str, margin: &Margin, axis: Option<DVec3>) -> MarginOutput {
     let n = margin.points.len();
     let perimeter_mm = if n >= 2 {
@@ -1655,6 +2182,7 @@ fn build_case_info(state: &OpenCaseState) -> CaseInfoOutput {
             .map(|i| i.to_string())
             .collect(),
         workflow_progress: [done, total],
+        repairs: Vec::new(),
     }
 }
 
