@@ -3,10 +3,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use dentcraft_case::Fdi;
 use dentcraft_mesh::Aabb;
 use dentcraft_render::{
     Camera, DrawItem, MeshData, MeshId, MeshRenderer, Overlay, RenderOptions, ViewPreset,
 };
+use dentcraft_workflow::StepId;
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, PointerButton, Pos2, Rect, Sense, Stroke, Ui,
     vec2,
@@ -162,6 +164,60 @@ pub struct Scene<'a> {
     pub lines: Vec<Overlay>,
 }
 
+/// Tracks automatic per-step camera framing without fighting the user or `--view`.
+#[derive(Default)]
+struct StepCamera {
+    /// Active `(step, tooth)` entry the camera is currently associated with.
+    entry: Option<(StepId, Option<Fdi>)>,
+    /// Fires once per `(tooth step, tooth)` entry once the tooth has bounds.
+    trigger: crate::tooth_view::FrameTrigger,
+    /// The user moved the camera during the active entry.
+    user_overridden: bool,
+    /// `--view` was given on the command line: automatic step framing yields to it.
+    cli_view: bool,
+}
+
+impl StepCamera {
+    fn set_cli_view(&mut self, on: bool) {
+        self.cli_view = on;
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn tooth_entry(&self) -> Option<(StepId, Fdi)> {
+        let (step, tooth) = self.entry?;
+        crate::tooth_view::is_tooth_step(step).then_some((step, tooth?))
+    }
+
+    fn sync_entry(&mut self, step: Option<StepId>, tooth: Option<Fdi>) {
+        let next = step.map(|s| (s, tooth));
+        if next != self.entry {
+            self.entry = next;
+            self.user_overridden = false;
+            let entry = self.tooth_entry();
+            self.trigger.due(entry, false);
+        }
+    }
+
+    fn mark_user_moved(&mut self) {
+        self.user_overridden = true;
+    }
+
+    fn can_auto_frame(&self) -> bool {
+        !self.cli_view && !self.user_overridden
+    }
+
+    fn take_pending_frame(&mut self, has_bounds: bool) -> bool {
+        if !self.can_auto_frame() {
+            return false;
+        }
+        let entry = self.tooth_entry();
+        self.trigger.due(entry, has_bounds)
+    }
+}
+
 pub struct Viewport {
     pub camera: Camera,
     /// Preset the camera was last sent to; cleared once the user orbits.
@@ -176,6 +232,7 @@ pub struct Viewport {
     hit: Option<SurfaceHit>,
     last_pointer: Option<Pos2>,
     last_ctrl: bool,
+    step_camera: StepCamera,
     gpu: bool,
 }
 
@@ -192,6 +249,7 @@ impl Viewport {
             hit: None,
             last_pointer: None,
             last_ctrl: false,
+            step_camera: StepCamera::default(),
             gpu,
         }
     }
@@ -204,6 +262,41 @@ impl Viewport {
         self.hit = None;
     }
 
+    /// Records whether `--view` was supplied on the command line (which wins over automatic step
+    /// framing).
+    pub fn set_cli_view(&mut self, on: bool) {
+        self.step_camera.set_cli_view(on);
+    }
+
+    /// Resets per-step camera framing state (e.g. when opening or starting a new case).
+    pub fn reset_step_camera(&mut self) {
+        self.step_camera.reset();
+    }
+
+    /// Updates the active `(step, tooth)` entry. Entering a new entry clears any per-step user
+    /// camera override and schedules tooth framing unless `--view` is active.
+    pub fn sync_step_entry(&mut self, step: Option<StepId>, tooth: Option<Fdi>) {
+        self.step_camera.sync_entry(step, tooth);
+    }
+
+    /// Whether automatic step framing is allowed to move the camera right now (neither `--view`
+    /// nor a user camera change in this step).
+    pub fn can_auto_frame(&self) -> bool {
+        self.step_camera.can_auto_frame()
+    }
+
+    /// Frames `bounds` once for the active `(step, tooth)` entry unless the user already moved
+    /// the camera in this step or `--view` was given on the command line. Returns `true` when the
+    /// camera was moved.
+    pub fn auto_frame_step(&mut self, bounds: Option<&Aabb>) -> bool {
+        if self.step_camera.take_pending_frame(bounds.is_some()) {
+            self.fit(bounds);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Smoothly turns to `preset`, framing `bounds`.
     pub fn go_to(&mut self, preset: ViewPreset, bounds: Option<&Aabb>) {
         if let Some(b) = bounds {
@@ -214,12 +307,24 @@ impl Viewport {
         self.last_pointer = None;
     }
 
+    /// Smoothly turns to `preset` at the user's request and keeps their camera for this step.
+    pub fn user_go_to(&mut self, preset: ViewPreset, bounds: Option<&Aabb>) {
+        self.step_camera.mark_user_moved();
+        self.go_to(preset, bounds);
+    }
+
     /// Smoothly frames `bounds` from the current direction.
     pub fn fit(&mut self, bounds: Option<&Aabb>) {
         if let Some(b) = bounds {
             self.camera.animate_fit(b, TRANSITION);
             self.last_pointer = None;
         }
+    }
+
+    /// Smoothly frames `bounds` at the user's request and keeps their camera for this step.
+    pub fn user_fit(&mut self, bounds: Option<&Aabb>) {
+        self.step_camera.mark_user_moved();
+        self.fit(bounds);
     }
 
     /// Draws the scene into `rect` and handles mouse interaction, passing tool events to `tools`.
@@ -311,6 +416,9 @@ impl Viewport {
         if response.double_clicked() {
             self.fit(bounds);
             moved = true;
+        }
+        if moved {
+            self.step_camera.mark_user_moved();
         }
         out.interacted = moved;
 
@@ -831,5 +939,137 @@ mod selection_tests {
         assert_eq!(ctrl_drags.get(), 1);
         assert!(!interacted, "Ctrl+drag on handle must not orbit the view");
         assert_eq!(selections, 0);
+    }
+
+    fn tooth_box(center: DVec3) -> Aabb {
+        Aabb {
+            min: center - DVec3::splat(5.0),
+            max: center + DVec3::splat(5.0),
+        }
+    }
+
+    #[test]
+    fn auto_frame_frames_once_per_entry_and_respects_user_camera_override() {
+        let mut view = Viewport::new(false, ViewPreset::Occlusal);
+        let t33 = Fdi::new(33).unwrap();
+        let t34 = Fdi::new(34).unwrap();
+        let box33 = tooth_box(DVec3::new(12.0, -4.0, 2.0));
+        let box34 = tooth_box(DVec3::new(22.0, -4.0, 2.0));
+
+        // Entering Margin without bounds yet waits, then frames once bounds appear.
+        view.sync_step_entry(Some(StepId::Margin), Some(t33));
+        assert!(view.can_auto_frame());
+        assert!(!view.auto_frame_step(None));
+        assert!(view.auto_frame_step(Some(&box33)));
+        assert!(!view.auto_frame_step(Some(&box33)), "only once per entry");
+
+        // User camera change disables automatic framing for the rest of this step entry.
+        view.user_go_to(ViewPreset::Facial, Some(&box33));
+        assert!(!view.can_auto_frame());
+        assert!(!view.auto_frame_step(Some(&box33)));
+
+        // Switching to another tooth resets the override and frames the new tooth.
+        view.sync_step_entry(Some(StepId::Margin), Some(t34));
+        assert!(view.can_auto_frame());
+        assert!(view.auto_frame_step(Some(&box34)));
+
+        // Moving the camera before bounds arrive prevents late bounds from fighting the user.
+        view.sync_step_entry(Some(StepId::Anatomy), Some(t34));
+        assert!(!view.auto_frame_step(None));
+        view.user_fit(Some(&box33));
+        assert!(!view.can_auto_frame());
+        assert!(!view.auto_frame_step(Some(&box34)));
+    }
+
+    #[test]
+    fn cli_view_wins_over_automatic_step_framing() {
+        let mut view = Viewport::new(false, ViewPreset::Facial);
+        view.set_cli_view(true);
+        let t33 = Fdi::new(33).unwrap();
+        let box33 = tooth_box(DVec3::new(15.0, 5.0, 0.0));
+
+        for step in [
+            StepId::Margin,
+            StepId::InsertionAxis,
+            StepId::InnerSurface,
+            StepId::Anatomy,
+            StepId::Occlusion,
+        ] {
+            view.sync_step_entry(Some(step), Some(t33));
+            assert!(!view.can_auto_frame(), "{step:?} yields to --view");
+            assert!(!view.auto_frame_step(Some(&box33)), "{step:?}");
+        }
+        assert!(!view.camera.is_animating());
+
+        // Resetting for a new case clears the command-line override.
+        view.reset_step_camera();
+        view.sync_step_entry(Some(StepId::Margin), Some(t33));
+        assert!(view.can_auto_frame());
+        assert!(view.auto_frame_step(Some(&box33)));
+    }
+
+    #[test]
+    fn viewport_orbit_prevents_subsequent_auto_framing_in_same_step() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let start = rect.center();
+        let end = start + egui::vec2(30.0, 15.0);
+        let t33 = Fdi::new(33).unwrap();
+        let box33 = tooth_box(DVec3::new(10.0, 0.0, 0.0));
+
+        let mut tools = Tools::default();
+        let mut view = Viewport::new(false, ViewPreset::Occlusal);
+        view.sync_step_entry(Some(StepId::Margin), Some(t33));
+
+        let mut interacted = false;
+        for events in [
+            vec![egui::Event::PointerMoved(start)],
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerMoved(end)],
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let out = view.show(
+                        ui,
+                        rect,
+                        Scene {
+                            select_objects: false,
+                            objects: &[],
+                            bounds: None,
+                            options: RenderOptions::default(),
+                            parts: vec![],
+                            lines: vec![],
+                        },
+                        &mut tools,
+                    );
+                    interacted |= out.interacted;
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert!(interacted);
+        assert!(!view.can_auto_frame());
+        assert!(!view.auto_frame_step(Some(&box33)));
+
+        // Leaving to the next step allows framing again.
+        view.sync_step_entry(Some(StepId::InsertionAxis), Some(t33));
+        assert!(view.can_auto_frame());
+        assert!(view.auto_frame_step(Some(&box33)));
     }
 }

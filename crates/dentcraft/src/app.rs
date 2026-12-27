@@ -1,6 +1,6 @@
 //! The application shell: top bar, case setup screen, objects panel, workflow panel, viewport and status bar.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,7 +48,7 @@ use crate::step_parameters;
 use crate::theme::{self, Palette, RADIUS_LG, RADIUS_SM, SIZE_SMALL, ThemeKind};
 use crate::toolbar::{self, Command, ToolbarView, WorkspaceMenu};
 use crate::tools::{self, MEASURE, Measure, Tools};
-use crate::tooth_view::{self, FrameTrigger};
+use crate::tooth_view;
 use crate::viewport::Viewport;
 use crate::widgets::{Icon, icon_button, paint_icon, small_button, small_icon_button};
 use crate::workflow_panel::{self, StepAction, WorkflowView};
@@ -288,8 +288,8 @@ pub struct DentCraftApp {
     /// The Anatomy or Finish step was entered, or a first crown was built: frame the crown
     /// once it is there.
     frame_crown: bool,
-    /// Frames the tooth once per (step, tooth) entry, when its margin is there.
-    tooth_frame: FrameTrigger,
+    /// Manages per-step opposite-jaw visibility without fighting user or CLI overrides.
+    step_view: StepView,
     /// `--export DIR`, waiting for the startup chain to finish.
     pending_export: Option<PathBuf>,
     /// Step errors a screenshot run has already reported (see [`new_step_errors`]).
@@ -408,7 +408,7 @@ impl DentCraftApp {
             export: ExportStep::new(Some(cc.egui_ctx.clone())),
             pending_finish: None,
             frame_crown: false,
-            tooth_frame: FrameTrigger::default(),
+            step_view: StepView::default(),
             pending_export: start.export,
             reported_errors: HashSet::new(),
             step_failures: Vec::new(),
@@ -444,9 +444,11 @@ impl DentCraftApp {
             app.open_case(path);
         }
         app.import(start.files);
-        for role in start.hide {
+        for &role in &start.hide {
             objects::set_role_visible(&mut app.objects, role, false);
         }
+        app.step_view.set_cli_hidden(start.hide);
+        app.viewport.set_cli_view(start.view.is_some());
         if let Some(reason) = start.recovery_off.filter(|_| app.screenshot.is_none()) {
             app.toasts.push(Toast {
                 message: format!("Autosave is off: {reason}"),
@@ -640,10 +642,11 @@ impl DentCraftApp {
             .and_then(|c| c.mesh.bounds())
     }
 
-    /// Frames the current tooth from the current view direction; keeps the view without a margin.
+    /// Frames the current tooth at the user's request; keeps the view without a margin.
     fn fit_tooth(&mut self) {
         if let Some(b) = self.tooth_bounds() {
-            self.viewport.fit(Some(&b));
+            self.auto_fit = false;
+            self.viewport.user_fit(Some(&b));
         }
     }
 
@@ -656,7 +659,8 @@ impl DentCraftApp {
         if on_tooth && self.tooth_bounds().is_some() {
             self.fit_tooth();
         } else {
-            self.viewport.fit(self.bounds().as_ref());
+            self.auto_fit = false;
+            self.viewport.user_fit(self.bounds().as_ref());
         }
     }
 
@@ -1054,6 +1058,9 @@ impl DentCraftApp {
         ) {
             self.tools.deactivate();
         }
+        let step_id = self.session.current().map(|s| s.id);
+        self.step_view.sync(step_id, self.tooth, &mut self.objects);
+        self.viewport.sync_step_entry(step_id, self.tooth);
     }
 
     /// The occlusal direction at `tooth` (the frame's own without one), once the jaw is
@@ -1403,6 +1410,8 @@ impl DentCraftApp {
     fn reset(&mut self, case: Case) {
         self.selection = Selection::default();
         self.objects.clear();
+        self.step_view.reset();
+        self.viewport.reset_step_camera();
         self.viewport.clear_hover();
         self.tools.deactivate();
         self.hovered_row = None;
@@ -1894,7 +1903,8 @@ impl DentCraftApp {
             (preset, i.key_pressed(Key::F))
         });
         if let Some(preset) = preset {
-            self.viewport.go_to(preset, self.bounds().as_ref());
+            self.auto_fit = false;
+            self.viewport.user_go_to(preset, self.bounds().as_ref());
         }
         if fit {
             self.fit_key();
@@ -2053,7 +2063,10 @@ impl DentCraftApp {
             objects: &mut self.design_objects,
             parts: &parts,
         };
-        objects_panel::show(ui, rect, bottom, &mut self.objects, design);
+        let panel = objects_panel::show(ui, rect, bottom, &mut self.objects, design);
+        for id in panel.changed_scans {
+            self.step_view.record_user_scan_change(id);
+        }
     }
 
     /// Every designed part of every unit: its margin, inner surface and crown once there.
@@ -2134,7 +2147,8 @@ impl DentCraftApp {
                     objects::union_bounds(self.selection.items.iter().filter_map(|item| {
                         selection::bounds(*item, &self.objects, &self.parts, &self.design_objects)
                     }));
-                self.viewport.fit(bounds.as_ref());
+                self.auto_fit = false;
+                self.viewport.user_fit(bounds.as_ref());
             }
             Command::HideSelection => {
                 let owned = self.tool_parts();
@@ -2143,6 +2157,7 @@ impl DentCraftApp {
                         SelectedObject::Scan(id) => {
                             if let Some(object) = self.objects.iter_mut().find(|o| o.id.0 == id) {
                                 object.visible = false;
+                                self.step_view.record_user_scan_change(object.id);
                             }
                         }
                         SelectedObject::Part(kind, tooth) => {
@@ -2174,11 +2189,18 @@ impl DentCraftApp {
                 }
             }
             Command::Step(action) => self.apply_step_action(action),
-            Command::View(preset) => self.viewport.go_to(preset, self.bounds().as_ref()),
-            Command::Fit => self.viewport.fit(self.bounds().as_ref()),
+            Command::View(preset) => {
+                self.auto_fit = false;
+                self.viewport.user_go_to(preset, self.bounds().as_ref());
+            }
+            Command::Fit => {
+                self.auto_fit = false;
+                self.viewport.user_fit(self.bounds().as_ref());
+            }
             Command::FitTooth => self.fit_tooth(),
             Command::ShowRole(role, visible) => {
                 objects::set_role_visible(&mut self.objects, role, visible);
+                self.step_view.record_user_role_change(&self.objects, role);
             }
             Command::Orient => {
                 if self.tools.active_name() == Some(ORIENT) {
@@ -2915,6 +2937,7 @@ impl DentCraftApp {
         let mut hovered = None;
         for (index, obj) in self.objects.iter_mut().enumerate() {
             let is_hovered = self.hovered_row == Some(obj.id);
+            let before = (obj.visible, obj.opacity);
             let frame = egui::Frame::new()
                 .fill(if is_hovered { p.hover } else { p.panel_header })
                 .corner_radius(CornerRadius::same(10))
@@ -2924,6 +2947,9 @@ impl DentCraftApp {
                         remove = Some(index);
                     }
                 });
+            if (obj.visible, obj.opacity) != before {
+                self.step_view.record_user_scan_change(obj.id);
+            }
             if frame.response.contains_pointer() {
                 hovered = Some(obj.id);
             }
@@ -3160,6 +3186,9 @@ impl DentCraftApp {
 
     fn central(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
+        let current_step = self.session.current().map(|s| s.id);
+        self.step_view
+            .sync(current_step, self.tooth, &mut self.objects);
         let bounds = self.bounds();
         // The camera follows the jaw frame (undo, redo and case load included); a new frame
         // turns the current preset view to it.
@@ -3174,17 +3203,21 @@ impl DentCraftApp {
             }
         }
         let options = self.palette().render_options(self.theme);
-        let hidden_arch = hidden_arch_for_frame(
-            !self.expert_mode,
-            self.session.current().map(|s| s.id),
+        let camera_hidden_arch = hidden_arch_for_frame(
+            false,
+            current_step,
             self.tooth,
             self.design_objects.auto_hide,
             &self.viewport.camera,
         );
         for obj in &mut self.objects {
-            obj.auto_hidden =
-                hidden_arch.is_some() && design_objects::role_arch(obj.role) == hidden_arch;
+            obj.auto_hidden = camera_hidden_arch.is_some()
+                && design_objects::role_arch(obj.role) == camera_hidden_arch;
         }
+        let hidden_arch = self
+            .step_view
+            .hidden_arch(&self.objects)
+            .or(camera_hidden_arch);
         self.parts = self.design_parts();
         let owned = self.tool_parts();
         let tool_visible = self.tooth.and_then(|tooth| {
@@ -3445,20 +3478,19 @@ impl DentCraftApp {
                 ));
             }
         }
-        // Entering a per-tooth step, or changing tooth: frame the tooth once its margin is there.
-        let entry = self
-            .session
-            .current()
-            .filter(|s| tooth_view::is_tooth_step(s.id))
-            .zip(self.tooth)
-            .map(|(s, t)| (s.id, t));
-        let has_margin = self.tooth_bounds().is_some();
-        if self.tooth_frame.due(entry, has_margin) {
-            self.fit_tooth();
+        // Entering a per-tooth step, or changing tooth: frame the tooth once its margin is there,
+        // unless the user already moved the camera in this step or `--view` was set.
+        let step_id = self.session.current().map(|s| s.id);
+        self.step_view.sync(step_id, self.tooth, &mut self.objects);
+        self.viewport.sync_step_entry(step_id, self.tooth);
+        let tooth_bounds = self.tooth_bounds();
+        if step_id.is_some_and(tooth_view::is_tooth_step) {
+            self.viewport.auto_frame_step(tooth_bounds.as_ref());
         }
         // Entering the step on a tooth: widen the view to take in the axis and its handle.
         if self.axis.take_new_prep()
-            && let Some(mut b) = self.tooth_bounds().or_else(|| self.bounds())
+            && self.viewport.can_auto_frame()
+            && let Some(mut b) = tooth_bounds.or_else(|| self.bounds())
         {
             for h in self.tools.handles() {
                 b.min = b.min.min(h);
@@ -3472,38 +3504,42 @@ impl DentCraftApp {
             self.frame_crown = true;
         }
         if self.frame_crown {
-            let on_anatomy = self.session.current().is_some_and(|s| {
-                matches!(
-                    s.id,
-                    StepId::Anatomy | StepId::PonticBase | StepId::Occlusion
-                )
-            });
-            let crowns: Vec<Aabb> = self
-                .case
-                .units
-                .iter()
-                .filter(|u| !on_anatomy || Some(u.tooth) == self.tooth)
-                .filter_map(|u| {
-                    self.anatomy
-                        .crown(&self.case, u.tooth)
-                        .or_else(|| {
-                            let neighbours = self.pontic_neighbour_anchors(u.tooth);
-                            self.pontic
-                                .crown(&self.case, &self.objects, u.tooth, &neighbours)
-                        })?
-                        .mesh
-                        .bounds()
-                })
-                .collect();
-            if let Some(crowns) = objects::union_bounds(crowns)
-                && let Some(scene) = self.bounds()
-            {
+            if !self.viewport.can_auto_frame() {
                 self.frame_crown = false;
-                let both = self
-                    .tooth_bounds()
-                    .filter(|_| on_anatomy)
-                    .or_else(|| objects::union_bounds([scene, crowns]));
-                self.viewport.fit(both.as_ref());
+            } else {
+                let on_anatomy = self.session.current().is_some_and(|s| {
+                    matches!(
+                        s.id,
+                        StepId::Anatomy | StepId::PonticBase | StepId::Occlusion
+                    )
+                });
+                let crowns: Vec<Aabb> = self
+                    .case
+                    .units
+                    .iter()
+                    .filter(|u| !on_anatomy || Some(u.tooth) == self.tooth)
+                    .filter_map(|u| {
+                        self.anatomy
+                            .crown(&self.case, u.tooth)
+                            .or_else(|| {
+                                let neighbours = self.pontic_neighbour_anchors(u.tooth);
+                                self.pontic
+                                    .crown(&self.case, &self.objects, u.tooth, &neighbours)
+                            })?
+                            .mesh
+                            .bounds()
+                    })
+                    .collect();
+                if let Some(crowns) = objects::union_bounds(crowns)
+                    && let Some(scene) = self.bounds()
+                {
+                    self.frame_crown = false;
+                    let both = self
+                        .tooth_bounds()
+                        .filter(|_| on_anatomy)
+                        .or_else(|| objects::union_bounds([scene, crowns]));
+                    self.viewport.fit(both.as_ref());
+                }
             }
         }
         let p = self.palette();
@@ -3921,6 +3957,196 @@ fn next_untraced_margin_tooth(case: &Case, session: &Session) -> Option<Fdi> {
         .iter()
         .copied()
         .find(|t| case.design.teeth.get(t).is_none_or(|d| d.margin.is_none()))
+}
+
+/// How the automatic step view treats scans of the jaw opposite the working tooth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OppositeJawMode {
+    /// Leave the opposite jaw as the user left it.
+    Keep,
+    /// Hide the opposite jaw so it does not cover the working tooth.
+    Hide,
+    /// Show the opposite jaw faded so occlusal contacts can be inspected through it.
+    Fade,
+}
+
+/// Opacity applied to visible opposite-jaw scans while in the Contacts step.
+const CONTACTS_OPPOSITE_OPACITY: f32 = 0.30;
+
+fn opposite_jaw_mode(step: StepId) -> OppositeJawMode {
+    match step {
+        StepId::Margin
+        | StepId::InsertionAxis
+        | StepId::InnerSurface
+        | StepId::Anatomy
+        | StepId::PonticBase => OppositeJawMode::Hide,
+        StepId::Occlusion => OppositeJawMode::Fade,
+        StepId::Scans
+        | StepId::Orient
+        | StepId::Sculpt
+        | StepId::Connectors
+        | StepId::Thickness
+        | StepId::Finish => OppositeJawMode::Keep,
+    }
+}
+
+fn opposite_arch(arch: dentcraft_case::Arch) -> dentcraft_case::Arch {
+    match arch {
+        dentcraft_case::Arch::Upper => dentcraft_case::Arch::Lower,
+        dentcraft_case::Arch::Lower => dentcraft_case::Arch::Upper,
+    }
+}
+
+/// Snapshot of a scan's visibility and opacity before a step's automatic view adjusted it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScanLook {
+    visible: bool,
+    opacity: f32,
+}
+
+/// Which step and opposite arch currently have an automatic visibility adjustment active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveStepView {
+    step: StepId,
+    opposite_arch: dentcraft_case::Arch,
+    mode: OppositeJawMode,
+}
+
+/// Manages per-step opposite-jaw visibility without fighting user choices, saved visibility or
+/// `--hide` on the command line.
+#[derive(Default)]
+struct StepView {
+    active: Option<ActiveStepView>,
+    /// Pre-step look of opposite-jaw scans adjusted by the active step, restored on leave.
+    saved: HashMap<MeshId, ScanLook>,
+    /// Scans whose visibility or opacity the user changed during the active step.
+    user_overridden: HashSet<MeshId>,
+    /// Scan roles hidden via `--hide` on the command line: automatic view never overrides them.
+    cli_hidden: HashSet<ScanRole>,
+}
+
+impl StepView {
+    fn set_cli_hidden(&mut self, roles: impl IntoIterator<Item = ScanRole>) {
+        self.cli_hidden = roles.into_iter().collect();
+    }
+
+    fn reset(&mut self) {
+        self.active = None;
+        self.saved.clear();
+        self.user_overridden.clear();
+        self.cli_hidden.clear();
+    }
+
+    fn restore(&mut self, objects: &mut [SceneObject]) {
+        for obj in objects.iter_mut() {
+            if let Some(look) = self.saved.remove(&obj.id) {
+                obj.visible = look.visible;
+                obj.opacity = look.opacity;
+            }
+        }
+        self.saved.clear();
+        self.user_overridden.clear();
+    }
+
+    fn apply_to_scan(mode: OppositeJawMode, look: ScanLook, obj: &mut SceneObject) {
+        match mode {
+            OppositeJawMode::Keep => {}
+            OppositeJawMode::Hide => {
+                obj.visible = false;
+            }
+            OppositeJawMode::Fade => {
+                // Saved / pre-existing hidden visibility wins over automatic fading.
+                if look.visible {
+                    obj.visible = true;
+                    obj.opacity = look.opacity.min(CONTACTS_OPPOSITE_OPACITY);
+                }
+            }
+        }
+    }
+
+    fn sync(&mut self, step: Option<StepId>, tooth: Option<Fdi>, objects: &mut [SceneObject]) {
+        let target = step.and_then(|s| {
+            let mode = opposite_jaw_mode(s);
+            if mode == OppositeJawMode::Keep {
+                return None;
+            }
+            let t = tooth?;
+            Some(ActiveStepView {
+                step: s,
+                opposite_arch: opposite_arch(t.arch()),
+                mode,
+            })
+        });
+
+        if target != self.active {
+            self.restore(objects);
+            self.active = target;
+        }
+
+        let Some(active) = self.active else {
+            return;
+        };
+
+        // If a scan's role was changed away from the opposite arch while in this step, restore it.
+        for obj in objects.iter_mut() {
+            if design_objects::role_arch(obj.role) != Some(active.opposite_arch)
+                && let Some(look) = self.saved.remove(&obj.id)
+                && !self.user_overridden.contains(&obj.id)
+            {
+                obj.visible = look.visible;
+                obj.opacity = look.opacity;
+            }
+        }
+
+        // Snapshot and apply to opposite-jaw scans not yet managed in this step, unless hidden by
+        // `--hide` or already overridden by the user in this step.
+        for obj in objects.iter_mut() {
+            if design_objects::role_arch(obj.role) != Some(active.opposite_arch) {
+                continue;
+            }
+            if self.cli_hidden.contains(&obj.role) || self.user_overridden.contains(&obj.id) {
+                continue;
+            }
+            if self.saved.contains_key(&obj.id) {
+                continue;
+            }
+            let look = ScanLook {
+                visible: obj.visible,
+                opacity: obj.opacity,
+            };
+            self.saved.insert(obj.id, look);
+            Self::apply_to_scan(active.mode, look, obj);
+        }
+    }
+
+    fn record_user_scan_change(&mut self, id: MeshId) {
+        if self.active.is_some() {
+            self.user_overridden.insert(id);
+        }
+    }
+
+    fn record_user_role_change(&mut self, objects: &[SceneObject], role: ScanRole) {
+        if self.active.is_some() {
+            for obj in objects.iter().filter(|o| o.role == role) {
+                self.user_overridden.insert(obj.id);
+            }
+        }
+    }
+
+    /// Arch whose designed parts should be hidden by the active step view (when the step hides
+    /// the opposite jaw and the user has not overridden an opposite-jaw scan to be visible).
+    fn hidden_arch(&self, objects: &[SceneObject]) -> Option<dentcraft_case::Arch> {
+        let active = self.active?;
+        if active.mode != OppositeJawMode::Hide {
+            return None;
+        }
+        let user_showed_opposite = objects.iter().any(|o| {
+            design_objects::role_arch(o.role) == Some(active.opposite_arch)
+                && self.user_overridden.contains(&o.id)
+                && o.visible
+        });
+        (!user_showed_opposite).then_some(active.opposite_arch)
+    }
 }
 
 /// Which arch is auto-hidden for this frame (per-frame only; never modifies `obj.visible`).
@@ -4801,5 +5027,201 @@ mod tests {
         assert!(upper.auto_hidden && upper.visible);
         assert!(!lower.auto_hidden && lower.visible);
         assert!(!upper.shown() && lower.shown());
+    }
+
+    fn test_scan(id: u64, role: ScanRole, visible: bool, opacity: f32) -> SceneObject {
+        SceneObject {
+            id: MeshId(id),
+            name: format!("scan-{id}"),
+            path: PathBuf::from(format!("scan-{id}.stl")),
+            role,
+            color: objects::STONE,
+            visible,
+            opacity,
+            auto_hidden: false,
+            state: ObjectState::Loading,
+        }
+    }
+
+    #[test]
+    fn step_view_sets_opposite_jaw_visibility_per_step() {
+        use dentcraft_case::Arch;
+
+        let t46 = Fdi::new(46).unwrap();
+        let t16 = Fdi::new(16).unwrap();
+        let mut objects = vec![
+            test_scan(1, ScanRole::Upper, true, 1.0),
+            test_scan(2, ScanRole::Lower, true, 1.0),
+            test_scan(3, ScanRole::Bite, true, 1.0),
+        ];
+        let mut view = StepView::default();
+
+        // Before Margin (Scans / Orient): opposite jaw is left alone.
+        for step in [StepId::Scans, StepId::Orient] {
+            view.sync(Some(step), Some(t46), &mut objects);
+            assert!(objects[0].visible && (objects[0].opacity - 1.0).abs() < 1e-6);
+            assert!(objects[1].visible && (objects[1].opacity - 1.0).abs() < 1e-6);
+            assert!(objects[2].visible);
+            assert_eq!(view.hidden_arch(&objects), None);
+        }
+
+        // Margin through Anatomy (and PonticBase) on lower tooth 46: upper jaw is hidden.
+        for step in [
+            StepId::Margin,
+            StepId::InsertionAxis,
+            StepId::InnerSurface,
+            StepId::Anatomy,
+            StepId::PonticBase,
+        ] {
+            view.sync(Some(step), Some(t46), &mut objects);
+            assert!(!objects[0].visible, "{step:?} hides upper jaw");
+            assert!(objects[1].visible, "{step:?} keeps lower jaw");
+            assert!(objects[2].visible, "{step:?} leaves bite scan alone");
+            assert_eq!(view.hidden_arch(&objects), Some(Arch::Upper));
+        }
+
+        // Contacts (Occlusion) on lower tooth 46: upper jaw is shown faded.
+        view.sync(Some(StepId::Occlusion), Some(t46), &mut objects);
+        assert!(objects[0].visible, "Contacts shows opposite jaw faded");
+        assert!(
+            (objects[0].opacity - CONTACTS_OPPOSITE_OPACITY).abs() < 1e-6,
+            "got {}",
+            objects[0].opacity
+        );
+        assert!(objects[1].visible && (objects[1].opacity - 1.0).abs() < 1e-6);
+        assert_eq!(view.hidden_arch(&objects), None);
+
+        // Export (Finish): restores the user's previous visibility.
+        view.sync(Some(StepId::Finish), None, &mut objects);
+        assert!(objects[0].visible && (objects[0].opacity - 1.0).abs() < 1e-6);
+        assert!(objects[1].visible && (objects[1].opacity - 1.0).abs() < 1e-6);
+        assert_eq!(view.hidden_arch(&objects), None);
+
+        // Same rule works in the opposite direction for an upper tooth (16 -> lower hidden/faded).
+        view.sync(Some(StepId::Margin), Some(t16), &mut objects);
+        assert!(objects[0].visible && !objects[1].visible);
+        assert_eq!(view.hidden_arch(&objects), Some(Arch::Lower));
+        view.sync(Some(StepId::Occlusion), Some(t16), &mut objects);
+        assert!(
+            objects[1].visible && (objects[1].opacity - CONTACTS_OPPOSITE_OPACITY).abs() < 1e-6
+        );
+        view.sync(Some(StepId::Finish), None, &mut objects);
+        assert!(objects[1].visible && (objects[1].opacity - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn step_view_keeps_user_override_for_step_and_restores_on_leave() {
+        let t46 = Fdi::new(46).unwrap();
+        let t36 = Fdi::new(36).unwrap();
+        let t16 = Fdi::new(16).unwrap();
+        let mut objects = vec![
+            test_scan(1, ScanRole::Upper, true, 1.0),
+            test_scan(2, ScanRole::Lower, true, 1.0),
+        ];
+        let mut view = StepView::default();
+
+        // Enter Margin on 46: upper is hidden automatically.
+        view.sync(Some(StepId::Margin), Some(t46), &mut objects);
+        assert!(!objects[0].visible);
+
+        // User turns upper back on in Margin: choice is kept for Margin (including another tooth
+        // on the same arch) and never fought on later frames.
+        objects[0].visible = true;
+        view.record_user_scan_change(objects[0].id);
+        view.sync(Some(StepId::Margin), Some(t46), &mut objects);
+        assert!(objects[0].visible);
+        assert_eq!(view.hidden_arch(&objects), None);
+        view.sync(Some(StepId::Margin), Some(t36), &mut objects);
+        assert!(objects[0].visible, "same step and arch keeps user override");
+
+        // Switching to a tooth on the other arch restores upper and hides lower.
+        view.sync(Some(StepId::Margin), Some(t16), &mut objects);
+        assert!(objects[0].visible && !objects[1].visible);
+
+        // Enter Contacts on 46: upper becomes faded; user overrides it to hidden.
+        view.sync(Some(StepId::Occlusion), Some(t46), &mut objects);
+        assert!(
+            objects[0].visible && (objects[0].opacity - CONTACTS_OPPOSITE_OPACITY).abs() < 1e-6
+        );
+        assert!(objects[1].visible);
+        objects[0].visible = false;
+        view.record_user_role_change(&objects, ScanRole::Upper);
+        view.sync(Some(StepId::Occlusion), Some(t46), &mut objects);
+        assert!(!objects[0].visible, "override kept while in Contacts");
+
+        // Leaving Contacts for Export restores upper to its previous (visible, 1.0) state.
+        view.sync(Some(StepId::Finish), None, &mut objects);
+        assert!(objects[0].visible && (objects[0].opacity - 1.0).abs() < 1e-6);
+
+        // Same for an opacity override in Contacts: kept in Contacts, restored on leave.
+        view.sync(Some(StepId::Occlusion), Some(t46), &mut objects);
+        objects[0].opacity = 0.85;
+        view.record_user_scan_change(objects[0].id);
+        view.sync(Some(StepId::Occlusion), Some(t46), &mut objects);
+        assert!((objects[0].opacity - 0.85).abs() < 1e-6);
+        view.sync(Some(StepId::Finish), None, &mut objects);
+        assert!((objects[0].opacity - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn step_view_saved_visibility_and_cli_hide_win_over_automatic_view() {
+        let t46 = Fdi::new(46).unwrap();
+        let t16 = Fdi::new(16).unwrap();
+
+        // 1. Saved / pre-existing hidden visibility in the case wins over Contacts fade and
+        // restores to hidden when leaving.
+        let mut objects = vec![
+            test_scan(1, ScanRole::Upper, false, 1.0),
+            test_scan(2, ScanRole::Lower, true, 1.0),
+        ];
+        let mut view = StepView::default();
+        view.sync(Some(StepId::Margin), Some(t46), &mut objects);
+        assert!(!objects[0].visible);
+        view.sync(Some(StepId::Occlusion), Some(t46), &mut objects);
+        assert!(
+            !objects[0].visible,
+            "Contacts must not unhide a scan that was already hidden"
+        );
+        // Even if the user temporarily shows it in Contacts, leaving restores it to hidden.
+        objects[0].visible = true;
+        view.record_user_scan_change(objects[0].id);
+        view.sync(Some(StepId::Occlusion), Some(t46), &mut objects);
+        assert!(objects[0].visible);
+        view.sync(Some(StepId::Finish), None, &mut objects);
+        assert!(!objects[0].visible);
+
+        // 2. Pre-existing lower opacity is preserved (never brightened) in Contacts and restored.
+        let mut faded = vec![
+            test_scan(1, ScanRole::Upper, true, 0.15),
+            test_scan(2, ScanRole::Lower, true, 1.0),
+        ];
+        let mut view = StepView::default();
+        view.sync(Some(StepId::Occlusion), Some(t46), &mut faded);
+        assert!(faded[0].visible && (faded[0].opacity - 0.15).abs() < 1e-6);
+        view.sync(Some(StepId::Finish), None, &mut faded);
+        assert!(faded[0].visible && (faded[0].opacity - 0.15).abs() < 1e-6);
+
+        // 3. Command-line `--hide upper` wins over automatic step visibility across all steps.
+        let mut cli_objects = vec![
+            test_scan(1, ScanRole::Upper, false, 1.0),
+            test_scan(2, ScanRole::Lower, true, 1.0),
+        ];
+        let mut cli_view = StepView::default();
+        cli_view.set_cli_hidden([ScanRole::Upper]);
+        for step in [
+            StepId::Margin,
+            StepId::Anatomy,
+            StepId::Occlusion,
+            StepId::Finish,
+        ] {
+            cli_view.sync(Some(step), Some(t46), &mut cli_objects);
+            assert!(!cli_objects[0].visible, "--hide upper wins in {step:?}");
+            assert!(cli_objects[1].visible);
+        }
+        // Working on an upper tooth still hides/restores lower while leaving `--hide upper` alone.
+        cli_view.sync(Some(StepId::Margin), Some(t16), &mut cli_objects);
+        assert!(!cli_objects[0].visible && !cli_objects[1].visible);
+        cli_view.sync(Some(StepId::Finish), None, &mut cli_objects);
+        assert!(!cli_objects[0].visible && cli_objects[1].visible);
     }
 }

@@ -4,6 +4,7 @@
 //! object back; the "Hidden" expander lists what is hidden.
 
 use dentcraft_case::{Fdi, ScanRole};
+use dentcraft_render::MeshId;
 use eframe::egui::{
     self, CornerRadius, Id, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
@@ -39,6 +40,13 @@ fn object_check_id(index: usize, id: u64) -> Id {
     Id::unique(("objects_item", index, id))
 }
 
+/// Scan visibility or opacity changes made by the user in the Objects panel this frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PanelOutput {
+    /// Scans whose `visible` or `opacity` the user changed this frame.
+    pub changed_scans: Vec<MeshId>,
+}
+
 /// Draws the panel over `viewport`, above `bottom` (the top of what sits in the bottom-left
 /// corner), and applies the user's changes to `objects`.
 pub fn show(
@@ -47,7 +55,8 @@ pub fn show(
     bottom: f32,
     objects: &mut [SceneObject],
     mut design: Design<'_>,
-) {
+) -> PanelOutput {
+    let mut out = PanelOutput::default();
     let p = widgets::palette(ui);
     let top = origin(viewport);
     let max_height = (bottom - top.y - GAP).max(80.0);
@@ -71,9 +80,10 @@ pub fn show(
                         .max_height(max_height - 12.0)
                         .min_scrolled_height(max_height - 12.0)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| contents(ui, objects, &mut design));
+                        .show(ui, |ui| contents(ui, objects, &mut design, &mut out));
                 });
         });
+    out
 }
 
 /// The designed parts the panel lists, and the user's choices for them.
@@ -104,7 +114,12 @@ enum HiddenItem {
     Part(PartKind, Fdi),
 }
 
-fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
+fn contents(
+    ui: &mut Ui,
+    objects: &mut [SceneObject],
+    design: &mut Design<'_>,
+    out: &mut PanelOutput,
+) {
     let p = widgets::palette(ui);
     let small = |t: String| RichText::new(t).size(SIZE_SMALL).color(p.text_dim);
     let mut hidden: Vec<HiddenItem> = (0..objects.len())
@@ -130,7 +145,10 @@ fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
                 .clicked()
             {
                 for obj in objects.iter_mut() {
-                    obj.visible = true;
+                    if !obj.visible {
+                        obj.visible = true;
+                        out.changed_scans.push(obj.id);
+                    }
                 }
                 design.objects.show_all();
             }
@@ -158,7 +176,7 @@ fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
     for role in ScanRole::ALL {
         let count = objects.iter().filter(|o| o.role == role).count();
         if count > 0 {
-            group(ui, role, count, objects);
+            group(ui, role, count, objects, out);
         }
     }
     if !design.parts.is_empty() {
@@ -192,7 +210,10 @@ fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Show").clicked() {
                                 match item {
-                                    HiddenItem::Scan(i) => objects[i].visible = true,
+                                    HiddenItem::Scan(i) => {
+                                        objects[i].visible = true;
+                                        out.changed_scans.push(objects[i].id);
+                                    }
                                     HiddenItem::Part(kind, tooth) => {
                                         let teeth: Vec<Fdi> = design
                                             .parts
@@ -283,7 +304,13 @@ fn part_group(ui: &mut Ui, kind: PartKind, teeth: &[Fdi], design: &mut DesignObj
 }
 
 /// One role's group: checkbox, name and count; the expander lists its objects.
-fn group(ui: &mut Ui, role: ScanRole, count: usize, objects: &mut [SceneObject]) {
+fn group(
+    ui: &mut Ui,
+    role: ScanRole,
+    count: usize,
+    objects: &mut [SceneObject],
+    out: &mut PanelOutput,
+) {
     let p = widgets::palette(ui);
     let id = ui.make_persistent_id(("objects_group_open", role));
     let state =
@@ -300,6 +327,8 @@ fn group(ui: &mut Ui, role: ScanRole, count: usize, objects: &mut [SceneObject])
                 .clicked()
             {
                 objects::set_role_visible(objects, role, !visible);
+                out.changed_scans
+                    .extend(objects.iter().filter(|o| o.role == role).map(|o| o.id));
             }
             let label = ui
                 .add(
@@ -329,6 +358,7 @@ fn group(ui: &mut Ui, role: ScanRole, count: usize, objects: &mut [SceneObject])
                         .clicked()
                     {
                         obj.visible = !obj.visible;
+                        out.changed_scans.push(obj.id);
                     }
                     let ink = if obj.visible { p.text } else { p.text_dim };
                     ui.add(egui::Label::new(RichText::new(&obj.name).color(ink)).truncate())
@@ -351,6 +381,7 @@ fn group(ui: &mut Ui, role: ScanRole, count: usize, objects: &mut [SceneObject])
             opacity = 1.0 - transparency;
             for obj in objects.iter_mut().filter(|o| o.role == role) {
                 obj.opacity = opacity;
+                out.changed_scans.push(obj.id);
             }
         }
     });
@@ -387,7 +418,6 @@ fn check_box(ui: &mut Ui, id: Id, on: bool) -> egui::Response {
 mod tests {
     use super::*;
     use crate::objects::{ObjectState, STONE};
-    use dentcraft_render::MeshId;
     use eframe::egui::{Modifiers, Pos2};
     use std::path::PathBuf;
 
@@ -414,20 +444,21 @@ mod tests {
     }
 
     /// Runs the panel for a frame with `events`, as in the app's viewport.
-    fn frame(ctx: &egui::Context, scene: &mut Scene, events: Vec<egui::Event>) {
+    fn frame(ctx: &egui::Context, scene: &mut Scene, events: Vec<egui::Event>) -> PanelOutput {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
         let input = egui::RawInput {
             screen_rect: Some(screen),
             events,
             ..Default::default()
         };
+        let mut panel_out = PanelOutput::default();
         let mut output = ctx.run_ui(input, |ui| {
             let viewport = Rect::from_min_size(pos2(0.0, 32.0), vec2(1300.0, 946.0));
             let design = Design {
                 objects: &mut scene.design,
                 parts: &scene.parts,
             };
-            show(
+            panel_out = show(
                 ui,
                 viewport,
                 viewport.bottom() - 100.0,
@@ -437,9 +468,10 @@ mod tests {
         });
         // No renderer takes the icon textures here.
         output.textures_delta.clear();
+        panel_out
     }
 
-    fn click(ctx: &egui::Context, scene: &mut Scene, id: Id) {
+    fn click(ctx: &egui::Context, scene: &mut Scene, id: Id) -> PanelOutput {
         let pos = ctx
             .read_response(id)
             .expect("the checkbox is drawn")
@@ -453,7 +485,7 @@ mod tests {
         };
         frame(ctx, scene, vec![egui::Event::PointerMoved(pos)]);
         frame(ctx, scene, vec![button(true)]);
-        frame(ctx, scene, vec![button(false)]);
+        frame(ctx, scene, vec![button(false)])
     }
 
     #[test]
@@ -527,5 +559,32 @@ mod tests {
         assert!(objects[1].visible, "the other group stays shown");
         click(&ctx, &mut scene, group_check_id(ScanRole::Upper));
         assert!(scene.objects.iter().all(|o| o.visible));
+    }
+
+    #[test]
+    fn toggling_a_scan_group_reports_its_scan_ids_for_step_override() {
+        let ctx = egui::Context::default();
+        let mut scene = Scene {
+            objects: vec![
+                scan(1, ScanRole::Upper),
+                scan(2, ScanRole::Lower),
+                scan(3, ScanRole::Upper),
+            ],
+            ..Scene::default()
+        };
+        let idle = frame(&ctx, &mut scene, Vec::new());
+        assert!(idle.changed_scans.is_empty());
+
+        let auto_hide_out = click(&ctx, &mut scene, auto_hide_check_id());
+        assert!(
+            auto_hide_out.changed_scans.is_empty(),
+            "camera auto-hide toggle is not a scan override"
+        );
+
+        let hidden_out = click(&ctx, &mut scene, group_check_id(ScanRole::Upper));
+        assert_eq!(hidden_out.changed_scans, vec![MeshId(1), MeshId(3)]);
+
+        let shown_out = click(&ctx, &mut scene, group_check_id(ScanRole::Upper));
+        assert_eq!(shown_out.changed_scans, vec![MeshId(1), MeshId(3)]);
     }
 }
