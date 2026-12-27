@@ -5,8 +5,14 @@ use std::collections::HashMap;
 use dentcraft_mesh::TriMesh;
 use glam::DVec3;
 
-/// Parses binary or ASCII STL. Corners with bit-identical coordinates become one vertex.
+/// Parses binary or ASCII STL. Corners with bit-identical coordinates become one vertex;
+/// triangles whose corners weld to a repeated vertex are dropped.
 pub fn read_stl(bytes: &[u8]) -> Result<TriMesh, String> {
+    parse(bytes).map(|mesh| crate::drop_collapsed(mesh).mesh)
+}
+
+/// Parses the file, keeping triangles that repeat a vertex index.
+pub(crate) fn parse(bytes: &[u8]) -> Result<TriMesh, String> {
     if is_binary(bytes) {
         read_binary(bytes)
     } else {
@@ -104,10 +110,7 @@ impl Welder {
                 (self.mesh.positions.len() - 1) as u32
             })
         });
-        // Triangles that collapse onto an edge or point carry no surface.
-        if ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2] {
-            self.mesh.triangles.push(ids);
-        }
+        self.mesh.triangles.push(ids);
         Ok(())
     }
 

@@ -22,8 +22,6 @@ case-setup-missing-teeth = اختر سناً
 case-setup-missing-jaw-scan = أضف مسح فك السن المحضّر
 case-setup-loading-scans = جارٍ تحميل المسح…
 case-name-hint = اسم الحالة
-recent-cases-title = الحالات الأخيرة
-recent-cases-not-found = غير موجود
 teeth-units =
     { $count ->
         [one] { $count } وحدة
