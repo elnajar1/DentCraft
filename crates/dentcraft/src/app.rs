@@ -48,7 +48,7 @@ use crate::tools::{self, MEASURE, Measure, Tools};
 use crate::tooth_view::{self, FrameTrigger};
 use crate::viewport::Viewport;
 use crate::widgets::{Icon, icon_button, paint_icon, small_button};
-use crate::workflow_panel::{self, StepAction, WorkflowView};
+use crate::workflow_panel::{self, StepAction, ToothResults, WorkflowView};
 
 const THEME_KEY: &str = "theme";
 const LANGUAGE_KEY: &str = "language";
@@ -2892,6 +2892,19 @@ impl DentCraftApp {
             .filter(|s| s.id == StepId::Connectors)
             .map(|_| self.connectors.card(&self.case));
         let needs_trace = self.margin.needs_trace();
+        let results = self
+            .session
+            .current()
+            .map_or_else(ToothResults::default, |s| {
+                tooth_results(
+                    &s.teeth,
+                    &self.case,
+                    &self.objects,
+                    &self.inner,
+                    &self.anatomy,
+                    &self.contacts,
+                )
+            });
         let margin_card = self.tooth.map(|t| self.margin.card(t));
         let can_auto_design = self.auto_design.is_none()
             && self.session.current().is_some_and(|s| {
@@ -2920,6 +2933,7 @@ impl DentCraftApp {
             tooth: self.tooth,
             margin: margin_card,
             needs_trace: &needs_trace,
+            results: &results,
             orient: Some(self.orient.card(self.case.design.jaw_frame.is_some())),
             axis: self.tooth.map(|t| {
                 let abutments = self.case.bridge_abutments(t).len();
@@ -3817,6 +3831,32 @@ fn resolve_unit_crown(
             .adapted(case, objects, tooth, &base)
             .unwrap_or(base),
     )
+}
+
+/// Which of `teeth` have a current result in the Inner surface, Anatomy and Occlusion & contacts
+/// steps, for the done marks of the wizard's tooth chips. Each step's own staleness check decides:
+/// a result built before a change it depends on (margin, axis, material) is not current.
+pub(crate) fn tooth_results(
+    teeth: &[Fdi],
+    case: &Case,
+    objects: &[SceneObject],
+    inner: &InnerStep,
+    anatomy: &AnatomyStep,
+    contacts: &ContactsStep,
+) -> ToothResults {
+    let mut results = ToothResults::default();
+    for &tooth in teeth {
+        if inner.built(&case.design, &case.material, tooth).is_some() {
+            results.inner_surface.push(tooth);
+        }
+        if let Some(crown) = anatomy.crown(case, tooth) {
+            results.crown.push(tooth);
+            if contacts.settled(case, objects, tooth, &crown) {
+                results.contacts.push(tooth);
+            }
+        }
+    }
+    results
 }
 
 /// The `(step, error)` pairs of one tooth's step cards as `step on tooth: message` lines, each
