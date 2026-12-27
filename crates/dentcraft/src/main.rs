@@ -5,6 +5,7 @@ mod app;
 mod args;
 mod auto_design;
 mod axis_step;
+mod bidi;
 mod brand;
 mod browser;
 mod case_setup;

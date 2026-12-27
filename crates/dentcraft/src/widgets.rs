@@ -340,6 +340,31 @@ pub fn small_text(painter: &egui::Painter, pos: Pos2, text: &str, color: Color32
     );
 }
 
+/// Wrapped label that wraps right-to-left text in logical reading order before reordering each
+/// line for `epaint`, so the first logical line stays on top. Caller must pass *logical*
+/// (un-reordered) text, e.g. from [`crate::i18n::message_logical`].
+///
+/// English and Spanish strings bypass bidi work and use egui's normal wrapping unchanged.
+pub fn wrapped_label(ui: &mut Ui, logical_text: &str, font_id: FontId, color: Color32) -> Response {
+    if !crate::bidi::has_rtl(logical_text) {
+        return ui.add(
+            egui::Label::new(egui::RichText::new(logical_text).font(font_id).color(color)).wrap(),
+        );
+    }
+    let max_width = ui.available_width().max(1.0);
+    let wrapped = crate::bidi::wrap_and_reorder(logical_text, max_width, |candidate| {
+        ui.fonts_mut(|f| {
+            f.layout_no_wrap(candidate.to_owned(), font_id.clone(), color)
+                .size()
+                .x
+        })
+    });
+    ui.add(
+        egui::Label::new(egui::RichText::new(wrapped).font(font_id).color(color))
+            .wrap_mode(egui::TextWrapMode::Extend),
+    )
+}
+
 /// `value` with `decimals` decimals, never "-0.0": a value that rounds to zero loses its sign.
 pub fn fmt_mm(value: f64, decimals: usize) -> String {
     format!("{:.decimals$}", rounded(value, decimals))

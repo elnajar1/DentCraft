@@ -50,7 +50,9 @@ use crate::toolbar::{self, Command, ToolbarView, WorkspaceMenu};
 use crate::tools::{self, MEASURE, Measure, Tools};
 use crate::tooth_view::{self, FrameTrigger};
 use crate::viewport::Viewport;
-use crate::widgets::{Icon, icon_button, paint_icon, small_button, small_icon_button};
+use crate::widgets::{
+    Icon, icon_button, paint_icon, small_button, small_icon_button, wrapped_label,
+};
 use crate::workflow_panel::{self, StepAction, WorkflowView};
 
 /// A screenshot run of a full real case designs every step of the tooth: a large preparation takes
@@ -196,6 +198,9 @@ pub struct DentCraftApp {
     theme: ThemeKind,
     /// Interface language, saved with the other app settings.
     language: Language,
+    /// Whether an Arabic-capable system font was loaded at startup; when false, Arabic is
+    /// omitted from the language menu.
+    arabic_available: bool,
     case: Case,
     objects: Vec<SceneObject>,
     next_id: u64,
@@ -342,7 +347,11 @@ impl DentCraftApp {
         let sections = stored.sections;
         let theme = start.theme.or(stored.theme).unwrap_or_default();
         theme::install(&cc.egui_ctx, theme);
-        let language = start.language.or(stored.language).unwrap_or_default();
+        let arabic_available = crate::bidi::install_arabic_font(&cc.egui_ctx);
+        let mut language = start.language.or(stored.language).unwrap_or_default();
+        if language == Language::Arabic && !arabic_available {
+            language = Language::English;
+        }
         i18n::set_language(language);
         let recent_entries = stored.recent_cases.entries();
 
@@ -359,6 +368,7 @@ impl DentCraftApp {
         let mut app = Self {
             theme,
             language,
+            arabic_available,
             session: Session::for_case(&case),
             workflow_error: None,
             expert_mode,
@@ -2450,7 +2460,7 @@ impl DentCraftApp {
             .selected_text(self.language.short())
             .width(44.0)
             .show_ui(ui, |ui| {
-                for language in Language::ALL {
+                for language in i18n::menu_languages(self.arabic_available) {
                     if ui
                         .selectable_label(language == self.language, language.native_name())
                         .clicked()
@@ -2509,10 +2519,11 @@ impl DentCraftApp {
                         .heading()
                         .color(p.text),
                 );
-                ui.label(
-                    RichText::new(tr!("case-setup-intro"))
-                        .size(SIZE_SMALL)
-                        .color(p.text_dim),
+                wrapped_label(
+                    ui,
+                    &i18n::message_logical("case-setup-intro"),
+                    egui::FontId::proportional(SIZE_SMALL),
+                    p.text_dim,
                 );
                 if show_recent {
                     ui.add_space(8.0);
@@ -2838,7 +2849,12 @@ impl DentCraftApp {
                 let edit = chart::tooth_chart(ui, &self.case);
                 chart::legend(ui);
                 if self.case.units.is_empty() {
-                    ui.label(small(tr!("teeth-empty-hint")));
+                    wrapped_label(
+                        ui,
+                        &i18n::message_logical("teeth-empty-hint"),
+                        egui::FontId::proportional(SIZE_SMALL),
+                        p.text_dim,
+                    );
                 }
                 let issues = self.case.validate();
                 if !issues.is_empty() {
@@ -2882,7 +2898,12 @@ impl DentCraftApp {
                     {
                         import = true;
                     }
-                    ui.label(small(tr!("scans-drop-hint")));
+                    wrapped_label(
+                        ui,
+                        &i18n::message_logical("scans-drop-hint"),
+                        egui::FontId::proportional(SIZE_SMALL),
+                        p.text_dim,
+                    );
                 });
                 if !self.objects.is_empty() {
                     ui.add_space(6.0);
@@ -4201,13 +4222,11 @@ fn issues_box(ui: &mut egui::Ui, issues: &[dentcraft_case::CaseIssue], p: &Palet
                         egui::Rect::from_center_size(rect.center(), vec2(12.0, 12.0)),
                         p.danger,
                     );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(i18n::case_issue(issue))
-                                .size(SIZE_SMALL)
-                                .color(p.text),
-                        )
-                        .wrap(),
+                    wrapped_label(
+                        ui,
+                        &i18n::case_issue_logical(issue),
+                        egui::FontId::proportional(SIZE_SMALL),
+                        p.text,
                     );
                 });
             }

@@ -696,4 +696,14 @@ mod tests {
             (true, DesignMode::Expert)
         );
     }
+
+    #[test]
+    fn arabic_language_choice_is_saved_and_restored() {
+        let mut stored: HashMap<&str, String> = HashMap::new();
+        stored.insert(LANGUAGE_KEY, Language::Arabic.key().to_owned());
+        assert_eq!(stored.get(LANGUAGE_KEY).map(String::as_str), Some("ar"));
+
+        let loaded = StoredSettings::load(|key| stored.get(key).cloned());
+        assert_eq!(loaded.language, Some(Language::Arabic));
+    }
 }

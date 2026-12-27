@@ -21,16 +21,18 @@ pub enum Language {
     #[default]
     English,
     Spanish,
+    Arabic,
 }
 
 impl Language {
-    pub const ALL: [Self; 2] = [Self::English, Self::Spanish];
+    pub const ALL: [Self; 3] = [Self::English, Self::Spanish, Self::Arabic];
 
     /// Value stored in the app's persistent storage and taken by `--lang`.
     pub fn key(self) -> &'static str {
         match self {
             Self::English => "en",
             Self::Spanish => "es",
+            Self::Arabic => "ar",
         }
     }
 
@@ -43,14 +45,16 @@ impl Language {
         match self {
             Self::English => "English",
             Self::Spanish => "Español",
+            Self::Arabic => "العربية",
         }
     }
 
-    /// Two-letter code for the compact selector.
+    /// Compact code for the language selector.
     pub fn short(self) -> &'static str {
         match self {
             Self::English => "EN",
             Self::Spanish => "ES",
+            Self::Arabic => "ع",
         }
     }
 
@@ -58,6 +62,7 @@ impl Language {
         match self {
             Self::English => include_str!("../locales/en.ftl"),
             Self::Spanish => include_str!("../locales/es.ftl"),
+            Self::Arabic => include_str!("../locales/ar.ftl"),
         }
     }
 
@@ -66,10 +71,19 @@ impl Language {
     }
 }
 
+/// Languages offered in the interface menu. Arabic is omitted when no Arabic-capable system
+/// font was found at runtime.
+pub fn menu_languages(arabic_available: bool) -> Vec<Language> {
+    Language::ALL
+        .into_iter()
+        .filter(|&lang| lang != Language::Arabic || arabic_available)
+        .collect()
+}
+
 type Bundle = FluentBundle<FluentResource>;
 
 static CURRENT: AtomicU8 = AtomicU8::new(0);
-static BUNDLES: [OnceLock<Bundle>; 2] = [OnceLock::new(), OnceLock::new()];
+static BUNDLES: [OnceLock<Bundle>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 
 #[cfg(test)]
 std::thread_local! {
@@ -102,13 +116,20 @@ pub fn language() -> Language {
     }
     match CURRENT.load(Ordering::Relaxed) {
         1 => Language::Spanish,
+        2 => Language::Arabic,
         _ => Language::English,
     }
 }
 
-/// The message `id` in the current language.
+/// The message `id` in the current language, ready for egui to draw.
 pub fn message(id: &str) -> String {
     translate(language(), id, None)
+}
+
+/// The message `id` in the current language in logical reading order (not bidi-reordered).
+/// Use when interpolating into another message or passing to [`crate::widgets::wrapped_label`].
+pub fn message_logical(id: &str) -> String {
+    translate_logical(language(), id, None)
 }
 
 /// The message `id` in the current language, with its variables filled from `args`.
@@ -116,8 +137,13 @@ pub fn message_args(id: &str, args: &FluentArgs) -> String {
     translate(language(), id, Some(args))
 }
 
-/// The message `id` in `language`, falling back to English and then to the id itself.
-pub fn translate(language: Language, id: &str, args: Option<&FluentArgs>) -> String {
+/// Logical (un-reordered) form of [`message_args`].
+pub fn message_args_logical(id: &str, args: &FluentArgs) -> String {
+    translate_logical(language(), id, Some(args))
+}
+
+/// Logical (un-reordered) message `id` in `language`, falling back to English and then to `id`.
+pub fn translate_logical(language: Language, id: &str, args: Option<&FluentArgs>) -> String {
     let english = bundle(Language::English);
     if language == Language::English {
         return format(english, id, args, false).unwrap_or_else(|| id.to_owned());
@@ -125,6 +151,17 @@ pub fn translate(language: Language, id: &str, args: Option<&FluentArgs>) -> Str
     format(bundle(language), id, args, true)
         .or_else(|| format(english, id, args, false))
         .unwrap_or_else(|| id.to_owned())
+}
+
+/// The message `id` in `language`, falling back to English and then to the id itself.
+/// English and Spanish output stays byte-identical; Arabic strings are bidi-reordered once here.
+pub fn translate(language: Language, id: &str, args: Option<&FluentArgs>) -> String {
+    let text = translate_logical(language, id, args);
+    if language == Language::Arabic {
+        crate::bidi::reorder(&text)
+    } else {
+        text
+    }
 }
 
 /// `tr!("id")` or `tr!("id", count = n, tooth = t.to_string())`: the message in the current
@@ -141,16 +178,25 @@ macro_rules! tr {
 }
 pub(crate) use tr;
 
-/// Shown name of a restoration type. The case keeps its own (English) label.
-pub fn restoration(kind: RestorationKind) -> String {
-    message(match kind {
+fn restoration_id(kind: RestorationKind) -> &'static str {
+    match kind {
         RestorationKind::Crown => "restoration-crown",
         RestorationKind::Coping => "restoration-coping",
         RestorationKind::Inlay => "restoration-inlay",
         RestorationKind::Onlay => "restoration-onlay",
         RestorationKind::Veneer => "restoration-veneer",
         RestorationKind::Pontic => "restoration-pontic",
-    })
+    }
+}
+
+/// Shown name of a restoration type. The case keeps its own (English) label.
+pub fn restoration(kind: RestorationKind) -> String {
+    message(restoration_id(kind))
+}
+
+/// Logical (un-reordered) name of a restoration type, for interpolation into another message.
+pub fn restoration_logical(kind: RestorationKind) -> String {
+    message_logical(restoration_id(kind))
 }
 
 /// Shown name of a scan role.
@@ -191,31 +237,36 @@ fn material_id(material: &Material) -> Option<&'static str> {
         .map(|(_, id)| id)
 }
 
-/// A case issue as a sentence for the case setup screen.
-pub fn case_issue(issue: &CaseIssue) -> String {
+/// A case issue as a logical (un-reordered) sentence, for wrapped rendering.
+pub fn case_issue_logical(issue: &CaseIssue) -> String {
     match issue {
-        CaseIssue::DuplicateTooth(t) => tr!("issue-duplicate-tooth", tooth = t.to_string()),
+        CaseIssue::DuplicateTooth(t) => {
+            let mut args = FluentArgs::new();
+            args.set("tooth", t.to_string());
+            message_args_logical("issue-duplicate-tooth", &args)
+        }
         CaseIssue::ConnectorNotAdjacent(a, b) => {
-            tr!(
-                "issue-connector-not-adjacent",
-                a = a.to_string(),
-                b = b.to_string()
-            )
+            let mut args = FluentArgs::new();
+            args.set("a", a.to_string());
+            args.set("b", b.to_string());
+            message_args_logical("issue-connector-not-adjacent", &args)
         }
         CaseIssue::ConnectorWithoutUnits(a, b) => {
-            tr!(
-                "issue-connector-without-units",
-                a = a.to_string(),
-                b = b.to_string()
-            )
+            let mut args = FluentArgs::new();
+            args.set("a", a.to_string());
+            args.set("b", b.to_string());
+            message_args_logical("issue-connector-without-units", &args)
         }
-        CaseIssue::FloatingPontic(t) => tr!("issue-floating-pontic", tooth = t.to_string()),
+        CaseIssue::FloatingPontic(t) => {
+            let mut args = FluentArgs::new();
+            args.set("tooth", t.to_string());
+            message_args_logical("issue-floating-pontic", &args)
+        }
         CaseIssue::MissingJawScan(arch, t) => {
-            tr!(
-                "issue-missing-jaw-scan",
-                arch = *arch,
-                tooth = t.to_string()
-            )
+            let mut args = FluentArgs::new();
+            args.set("arch", *arch);
+            args.set("tooth", t.to_string());
+            message_args_logical("issue-missing-jaw-scan", &args)
         }
     }
 }
@@ -318,7 +369,13 @@ mod tests {
             if path.ends_with("i18n.rs") {
                 continue;
             }
-            for call in ["tr!(\"", "message(\"", "message_args(\""] {
+            for call in [
+                "tr!(\"",
+                "message(\"",
+                "message_args(\"",
+                "message_logical(\"",
+                "message_args_logical(\"",
+            ] {
                 for part in text.split(call).skip(1) {
                     let id = part.split('"').next().unwrap();
                     if id.is_empty()
@@ -507,5 +564,156 @@ mod tests {
                 "es.ftl is missing `{required}`"
             );
         }
+    }
+
+    /// Parses an `.ftl` file into a map of `message_id -> sorted set of $variable names`.
+    fn message_variables(source: &str) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut map = std::collections::BTreeMap::new();
+        let mut current_id: Option<String> = None;
+        let mut current_body = String::new();
+
+        let flush = |map: &mut std::collections::BTreeMap<String, Vec<String>>,
+                     id: Option<String>,
+                     body: &mut String| {
+            if let Some(id) = id {
+                let mut vars = Vec::new();
+                for part in body.split('$').skip(1) {
+                    let name: String = part
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() && !vars.contains(&name) {
+                        vars.push(name);
+                    }
+                }
+                vars.sort();
+                map.insert(id, vars);
+            }
+            body.clear();
+        };
+
+        for line in source.lines() {
+            if line.starts_with(|c: char| c.is_ascii_lowercase())
+                && let Some((id, rest)) = line.split_once(" =")
+            {
+                flush(&mut map, current_id.take(), &mut current_body);
+                current_id = Some(id.trim().to_owned());
+                current_body.push_str(rest);
+                current_body.push('\n');
+            } else if current_id.is_some()
+                && (line.starts_with(' ') || line.starts_with('\t') || line.is_empty())
+            {
+                current_body.push_str(line);
+                current_body.push('\n');
+            } else if line.starts_with('#') {
+                flush(&mut map, current_id.take(), &mut current_body);
+            }
+        }
+        flush(&mut map, current_id.take(), &mut current_body);
+        map
+    }
+
+    #[test]
+    fn every_arabic_key_exists_in_english_with_the_same_variables() {
+        let en = message_variables(Language::English.source());
+        let ar = message_variables(Language::Arabic.source());
+        assert!(!ar.is_empty(), "ar.ftl must not be empty");
+        for (id, ar_vars) in &ar {
+            let en_vars = en
+                .get(id)
+                .unwrap_or_else(|| panic!("ar.ftl key `{id}` is missing from en.ftl"));
+            assert_eq!(
+                ar_vars, en_vars,
+                "ar.ftl key `{id}` variables {ar_vars:?} differ from en.ftl {en_vars:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn english_and_spanish_output_is_unchanged_by_bidi() {
+        let a = args(&[
+            ("count", 3.into()),
+            ("current", 2.into()),
+            ("total", 4.into()),
+            ("stage", "Margin".into()),
+            ("reason", "empty mesh".into()),
+            ("tooth", "16".into()),
+            ("a", "14".into()),
+            ("b", "15".into()),
+            ("quadrant", 1.into()),
+            ("tooth_type", "molar".into()),
+            ("arch", "upper".into()),
+            ("kind", "Crown".into()),
+            ("version", "0.2.1".into()),
+            ("date", "2026-12-10".into()),
+            ("hash", "70882f9".into()),
+            ("licence", "MIT OR Apache-2.0".into()),
+            ("library", "DentCraft parametric".into()),
+        ]);
+        for lang in [Language::English, Language::Spanish] {
+            for id in ids(Language::English.source()) {
+                let logical = translate_logical(lang, &id, Some(&a));
+                let rendered = translate(lang, &id, Some(&a));
+                assert_eq!(rendered, logical, "{lang:?}: {id} changed by bidi");
+            }
+        }
+    }
+
+    #[test]
+    fn arabic_menu_visibility_depends_on_font_availability() {
+        assert_eq!(
+            menu_languages(false),
+            vec![Language::English, Language::Spanish]
+        );
+        assert_eq!(
+            menu_languages(true),
+            vec![Language::English, Language::Spanish, Language::Arabic]
+        );
+        assert_eq!(Language::Arabic.key(), "ar");
+        assert_eq!(Language::Arabic.native_name(), "العربية");
+        assert_eq!(Language::Arabic.short(), "ع");
+    }
+
+    #[test]
+    fn arabic_uses_exact_glossary_terms() {
+        let check = |id: &str, expected_logical: &str| {
+            let actual = translate_logical(Language::Arabic, id, None);
+            assert_eq!(actual, expected_logical, "ar.ftl `{id}`");
+        };
+        check("restoration-crown", "تاج");
+        check("chart-bridge", "جسر");
+        check("restoration-pontic", "سن تعويضي");
+        check("restoration-coping", "قلنسوة");
+        check("restoration-veneer", "قشرة");
+        check("step-title-margin", "خط الإنهاء");
+        check("step-title-axis", "محور الإدخال");
+        check("step-title-inner", "السطح الداخلي");
+        check("material-cement-gap", "فراغ الأسمنت");
+        check("step-title-anatomy", "شكل السن");
+        check("role-upper", "الفك العلوي");
+        check("role-lower", "الفك السفلي");
+        check("section-scans", "المسح");
+        check("section-material", "المادة");
+        check("mode-guided", "موجّه");
+        check("mode-expert", "خبير");
+        check("workflow-next", "التالي");
+        check("workflow-back", "السابق");
+        check("workflow-skip", "تخطّي");
+        check("guided-stage-scans", "المسح");
+        check("guided-stage-margin", "خط الإنهاء");
+        check("guided-stage-auto", "التصميم التلقائي");
+        check("guided-stage-check", "المراجعة والتصدير");
+
+        // Multi-word Arabic terms are bidi-reordered when leaving translate().
+        assert_eq!(
+            translate(Language::Arabic, "step-title-margin", None),
+            "الإنهاء خط"
+        );
+        assert_eq!(
+            translate(Language::Arabic, "guided-stage-auto", None),
+            "التلقائي التصميم"
+        );
+        // Untranslated messages fall back to English unchanged.
+        assert_eq!(translate(Language::Arabic, "file-save", None), "Save");
     }
 }
