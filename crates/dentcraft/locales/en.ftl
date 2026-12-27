@@ -57,8 +57,6 @@ case-setup-missing-teeth = Choose a tooth
 case-setup-missing-jaw-scan = Add the scan of the prepared jaw
 case-setup-loading-scans = Loading scans…
 case-name-hint = Case name
-recent-cases-title = Recent cases
-recent-cases-not-found = not found
 teeth-units =
     { $count ->
         [one] { $count } unit
@@ -139,6 +137,8 @@ scan-loading = Loading…
 scan-opacity = Opacity
 # $count is already formatted with thousands separators.
 scan-triangles = { $count } triangles
+# $count is already formatted with thousands separators.
+scan-collapsed-dropped = Collapsed faces dropped on import: { $count }
 role-upper = Upper jaw
 role-lower = Lower jaw
 role-upper-pre-op = Upper jaw (pre-op)
