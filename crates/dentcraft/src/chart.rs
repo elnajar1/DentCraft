@@ -409,40 +409,43 @@ fn tooth_menu(
     current: Option<RestorationKind>,
     p: &Palette,
 ) -> Option<ChartEdit> {
-    ui.spacing_mut().item_spacing.y = 2.0;
-    ui.label(
-        RichText::new(tr!("tooth-menu-title", tooth = tooth.to_string()))
-            .strong()
-            .color(p.text),
-    );
-    ui.label(
-        RichText::new(describe(tooth))
-            .size(SIZE_SMALL)
-            .color(p.text_dim),
-    );
-    ui.add_space(4.0);
-    let mut edit = None;
-    for kind in RestorationKind::ALL {
-        if menu_row(
-            ui,
-            Some(kind_color(kind)),
-            &i18n::restoration(kind),
-            current == Some(kind),
-            p,
-        )
-        .clicked()
-        {
-            edit = Some(ChartEdit::Set(tooth, Some(kind)));
+    ui.with_layout(widgets::panel_layout(), |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(
+            RichText::new(tr!("tooth-menu-title", tooth = tooth.to_string()))
+                .strong()
+                .color(p.text),
+        );
+        ui.label(
+            RichText::new(describe(tooth))
+                .size(SIZE_SMALL)
+                .color(p.text_dim),
+        );
+        ui.add_space(4.0);
+        let mut edit = None;
+        for kind in RestorationKind::ALL {
+            if menu_row(
+                ui,
+                Some(kind_color(kind)),
+                &i18n::restoration(kind),
+                current == Some(kind),
+                p,
+            )
+            .clicked()
+            {
+                edit = Some(ChartEdit::Set(tooth, Some(kind)));
+            }
         }
-    }
-    ui.separator();
-    if menu_row(ui, None, &tr!("restoration-none"), current.is_none(), p).clicked() {
-        edit = Some(ChartEdit::Set(tooth, None));
-    }
-    if edit.is_some() {
-        ui.close();
-    }
-    edit
+        ui.separator();
+        if menu_row(ui, None, &tr!("restoration-none"), current.is_none(), p).clicked() {
+            edit = Some(ChartEdit::Set(tooth, None));
+        }
+        if edit.is_some() {
+            ui.close();
+        }
+        edit
+    })
+    .inner
 }
 
 fn menu_row(
@@ -457,23 +460,36 @@ fn menu_row(
     if response.hovered() {
         painter.rect_filled(rect, CornerRadius::same(6), p.hover);
     }
-    let dot = pos2(rect.left() + 14.0, rect.center().y);
+    let rtl = i18n::is_rtl();
+    let (dot_x, label_x, label_align, check_x) = if rtl {
+        (
+            rect.right() - 14.0,
+            rect.right() - 28.0,
+            Align2::RIGHT_CENTER,
+            rect.left() + 14.0,
+        )
+    } else {
+        (
+            rect.left() + 14.0,
+            rect.left() + 28.0,
+            Align2::LEFT_CENTER,
+            rect.right() - 14.0,
+        )
+    };
+    let dot = pos2(dot_x, rect.center().y);
     match swatch {
         Some(color) => painter.circle_filled(dot, 5.0, color),
         None => painter.circle_stroke(dot, 4.5, Stroke::new(1.2, p.text_dim)),
     };
     painter.text(
-        pos2(rect.left() + 28.0, rect.center().y),
-        Align2::LEFT_CENTER,
+        pos2(label_x, rect.center().y),
+        label_align,
         label,
         FontId::proportional(13.0),
         p.text,
     );
     if checked {
-        let r = Rect::from_center_size(
-            pos2(rect.right() - 14.0, rect.center().y),
-            Vec2::splat(12.0),
-        );
+        let r = Rect::from_center_size(pos2(check_x, rect.center().y), Vec2::splat(12.0));
         paint_icon(painter, Icon::Check, r, p.accent);
     }
     response.on_hover_cursor(CursorIcon::PointingHand)
@@ -482,7 +498,7 @@ fn menu_row(
 /// Compact key to the restoration colours and the bridge connector.
 pub fn legend(ui: &mut Ui) {
     let p = widgets::palette(ui);
-    ui.horizontal_wrapped(|ui| {
+    widgets::horizontal_wrapped(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
         for kind in RestorationKind::ALL {
             legend_item(ui, &i18n::restoration(kind), &p, |painter, r| {
@@ -630,5 +646,85 @@ mod tests {
         // Upper arch: incisors higher than molars; lower arch: the reverse.
         assert!(layout.slot(fdi(11)).rect().bottom() < layout.slot(fdi(18)).rect().bottom());
         assert!(layout.slot(fdi(41)).rect().top() > layout.slot(fdi(48)).rect().top());
+    }
+
+    #[test]
+    fn tooth_chart_geometry_is_identical_in_english_and_arabic() {
+        let mut case = Case::new("bridge");
+        case.set_unit(fdi(14), RestorationKind::Crown);
+        case.set_unit(fdi(15), RestorationKind::Pontic);
+        case.set_unit(fdi(16), RestorationKind::Crown);
+        case.set_connected(fdi(14), fdi(15), true);
+        case.set_connected(fdi(15), fdi(16), true);
+
+        let render = |lang: i18n::Language| {
+            i18n::with_language(lang, || {
+                let ctx = egui::Context::default();
+                let area = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 300.0));
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(area),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(area)
+                                .layout(widgets::panel_layout()),
+                            |ui| {
+                                let _ = tooth_chart(ui, &case);
+                            },
+                        );
+                    },
+                );
+                let mut tooth_centers = std::collections::BTreeMap::new();
+                let mut polygons: Vec<Vec<(i32, i32)>> = Vec::new();
+                fn collect(
+                    shape: &egui::Shape,
+                    tooth_centers: &mut std::collections::BTreeMap<String, (i32, i32)>,
+                    polygons: &mut Vec<Vec<(i32, i32)>>,
+                ) {
+                    match shape {
+                        egui::Shape::Text(t) => {
+                            let s = t.galley.text();
+                            if s.len() == 2 && s.chars().all(|c| c.is_ascii_digit()) {
+                                let c = t.galley.rect.translate(t.pos.to_vec2()).center();
+                                tooth_centers
+                                    .insert(s.to_owned(), (c.x.round() as i32, c.y.round() as i32));
+                            }
+                        }
+                        egui::Shape::Path(p) => {
+                            polygons.push(
+                                p.points
+                                    .iter()
+                                    .map(|pt| {
+                                        ((pt.x * 10.0).round() as i32, (pt.y * 10.0).round() as i32)
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        egui::Shape::Vec(children) => {
+                            for child in children {
+                                collect(child, tooth_centers, polygons);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for s in &output.shapes {
+                    collect(&s.shape, &mut tooth_centers, &mut polygons);
+                }
+                output.textures_delta.clear();
+                (tooth_centers, polygons)
+            })
+        };
+
+        let (en_centers, en_polys) = render(i18n::Language::English);
+        let (ar_centers, ar_polys) = render(i18n::Language::Arabic);
+        assert_eq!(en_centers.len(), 32);
+        assert_eq!(en_centers, ar_centers);
+        assert_eq!(en_polys, ar_polys);
+        // Patient's right (18) stays on the viewer's left of patient's left (28) in both languages.
+        assert!(ar_centers["18"].0 < ar_centers["28"].0);
     }
 }

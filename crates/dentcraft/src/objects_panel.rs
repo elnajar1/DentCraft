@@ -22,12 +22,15 @@ const GAP: f32 = 8.0;
 /// Side of a checkbox.
 const CHECK: f32 = 16.0;
 
-/// Where the panel's top-left corner goes in `viewport`: under the toolbar, at its left edge.
+/// Where the panel's top-left corner goes in `viewport`: under the toolbar, at the left edge
+/// in LTR or at the right edge in RTL.
 pub fn origin(viewport: Rect) -> egui::Pos2 {
-    pos2(
-        viewport.left() + INSET,
-        viewport.top() + INSET + HEIGHT + GAP,
-    )
+    let x = if i18n::is_rtl() {
+        viewport.right() - INSET - WIDTH
+    } else {
+        viewport.left() + INSET
+    };
+    pos2(x, viewport.top() + INSET + HEIGHT + GAP)
 }
 
 /// Id of the checkbox that shows or hides the scans with `role`.
@@ -68,11 +71,17 @@ pub fn show(
                 .show(ui, |ui| {
                     ui.set_width(WIDTH - 16.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    egui::ScrollArea::vertical()
-                        .max_height(max_height - 12.0)
-                        .min_scrolled_height(max_height - 12.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| contents(ui, objects, &mut design));
+                    ui.with_layout(widgets::panel_layout(), |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(max_height - 12.0)
+                            .min_scrolled_height(max_height - 12.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.with_layout(widgets::panel_layout(), |ui| {
+                                    contents(ui, objects, &mut design);
+                                });
+                            });
+                    });
                 });
         });
 }
@@ -121,7 +130,7 @@ fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
     );
     ui.horizontal(|ui| {
         ui.label(RichText::new(tr!("objects-title")).strong().color(p.text));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(widgets::end_layout(egui::Align::Center), |ui| {
             if ui
                 .add_enabled(
                     !hidden.is_empty(),
@@ -189,10 +198,12 @@ fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
     }
     if !hidden.is_empty() {
         ui.add_space(4.0);
-        egui::CollapsingHeader::new(small(tr!("objects-hidden", count = hidden.len())))
-            .id_salt("objects_hidden")
-            .default_open(false)
-            .show(ui, |ui| {
+        widgets::collapsing(
+            ui,
+            "objects_hidden",
+            small(tr!("objects-hidden", count = hidden.len())),
+            false,
+            |ui| {
                 for item in hidden {
                     let name = match item {
                         HiddenItem::Scan(i) => objects[i].name.clone(),
@@ -200,7 +211,7 @@ fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
                     };
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(RichText::new(name).color(p.text)).truncate());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.with_layout(widgets::end_layout(egui::Align::Center), |ui| {
                             if ui.small_button(tr!("scan-show")).clicked() {
                                 match item {
                                     HiddenItem::Scan(i) => objects[i].visible = true,
@@ -218,7 +229,8 @@ fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
                         });
                     });
                 }
-            });
+            },
+        );
     }
 }
 
@@ -226,42 +238,43 @@ fn contents(ui: &mut Ui, objects: &mut [SceneObject], design: &mut Design<'_>) {
 fn part_group(ui: &mut Ui, kind: PartKind, teeth: &[Fdi], design: &mut DesignObjects) {
     let p = widgets::palette(ui);
     let id = ui.make_persistent_id(("objects_part_group_open", kind));
-    let state =
+    let mut state =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
     let visible = teeth.iter().any(|t| design.shown(kind, *t));
-    let (_, header, _) = state
-        .show_header(ui, |ui| {
-            if check_box(ui, part_group_check_id(kind), visible)
-                .on_hover_text(tr!(if visible {
-                    "objects-hide-group"
-                } else {
-                    "objects-show-group"
-                }))
-                .clicked()
-            {
-                design.set_group(kind, !visible);
-            }
-            let label = ui.add(
-                egui::Label::new(RichText::new(kind.label()).color(if visible {
-                    p.text
-                } else {
-                    p.text_dim
-                }))
-                .sense(Sense::click()),
-            );
-            let label = if kind.has_opacity() {
-                widgets::hover_tooltip(label, &tr_logical!("objects-transparency-tip"))
+    let header = ui.horizontal(|ui| {
+        state.show_toggle_button(ui, widgets::collapsing_icon);
+        if check_box(ui, part_group_check_id(kind), visible)
+            .on_hover_text(tr!(if visible {
+                "objects-hide-group"
             } else {
-                label
-            };
-            ui.label(
-                RichText::new(teeth.len().to_string())
-                    .size(SIZE_SMALL)
-                    .color(p.text_dim),
-            );
+                "objects-show-group"
+            }))
+            .clicked()
+        {
+            design.set_group(kind, !visible);
+        }
+        let label = ui.add(
+            egui::Label::new(RichText::new(kind.label()).color(if visible {
+                p.text
+            } else {
+                p.text_dim
+            }))
+            .sense(Sense::click()),
+        );
+        let label = if kind.has_opacity() {
+            widgets::hover_tooltip(label, &tr_logical!("objects-transparency-tip"))
+        } else {
             label
-        })
-        .body(|ui| {
+        };
+        ui.label(
+            RichText::new(teeth.len().to_string())
+                .size(SIZE_SMALL)
+                .color(p.text_dim),
+        );
+        label
+    });
+    state.show_body_unindented(ui, |ui| {
+        widgets::indented(ui, |ui| {
             for &tooth in teeth {
                 ui.horizontal(|ui| {
                     let shown = design.shown(kind, tooth);
@@ -279,25 +292,29 @@ fn part_group(ui: &mut Ui, kind: PartKind, teeth: &[Fdi], design: &mut DesignObj
                 });
             }
         });
+    });
+    state.store(ui.ctx());
     if kind.has_opacity() {
         header.inner.context_menu(|ui| {
-            let mut transparency = 1.0 - design.opacity(kind);
-            ui.label(
-                RichText::new(tr!(
-                    "objects-group-transparency",
-                    group = kind.label_logical()
-                ))
-                .color(p.text),
-            );
-            if ui
-                .add(
-                    egui::Slider::new(&mut transparency, 0.0..=1.0)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                )
-                .changed()
-            {
-                design.set_opacity(kind, 1.0 - transparency);
-            }
+            ui.with_layout(widgets::panel_layout(), |ui| {
+                let mut transparency = 1.0 - design.opacity(kind);
+                ui.label(
+                    RichText::new(tr!(
+                        "objects-group-transparency",
+                        group = kind.label_logical()
+                    ))
+                    .color(p.text),
+                );
+                if ui
+                    .add(
+                        egui::Slider::new(&mut transparency, 0.0..=1.0)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    )
+                    .changed()
+                {
+                    design.set_opacity(kind, 1.0 - transparency);
+                }
+            });
         });
     }
 }
@@ -306,40 +323,41 @@ fn part_group(ui: &mut Ui, kind: PartKind, teeth: &[Fdi], design: &mut DesignObj
 fn group(ui: &mut Ui, role: ScanRole, count: usize, objects: &mut [SceneObject]) {
     let p = widgets::palette(ui);
     let id = ui.make_persistent_id(("objects_group_open", role));
-    let state =
+    let mut state =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
     let visible = objects::role_visible(objects, role).unwrap_or(false);
-    let (_, header, _) = state
-        .show_header(ui, |ui| {
-            if check_box(ui, group_check_id(role), visible)
-                .on_hover_text(tr!(if visible {
-                    "objects-hide-group"
+    let header = ui.horizontal(|ui| {
+        state.show_toggle_button(ui, widgets::collapsing_icon);
+        if check_box(ui, group_check_id(role), visible)
+            .on_hover_text(tr!(if visible {
+                "objects-hide-group"
+            } else {
+                "objects-show-group"
+            }))
+            .clicked()
+        {
+            objects::set_role_visible(objects, role, !visible);
+        }
+        let label = widgets::hover_tooltip(
+            ui.add(
+                egui::Label::new(RichText::new(i18n::scan_role(role)).color(if visible {
+                    p.text
                 } else {
-                    "objects-show-group"
+                    p.text_dim
                 }))
-                .clicked()
-            {
-                objects::set_role_visible(objects, role, !visible);
-            }
-            let label = widgets::hover_tooltip(
-                ui.add(
-                    egui::Label::new(RichText::new(i18n::scan_role(role)).color(if visible {
-                        p.text
-                    } else {
-                        p.text_dim
-                    }))
-                    .sense(Sense::click()),
-                ),
-                &tr_logical!("objects-transparency-tip"),
-            );
-            ui.label(
-                RichText::new(count.to_string())
-                    .size(SIZE_SMALL)
-                    .color(p.text_dim),
-            );
-            label
-        })
-        .body(|ui| {
+                .sense(Sense::click()),
+            ),
+            &tr_logical!("objects-transparency-tip"),
+        );
+        ui.label(
+            RichText::new(count.to_string())
+                .size(SIZE_SMALL)
+                .color(p.text_dim),
+        );
+        label
+    });
+    state.show_body_unindented(ui, |ui| {
+        widgets::indented(ui, |ui| {
             for (index, obj) in objects.iter_mut().enumerate() {
                 if obj.role != role {
                     continue;
@@ -361,29 +379,33 @@ fn group(ui: &mut Ui, role: ScanRole, count: usize, objects: &mut [SceneObject])
                 });
             }
         });
+    });
+    state.store(ui.ctx());
     header.inner.context_menu(|ui| {
-        let with_role = || objects.iter().filter(|o| o.role == role);
-        let mut opacity = with_role().map(|o| o.opacity).sum::<f32>() / count as f32;
-        let mut transparency = 1.0 - opacity;
-        ui.label(
-            RichText::new(tr!(
-                "objects-group-transparency",
-                group = i18n::scan_role_logical(role)
-            ))
-            .color(p.text),
-        );
-        if ui
-            .add(
-                egui::Slider::new(&mut transparency, 0.0..=1.0)
-                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-            )
-            .changed()
-        {
-            opacity = 1.0 - transparency;
-            for obj in objects.iter_mut().filter(|o| o.role == role) {
-                obj.opacity = opacity;
+        ui.with_layout(widgets::panel_layout(), |ui| {
+            let with_role = || objects.iter().filter(|o| o.role == role);
+            let mut opacity = with_role().map(|o| o.opacity).sum::<f32>() / count as f32;
+            let mut transparency = 1.0 - opacity;
+            ui.label(
+                RichText::new(tr!(
+                    "objects-group-transparency",
+                    group = i18n::scan_role_logical(role)
+                ))
+                .color(p.text),
+            );
+            if ui
+                .add(
+                    egui::Slider::new(&mut transparency, 0.0..=1.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                )
+                .changed()
+            {
+                opacity = 1.0 - transparency;
+                for obj in objects.iter_mut().filter(|o| o.role == role) {
+                    obj.opacity = opacity;
+                }
             }
-        }
+        });
     });
 }
 
@@ -558,5 +580,81 @@ mod tests {
         assert!(objects[1].visible, "the other group stays shown");
         click(&ctx, &mut scene, group_check_id(ScanRole::Upper));
         assert!(scene.objects.iter().all(|o| o.visible));
+    }
+
+    #[test]
+    fn arabic_anchors_objects_panel_on_right_with_checkbox_right_of_count() {
+        let viewport = Rect::from_min_size(pos2(0.0, 32.0), vec2(1200.0, 706.0));
+        let collect = |lang: i18n::Language| {
+            i18n::with_language(lang, || {
+                let ctx = egui::Context::default();
+                let _ = crate::bidi::install_arabic_font(&ctx);
+                let mut scene = Scene {
+                    objects: vec![scan(1, ScanRole::Upper), scan(2, ScanRole::Upper)],
+                    ..Scene::default()
+                };
+                // First frame is egui::Area's sizing pass; second frame paints shapes.
+                let mut count_rect = None;
+                for _ in 0..2 {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let design = Design {
+                                objects: &mut scene.design,
+                                parts: &scene.parts,
+                            };
+                            show(
+                                ui,
+                                viewport,
+                                viewport.bottom() - 100.0,
+                                &mut scene.objects,
+                                design,
+                            );
+                        },
+                    );
+                    fn find_text(shape: &egui::Shape, needle: &str, out: &mut Option<Rect>) {
+                        match shape {
+                            egui::Shape::Text(t) if t.galley.text() == needle => {
+                                *out = Some(t.galley.rect.translate(t.pos.to_vec2()));
+                            }
+                            egui::Shape::Vec(children) => {
+                                for c in children {
+                                    find_text(c, needle, out);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    count_rect = None;
+                    for s in &output.shapes {
+                        find_text(&s.shape, "2", &mut count_rect);
+                    }
+                    output.textures_delta.clear();
+                }
+                let check_rect = ctx
+                    .read_response(group_check_id(ScanRole::Upper))
+                    .expect("group checkbox")
+                    .rect;
+                (
+                    origin(viewport),
+                    check_rect,
+                    count_rect.expect("count text"),
+                )
+            })
+        };
+
+        let (en_origin, en_check, en_count) = collect(i18n::Language::English);
+        assert_eq!(en_origin.x, viewport.left() + INSET);
+        assert!(en_check.center().x < en_count.center().x);
+
+        let (ar_origin, ar_check, ar_count) = collect(i18n::Language::Arabic);
+        assert_eq!(ar_origin.x + WIDTH, viewport.right() - INSET);
+        assert!(
+            ar_check.center().x > ar_count.center().x,
+            "Arabic group checkbox ({ar_check:?}) must be right of count ({ar_count:?})"
+        );
     }
 }

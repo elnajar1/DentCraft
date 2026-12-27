@@ -141,24 +141,46 @@ pub fn rasterise(icon: Icon, px: u32, dark: bool) -> Result<ColorImage, String> 
     )
 }
 
-/// Textures already rasterised, by icon, pixel size and theme (dark or not).
+/// Whether `icon` is a directional arrow that mirrors horizontally in right-to-left layouts.
+pub fn mirrors_in_rtl(icon: Icon) -> bool {
+    matches!(
+        icon,
+        Icon::ChevronRight | Icon::Back | Icon::Next | Icon::Skip | Icon::Undo | Icon::Redo
+    )
+}
+
+fn flip_horizontal(image: &mut ColorImage) {
+    let [w, h] = image.size;
+    for y in 0..h {
+        image.pixels[y * w..(y + 1) * w].reverse();
+    }
+}
+
+/// Textures already rasterised, by icon, pixel size, theme (dark or not) and horizontal flip.
 #[derive(Clone, Default)]
-struct Cache(HashMap<(Icon, u32, bool), TextureHandle>);
+struct Cache(HashMap<(Icon, u32, bool, bool), TextureHandle>);
 
 /// The texture of `icon` at `px` pixels in the current theme, rasterised on first use.
-fn texture(ctx: &Context, icon: Icon, px: u32) -> Option<TextureHandle> {
+fn texture(ctx: &Context, icon: Icon, px: u32, flip: bool) -> Option<TextureHandle> {
     // A mask is the same in either theme.
     let dark = coloured(icon) && ctx.theme() == egui::Theme::Dark;
-    let key = (icon, px, dark);
+    let key = (icon, px, dark, flip);
     let id = Id::unique("dentcraft-icon-textures");
     if let Some(handle) = ctx.data(|d| d.get_temp::<Cache>(id).and_then(|c| c.0.get(&key).cloned()))
     {
         return Some(handle);
     }
-    let image = rasterise(icon, px, dark)
+    let mut image = rasterise(icon, px, dark)
         .inspect_err(|err| eprintln!("icon {icon:?} does not render: {err}"))
         .ok()?;
-    let name = format!("icon {icon:?} {px}{}", if dark { " dark" } else { "" });
+    if flip {
+        flip_horizontal(&mut image);
+    }
+    let name = format!(
+        "icon {icon:?} {px}{}{}",
+        if dark { " dark" } else { "" },
+        if flip { " rtl" } else { "" }
+    );
     let handle = ctx.load_texture(name, image, Default::default());
     ctx.data_mut(|d| {
         d.get_temp_mut_or_default::<Cache>(id)
@@ -170,7 +192,7 @@ fn texture(ctx: &Context, icon: Icon, px: u32) -> Option<TextureHandle> {
 
 /// Draws `icon` as large as fits in `rect`, centred and aligned to the pixel grid: a monochrome
 /// icon tinted `ink`, a coloured one in its own colours at the opacity of `ink`, so a disabled
-/// command's faded ink fades its icon too.
+/// command's faded ink fades its icon too. Directional arrows mirror horizontally in Arabic.
 pub fn paint(painter: &egui::Painter, icon: Icon, rect: Rect, ink: Color32) {
     let ppp = painter.pixels_per_point();
     let px = (rect.width().min(rect.height()) * ppp).round().max(1.0);
@@ -182,7 +204,8 @@ pub fn paint(painter: &egui::Painter, icon: Icon, rect: Rect, ink: Color32) {
     } else {
         ink
     };
-    if let Some(texture) = texture(painter.ctx(), icon, px as u32) {
+    let flip = mirrors_in_rtl(icon) && crate::i18n::is_rtl();
+    if let Some(texture) = texture(painter.ctx(), icon, px as u32, flip) {
         painter.image(
             texture.id(),
             Rect::from_min_size(min, vec2(side, side)),
@@ -326,5 +349,39 @@ mod tests {
                 assert_ne!(source(*a), source(*b), "{a:?} and {b:?} draw the same");
             }
         }
+    }
+
+    #[test]
+    fn only_directional_arrows_mirror_in_rtl() {
+        for arrow in [
+            Icon::ChevronRight,
+            Icon::Back,
+            Icon::Next,
+            Icon::Skip,
+            Icon::Undo,
+            Icon::Redo,
+        ] {
+            assert!(mirrors_in_rtl(arrow), "{arrow:?} should mirror in RTL");
+        }
+        for fixed in [
+            Icon::Check,
+            Icon::Close,
+            Icon::Eye,
+            Icon::EyeOff,
+            Icon::Save,
+            Icon::Margin,
+            Icon::Anatomy,
+            Icon::ChevronDown,
+            Icon::View(ViewPreset::Occlusal),
+            Icon::Workspace(Workspace::CrownBridge),
+        ] {
+            assert!(!mirrors_in_rtl(fixed), "{fixed:?} must not mirror in RTL");
+        }
+        let mut flipped = rasterise(Icon::ChevronRight, 16, false).unwrap();
+        let original = flipped.clone();
+        flip_horizontal(&mut flipped);
+        assert_ne!(flipped.pixels, original.pixels);
+        flip_horizontal(&mut flipped);
+        assert_eq!(flipped.pixels, original.pixels);
     }
 }

@@ -2,12 +2,177 @@
 
 use dentcraft_render::ViewPreset;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, Sense, Stroke,
-    TextStyle, Ui, Vec2, WidgetText, vec2,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Pos2, Rect, Response,
+    Sense, Stroke, TextStyle, Ui, Vec2, WidgetText, vec2,
 };
 
 use crate::theme::{Palette, RADIUS_SM, SIZE_SMALL, ThemeKind};
 use crate::workspace::Workspace;
+
+/// Top-down panel layout aligned to the reading start (`Min` in LTR, `Max` in RTL).
+/// Inside a `Ui` with this layout, `ui.horizontal` and `ui.horizontal_wrapped` place widgets
+/// from right to left automatically in Arabic.
+pub fn panel_layout() -> Layout {
+    Layout::top_down(if crate::i18n::is_rtl() {
+        Align::Max
+    } else {
+        Align::Min
+    })
+}
+
+/// Horizontal layout flowing in reading order: left-to-right in LTR, right-to-left in RTL.
+pub fn row_layout(cross: Align) -> Layout {
+    if crate::i18n::is_rtl() {
+        Layout::right_to_left(cross)
+    } else {
+        Layout::left_to_right(cross)
+    }
+}
+
+/// Horizontal layout anchored at the trailing edge of a row: right-to-left in LTR,
+/// left-to-right in RTL. Use for trailing values, buttons and status items.
+pub fn end_layout(cross: Align) -> Layout {
+    if crate::i18n::is_rtl() {
+        Layout::left_to_right(cross)
+    } else {
+        Layout::right_to_left(cross)
+    }
+}
+
+/// Horizontal wrapping row flowing in reading order (left-to-right in LTR, right-to-left in RTL).
+/// `egui::Ui::horizontal_wrapped` always lays out left-to-right, so mirrored panels use this.
+pub fn horizontal_wrapped<R>(
+    ui: &mut Ui,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    if !crate::i18n::is_rtl() {
+        return ui.horizontal_wrapped(add);
+    }
+    let initial_size = vec2(
+        ui.available_size_before_wrap().x,
+        ui.spacing().interact_size.y,
+    );
+    ui.allocate_ui_with_layout(
+        initial_size,
+        Layout::right_to_left(Align::Center).with_main_wrap(true),
+        add,
+    )
+}
+
+/// Expander arrow for collapsible headers: points right when closed in LTR, left when closed
+/// in RTL, and rotates smoothly to point down when open.
+pub fn collapsing_icon(ui: &mut Ui, openness: f32, response: &Response) {
+    let stroke = ui.style().interact(response).fg_stroke;
+    let rect = response.rect;
+    let center = rect.center();
+    let r = rect.width().min(rect.height()) * 0.3;
+    let (angle, base) = if crate::i18n::is_rtl() {
+        (
+            -openness * std::f32::consts::FRAC_PI_2,
+            [vec2(r * 0.6, r), vec2(-r * 0.8, 0.0), vec2(r * 0.6, -r)],
+        )
+    } else {
+        (
+            openness * std::f32::consts::FRAC_PI_2,
+            [vec2(-r * 0.6, -r), vec2(r * 0.8, 0.0), vec2(-r * 0.6, r)],
+        )
+    };
+    let rot = egui::emath::Rot2::from_angle(angle);
+    let points: Vec<Pos2> = base.into_iter().map(|v| center + rot * v).collect();
+    ui.painter().add(egui::Shape::convex_polygon(
+        points,
+        stroke.color,
+        Stroke::NONE,
+    ));
+}
+
+/// Indents `add` from the reading start (left in LTR, right in RTL), preserving [`panel_layout`].
+pub fn indented<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let indent = ui.spacing().indent.round().clamp(0.0, 48.0) as i8;
+    let margin = if crate::i18n::is_rtl() {
+        egui::Margin {
+            left: 0,
+            right: indent,
+            top: 0,
+            bottom: 0,
+        }
+    } else {
+        egui::Margin {
+            left: indent,
+            right: 0,
+            top: 0,
+            bottom: 0,
+        }
+    };
+    egui::Frame::new()
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.with_layout(panel_layout(), add).inner
+        })
+        .inner
+}
+
+/// Collapsible section with a direction-aware expander arrow and reading-start indentation.
+pub fn collapsing(
+    ui: &mut Ui,
+    id_salt: impl egui::AsIdSalt,
+    heading: impl Into<WidgetText>,
+    default_open: bool,
+    add_body: impl FnOnce(&mut Ui),
+) {
+    let id = ui.make_persistent_id(id_salt);
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        id,
+        default_open,
+    );
+    ui.horizontal(|ui| {
+        state.show_toggle_button(ui, collapsing_icon);
+        let label = ui
+            .add(egui::Label::new(heading).sense(Sense::click()))
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if label.clicked() {
+            state.toggle(ui);
+        }
+    });
+    state.show_body_unindented(ui, |ui| {
+        indented(ui, add_body);
+    });
+    state.store(ui.ctx());
+}
+
+/// Checkbox with the box at the reading start (left in LTR, right in RTL).
+pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: impl Into<WidgetText>) -> Response {
+    if !crate::i18n::is_rtl() {
+        return ui.checkbox(checked, text);
+    }
+    let ltr_parent = ui.layout().main_dir() == egui::Direction::LeftToRight;
+    ui.horizontal(|ui| {
+        if ltr_parent {
+            let lbl = ui
+                .add(egui::Label::new(text).sense(Sense::click()))
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let mut r = ui.add(egui::Checkbox::without_text(checked));
+            if lbl.clicked() {
+                *checked = !*checked;
+                r.mark_changed();
+            }
+            r.union(lbl)
+        } else {
+            let mut r = ui.add(egui::Checkbox::without_text(checked));
+            let lbl = ui
+                .add(egui::Label::new(text).sense(Sense::click()))
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if lbl.clicked() {
+                *checked = !*checked;
+                r.mark_changed();
+            }
+            r.union(lbl)
+        }
+    })
+    .inner
+}
 
 /// Palette of the theme `ui` is drawn with.
 pub fn palette(ui: &Ui) -> Palette {
@@ -192,16 +357,16 @@ pub fn small_icon_button(
             egui::StrokeKind::Inside,
         );
         let start_x = rect.center().x - content_w * 0.5;
-        let icon_rect = Rect::from_center_size(
-            Pos2::new(start_x + icon_side * 0.5, rect.center().y),
-            Vec2::splat(icon_side),
-        );
+        let (icon_cx, text_x) = if crate::i18n::is_rtl() {
+            (start_x + galley.size().x + gap + icon_side * 0.5, start_x)
+        } else {
+            (start_x + icon_side * 0.5, start_x + icon_side + gap)
+        };
+        let icon_rect =
+            Rect::from_center_size(Pos2::new(icon_cx, rect.center().y), Vec2::splat(icon_side));
         paint_icon(painter, icon, icon_rect, ink);
         painter.galley(
-            Pos2::new(
-                start_x + icon_side + gap,
-                rect.center().y - galley.size().y * 0.5,
-            ),
+            Pos2::new(text_x, rect.center().y - galley.size().y * 0.5),
             galley,
             ink,
         );
@@ -410,7 +575,9 @@ pub fn hover_tooltip(response: Response, logical_text: &str) -> Response {
         ui.set_max_width(width);
         let font_id = TextStyle::Body.resolve(ui.style());
         let color = ui.visuals().text_color();
-        wrapped_label(ui, &text, font_id, color);
+        ui.with_layout(panel_layout(), |ui| {
+            wrapped_label(ui, &text, font_id, color);
+        });
     })
 }
 
