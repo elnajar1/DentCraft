@@ -1407,10 +1407,14 @@ mod tests {
 
     #[test]
     fn library_switch_to_a_broken_folder_shows_its_error_and_parametric_goes_back() {
-        let dir = std::env::temp_dir().join(format!(
+        // A parent folder of its own: the library list scans the chosen folder's siblings, and
+        // other tests create library folders in the shared temp folder at the same time.
+        let parent = std::env::temp_dir().join(format!(
             "dentcraft-anatomy-step-broken-library-{}",
             std::process::id()
         ));
+        let dir = parent.join("broken");
+        let _ = std::fs::remove_dir_all(&parent);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("library.json"), "not a manifest").unwrap();
         let case = Case::new("x");
@@ -1429,7 +1433,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
             step.update(frame(&case));
         }
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&parent).unwrap();
         let card = step.card(&case, t(11), false, None);
         let error = card
             .library_error
@@ -1565,6 +1569,7 @@ mod tests {
             forward: Some(DVec3::Y),
             min_occlusal: 0.05,
             min_wall: 0.05,
+            library: 0,
         };
         let outcome = run(
             key,
