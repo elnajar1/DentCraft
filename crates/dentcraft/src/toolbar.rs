@@ -164,9 +164,29 @@ const SLOTS: [(Slot, f32, bool); 10] = [
     (Slot::MapsMenu, MENU_BUTTON_WIDTH, false),
 ];
 
-/// The toolbar panel in the top-left corner of `viewport`, and the rectangle of each slot.
+/// The toolbar panel at the top of `viewport` (top-left in LTR, top-right in RTL), and the
+/// rectangle of each slot in reading order.
 pub fn toolbar_layout(viewport: Rect) -> (Rect, Vec<(Slot, Rect)>) {
     let top = viewport.top() + INSET;
+    if i18n::is_rtl() {
+        let mut x = viewport.right() - INSET - PAD;
+        let mut slots = Vec::with_capacity(SLOTS.len());
+        for (n, (slot, width, divider)) in SLOTS.into_iter().enumerate() {
+            if divider {
+                x -= DIVIDER - GAP;
+            } else if n > 0 {
+                x -= GAP;
+            }
+            let rect = Rect::from_min_size(pos2(x - width, top + PAD), vec2(width, BUTTON));
+            slots.push((slot, rect));
+            x = rect.left();
+        }
+        let panel = Rect::from_min_max(
+            pos2(x - PAD, top),
+            pos2(viewport.right() - INSET, top + HEIGHT),
+        );
+        return (panel, slots);
+    }
     let mut x = viewport.left() + INSET + PAD;
     let mut slots = Vec::with_capacity(SLOTS.len());
     for (n, (slot, width, divider)) in SLOTS.into_iter().enumerate() {
@@ -186,14 +206,20 @@ pub fn toolbar_layout(viewport: Rect) -> (Rect, Vec<(Slot, Rect)>) {
     (panel, slots)
 }
 
-/// The view cluster panel in the bottom-right corner of `viewport`, and a button per view.
+/// The view cluster panel at the bottom of `viewport` (bottom-right in LTR, bottom-left in RTL),
+/// and a button per view.
 pub fn view_cluster_layout(viewport: Rect) -> (Rect, Vec<(ViewPreset, Rect)>) {
     let n = ViewPreset::ALL.len() as f32;
     let size = vec2(
         n * VIEW_BUTTON + (n - 1.0) * GAP + 2.0 * PAD,
         VIEW_BUTTON + 2.0 * PAD,
     );
-    let panel = Rect::from_min_size(viewport.max - vec2(INSET, INSET) - size, size);
+    let min = if i18n::is_rtl() {
+        pos2(viewport.left() + INSET, viewport.bottom() - INSET - size.y)
+    } else {
+        viewport.max - vec2(INSET, INSET) - size
+    };
+    let panel = Rect::from_min_size(min, size);
     let buttons = ViewPreset::ALL
         .into_iter()
         .enumerate()
@@ -236,7 +262,8 @@ impl ToolbarView<'_> {
         floating_panel(ui, panel, ui.scope_id().with("toolbar_panel"));
         let p = widgets::palette(ui);
         for pair in slots.windows(2) {
-            let (left, right) = (pair[0].1, pair[1].1);
+            let (a, b) = (pair[0].1, pair[1].1);
+            let (left, right) = if a.left() <= b.left() { (a, b) } else { (b, a) };
             if right.left() - left.right() > GAP {
                 let x = (left.right() + right.left()) * 0.5;
                 ui.painter().vline(
@@ -246,6 +273,11 @@ impl ToolbarView<'_> {
                 );
             }
         }
+        let menu_align = if i18n::is_rtl() {
+            RectAlign::BOTTOM_END
+        } else {
+            RectAlign::BOTTOM_START
+        };
         for (slot, rect) in slots {
             match slot {
                 Slot::Workspace => workspace_switcher(ui, rect, self.workspace_menu),
@@ -302,7 +334,7 @@ impl ToolbarView<'_> {
                     let response = menu_button(ui, rect, "design", &tr!("toolbar-design"), false)
                         .on_hover_text(tr!("toolbar-design-tip"));
                     egui::Popup::menu(&response)
-                        .align(RectAlign::BOTTOM_START)
+                        .align(menu_align)
                         .gap(4.0)
                         .show(|ui| self.design_menu(ui, &mut command));
                 }
@@ -312,7 +344,7 @@ impl ToolbarView<'_> {
                         &tr_logical!("toolbar-tools-tip"),
                     );
                     egui::Popup::menu(&response)
-                        .align(RectAlign::BOTTOM_START)
+                        .align(menu_align)
                         .gap(4.0)
                         .show(|ui| self.tools_menu(ui, &mut command));
                 }
@@ -328,7 +360,7 @@ impl ToolbarView<'_> {
                         &tr_logical!("toolbar-maps-tip"),
                     );
                     egui::Popup::menu(&response)
-                        .align(RectAlign::BOTTOM_START)
+                        .align(menu_align)
                         .gap(4.0)
                         .show(|ui| self.maps_menu(ui, &mut command));
                 }
@@ -595,12 +627,20 @@ pub(crate) fn floating_panel(ui: &Ui, rect: Rect, id: Id) {
 
 /// The strip leaves the view cluster and orientation gizmo unobstructed.
 pub fn expert_rect(viewport: Rect) -> Rect {
-    Rect::from_min_max(
-        pos2(viewport.left() + 170.0, viewport.bottom() - 52.0),
-        pos2(
+    let (left, right) = if i18n::is_rtl() {
+        (
+            view_cluster_layout(viewport).0.right() + INSET,
+            viewport.right() - 170.0,
+        )
+    } else {
+        (
+            viewport.left() + 170.0,
             view_cluster_layout(viewport).0.left() - INSET,
-            viewport.bottom() - 8.0,
-        ),
+        )
+    };
+    Rect::from_min_max(
+        pos2(left, viewport.bottom() - 52.0),
+        pos2(right, viewport.bottom() - 8.0),
     )
 }
 
@@ -638,76 +678,83 @@ pub fn expert_strip(
     let panel = panel.intersect(viewport);
     floating_panel(ui, panel, ui.scope_id().with("expert_panel"));
     let mut command = None;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(panel.shrink(4.0)), |ui| {
-        ui.set_clip_rect(panel.shrink(2.0));
-        if reveal < 0.05 {
-            ui.painter().text(
-                panel.center(),
-                Align2::CENTER_CENTER,
-                tr!("mode-expert"),
-                FontId::proportional(SIZE_SMALL),
-                widgets::palette(ui).text_dim,
-            );
-            return;
-        }
-        ui.horizontal(|ui| {
-            if widgets::small_button(ui, &tr!("expert-pin"), true, *pinned)
-                .on_hover_text(tr!("expert-pin-tip"))
-                .clicked()
-            {
-                *pinned = !*pinned;
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(panel.shrink(4.0))
+            .layout(widgets::panel_layout()),
+        |ui| {
+            ui.set_clip_rect(panel.shrink(2.0));
+            if reveal < 0.05 {
+                ui.painter().text(
+                    panel.center(),
+                    Align2::CENTER_CENTER,
+                    tr!("mode-expert"),
+                    FontId::proportional(SIZE_SMALL),
+                    widgets::palette(ui).text_dim,
+                );
+                return;
             }
-            egui::ScrollArea::horizontal()
-                .id_salt("expert_steps")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if let Some(action) = selection_commands(ui, selection) {
-                            command = Some(action);
-                        }
-                        let next = session
-                            .steps()
-                            .iter()
-                            .enumerate()
-                            .find(|(i, s)| {
-                                s.id.has_tools()
-                                    && !matches!(
-                                        session.status(*i),
-                                        dentcraft_workflow::StepStatus::Done
-                                            | dentcraft_workflow::StepStatus::Skipped
+            ui.horizontal(|ui| {
+                if widgets::small_button(ui, &tr!("expert-pin"), true, *pinned)
+                    .on_hover_text(tr!("expert-pin-tip"))
+                    .clicked()
+                {
+                    *pinned = !*pinned;
+                }
+                egui::ScrollArea::horizontal()
+                    .id_salt("expert_steps")
+                    .show(ui, |ui| {
+                        ui.with_layout(widgets::row_layout(egui::Align::Center), |ui| {
+                            if let Some(action) = selection_commands(ui, selection) {
+                                command = Some(action);
+                            }
+                            let next = session
+                                .steps()
+                                .iter()
+                                .enumerate()
+                                .find(|(i, s)| {
+                                    s.id.has_tools()
+                                        && !matches!(
+                                            session.status(*i),
+                                            dentcraft_workflow::StepStatus::Done
+                                                | dentcraft_workflow::StepStatus::Skipped
+                                        )
+                                })
+                                .map(|(i, _)| i);
+                            for (index, step) in session
+                                .steps()
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, step)| step.id.has_tools())
+                            {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(BUTTON), Sense::hover());
+                                // Include the index: some planned steps share an icon.
+                                ui.push_id(index, |ui| {
+                                    if tool_button(
+                                        ui,
+                                        rect,
+                                        step_icon(step.id),
+                                        workflow_panel::reachable(session, index),
+                                        next == Some(index),
                                     )
-                            })
-                            .map(|(i, _)| i);
-                        for (index, step) in session
-                            .steps()
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, step)| step.id.has_tools())
-                        {
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(BUTTON), Sense::hover());
-                            // Include the index: some planned steps share an icon.
-                            ui.push_id(index, |ui| {
-                                if tool_button(
-                                    ui,
-                                    rect,
-                                    step_icon(step.id),
-                                    workflow_panel::reachable(session, index),
-                                    next == Some(index),
-                                )
-                                .on_hover_text(workflow_panel::step_title(step.id))
+                                    .on_hover_text(workflow_panel::step_title(step.id))
+                                    .clicked()
+                                    {
+                                        command = Some(Command::Step(StepAction::GoTo(index)));
+                                    }
+                                });
+                            }
+                            if widgets::small_button(ui, &tr!("tools-measure"), true, false)
                                 .clicked()
-                                {
-                                    command = Some(Command::Step(StepAction::GoTo(index)));
-                                }
-                            });
-                        }
-                        if widgets::small_button(ui, &tr!("tools-measure"), true, false).clicked() {
-                            command = Some(Command::Measure);
-                        }
+                            {
+                                command = Some(Command::Measure);
+                            }
+                        });
                     });
-                });
-        });
-    });
+            });
+        },
+    );
     command
 }
 
@@ -720,48 +767,51 @@ pub fn context_menu(
     selection: &crate::selection::Actions,
 ) -> Option<Command> {
     ui.set_min_width(230.0);
-    let mut command =
-        workflow_panel::navigation(ui, session, has_jaw_scan, has_units).map(Command::Step);
-    ui.separator();
-    if ui.button(tr!("context-fit-view")).clicked() {
-        command = Some(Command::Fit);
-    }
-    if ui
-        .add_enabled(has_units, egui::Button::new(tr!("context-fit-tooth")))
-        .clicked()
-    {
-        command = Some(Command::FitTooth);
-    }
-    if expert {
-        if let Some(action) = selection_commands(ui, selection) {
-            command = Some(action);
-        }
+    ui.with_layout(widgets::panel_layout(), |ui| {
+        let mut command =
+            workflow_panel::navigation(ui, session, has_jaw_scan, has_units).map(Command::Step);
         ui.separator();
-        for (index, step) in session
-            .steps()
-            .iter()
-            .enumerate()
-            .filter(|(_, step)| step.id.has_tools())
+        if ui.button(tr!("context-fit-view")).clicked() {
+            command = Some(Command::Fit);
+        }
+        if ui
+            .add_enabled(has_units, egui::Button::new(tr!("context-fit-tooth")))
+            .clicked()
         {
-            if ui
-                .add_enabled(
-                    workflow_panel::reachable(session, index),
-                    egui::Button::new(workflow_panel::step_title(step.id)),
-                )
-                .clicked()
+            command = Some(Command::FitTooth);
+        }
+        if expert {
+            if let Some(action) = selection_commands(ui, selection) {
+                command = Some(action);
+            }
+            ui.separator();
+            for (index, step) in session
+                .steps()
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| step.id.has_tools())
             {
-                command = Some(Command::Step(StepAction::GoTo(index)));
+                if ui
+                    .add_enabled(
+                        workflow_panel::reachable(session, index),
+                        egui::Button::new(workflow_panel::step_title(step.id)),
+                    )
+                    .clicked()
+                {
+                    command = Some(Command::Step(StepAction::GoTo(index)));
+                }
+            }
+            ui.separator();
+            if ui.button(tr!("tools-measure")).clicked() {
+                command = Some(Command::Measure);
             }
         }
-        ui.separator();
-        if ui.button(tr!("tools-measure")).clicked() {
-            command = Some(Command::Measure);
+        if command.is_some() {
+            ui.close();
         }
-    }
-    if command.is_some() {
-        ui.close();
-    }
-    command
+        command
+    })
+    .inner
 }
 
 /// The same selected-object actions in the strip and scene menu. No destructive geometry edit.
@@ -849,6 +899,12 @@ fn mode_switch(ui: &mut Ui, rect: Rect, expert: bool) -> bool {
     let mid_x = rect.center().x;
     let left_rect = Rect::from_min_max(rect.min, pos2(mid_x, rect.bottom())).shrink(2.0);
     let right_rect = Rect::from_min_max(pos2(mid_x, rect.top()), rect.max).shrink(2.0);
+    let rtl = i18n::is_rtl();
+    let (guided_rect, expert_rect) = if rtl {
+        (right_rect, left_rect)
+    } else {
+        (left_rect, right_rect)
+    };
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -861,8 +917,8 @@ fn mode_switch(ui: &mut Ui, rect: Rect, expert: bool) -> bool {
         );
         let hover_pos = ui.input(|i| i.pointer.hover_pos());
         for (seg_rect, label, active) in [
-            (left_rect, tr!("mode-guided"), !expert),
-            (right_rect, tr!("mode-expert"), expert),
+            (guided_rect, tr!("mode-guided"), !expert),
+            (expert_rect, tr!("mode-expert"), expert),
         ] {
             let hovered = !active && hover_pos.is_some_and(|pos| seg_rect.contains(pos));
             let (fill, ink) = if active {
@@ -893,10 +949,12 @@ fn mode_switch(ui: &mut Ui, rect: Rect, expert: bool) -> bool {
     }
     match response.interact_pointer_pos() {
         Some(pos) => {
+            let clicked_guided = if rtl { pos.x >= mid_x } else { pos.x <= mid_x };
+            let clicked_expert = if rtl { pos.x <= mid_x } else { pos.x >= mid_x };
             if expert {
-                pos.x <= mid_x
+                clicked_guided
             } else {
-                pos.x >= mid_x
+                clicked_expert
             }
         }
         None => true,
@@ -916,18 +974,20 @@ fn menu_button(ui: &mut Ui, rect: Rect, id_key: &str, label: &str, active: bool)
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(RADIUS_SM), fill);
     let galley = painter.layout_no_wrap(label.to_owned(), FontId::proportional(SIZE_BODY), ink);
-    let text_pos = pos2(rect.left() + 9.0, rect.center().y - galley.size().y * 0.5);
+    let (text_x, arrow_x) = if i18n::is_rtl() {
+        (rect.right() - 9.0 - galley.size().x, rect.left() + 11.0)
+    } else {
+        (rect.left() + 9.0, rect.right() - 11.0)
+    };
+    let text_pos = pos2(text_x, rect.center().y - galley.size().y * 0.5);
     painter.galley(text_pos, galley, ink);
-    let arrow = Rect::from_center_size(
-        pos2(rect.right() - 11.0, rect.center().y),
-        Vec2::splat(12.0),
-    );
+    let arrow = Rect::from_center_size(pos2(arrow_x, rect.center().y), Vec2::splat(12.0));
     paint_icon(painter, Icon::ChevronDown, arrow, ink);
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// A row of a toolbar menu: icon, label and, on the right, its shortcut. A disabled row shows
-/// its disabled hover text and cannot be clicked.
+/// A row of a toolbar menu: icon, label and, at the trailing edge, its shortcut. A disabled row
+/// shows its disabled hover text and cannot be clicked.
 fn menu_item(
     ui: &mut Ui,
     icon: Icon,
@@ -946,21 +1006,37 @@ fn menu_item(
             let (fill, ink) = widgets::button_colors(&p, &response, enabled, selected);
             let painter = ui.painter();
             painter.rect_filled(rect, CornerRadius::same(RADIUS_SM), fill);
-            let icon_rect = Rect::from_center_size(
-                pos2(rect.left() + 15.0, rect.center().y),
-                Vec2::splat(18.0),
-            );
+            let rtl = i18n::is_rtl();
+            let (icon_x, label_x, label_align, shortcut_x, shortcut_align) = if rtl {
+                (
+                    rect.right() - 15.0,
+                    rect.right() - 32.0,
+                    Align2::RIGHT_CENTER,
+                    rect.left() + 8.0,
+                    Align2::LEFT_CENTER,
+                )
+            } else {
+                (
+                    rect.left() + 15.0,
+                    rect.left() + 32.0,
+                    Align2::LEFT_CENTER,
+                    rect.right() - 8.0,
+                    Align2::RIGHT_CENTER,
+                )
+            };
+            let icon_rect =
+                Rect::from_center_size(pos2(icon_x, rect.center().y), Vec2::splat(18.0));
             paint_icon(painter, icon, icon_rect, ink);
             painter.text(
-                pos2(rect.left() + 32.0, rect.center().y),
-                Align2::LEFT_CENTER,
+                pos2(label_x, rect.center().y),
+                label_align,
                 label,
                 FontId::proportional(SIZE_BODY),
                 ink,
             );
             painter.text(
-                pos2(rect.right() - 8.0, rect.center().y),
-                Align2::RIGHT_CENTER,
+                pos2(shortcut_x, rect.center().y),
+                shortcut_align,
                 shortcut,
                 FontId::proportional(SIZE_SMALL),
                 p.text_dim,
@@ -975,7 +1051,7 @@ fn menu_item(
     .inner
 }
 
-/// The workspace switcher at the left end of the toolbar: the current workspace's icon and a
+/// The workspace switcher at the leading end of the toolbar: the current workspace's icon and a
 /// dropdown arrow; it opens the workspace menu below it. Adapted from SolidCraft's workspace
 /// switcher.
 fn workspace_switcher(ui: &mut Ui, block: Rect, menu: &mut WorkspaceMenu) {
@@ -992,12 +1068,15 @@ fn workspace_switcher(ui: &mut Ui, block: Rect, menu: &mut WorkspaceMenu) {
     let painter = ui.painter();
     let (fill, ink) = widgets::button_colors(&p, &response, true, menu.open);
     painter.rect_filled(block, CornerRadius::same(RADIUS_SM), fill);
-    let icon = Rect::from_center_size(
-        pos2(block.left() + BUTTON * 0.5, block.center().y),
-        Vec2::splat(BUTTON - 8.0),
-    );
+    let rtl = i18n::is_rtl();
+    let (icon_x, arrow_x) = if rtl {
+        (block.right() - BUTTON * 0.5, block.left() + 8.0)
+    } else {
+        (block.left() + BUTTON * 0.5, block.right() - 8.0)
+    };
+    let icon = Rect::from_center_size(pos2(icon_x, block.center().y), Vec2::splat(BUTTON - 8.0));
     paint_icon(painter, Icon::Workspace(current), icon, ink);
-    let arrow = pos2(block.right() - 8.0, block.center().y);
+    let arrow = pos2(arrow_x, block.center().y);
     painter.add(Shape::convex_polygon(
         vec![
             arrow + vec2(-3.5, -1.75),
@@ -1034,11 +1113,16 @@ fn workspace_switcher(ui: &mut Ui, block: Rect, menu: &mut WorkspaceMenu) {
     }
     let key_row = menu.key_row;
     let max_height = (ui.ctx().content_rect().bottom() - block.bottom() - 116.0).max(60.0);
+    let popup_align = if rtl {
+        RectAlign::BOTTOM_END
+    } else {
+        RectAlign::BOTTOM_START
+    };
     if picked.is_none() {
         picked = egui::Popup::from_response(&response)
             .open_bool(&mut menu.open)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .align(RectAlign::BOTTOM_START)
+            .align(popup_align)
             .align_alternatives(&[])
             .gap(PAD + 2.0)
             .frame(egui::Frame::popup(ui.style()).inner_margin(9))
@@ -1060,36 +1144,39 @@ fn workspace_switcher(ui: &mut Ui, block: Rect, menu: &mut WorkspaceMenu) {
 fn workspace_menu(ui: &mut Ui, key_row: Option<usize>, max_height: f32) -> Option<Workspace> {
     let p = widgets::palette(ui);
     ui.set_width(MENU_WIDTH);
-    ui.spacing_mut().item_spacing.y = 0.0;
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(tr!("workspace-heading"))
-            .size(SIZE_SMALL)
-            .color(p.text_dim),
-    );
-    ui.add_space(8.0);
-    let mut picked = None;
-    egui::ScrollArea::vertical()
-        .id_salt("workspace_menu_rows")
-        .max_height(max_height)
-        .show(ui, |ui| {
-            for (k, w) in Workspace::ALL.into_iter().enumerate() {
-                if workspace_row(ui, w, key_row == Some(k)) {
-                    picked = Some(w);
+    ui.with_layout(widgets::panel_layout(), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr!("workspace-heading"))
+                .size(SIZE_SMALL)
+                .color(p.text_dim),
+        );
+        ui.add_space(8.0);
+        let mut picked = None;
+        egui::ScrollArea::vertical()
+            .id_salt("workspace_menu_rows")
+            .max_height(max_height)
+            .show(ui, |ui| {
+                for (k, w) in Workspace::ALL.into_iter().enumerate() {
+                    if workspace_row(ui, w, key_row == Some(k)) {
+                        picked = Some(w);
+                    }
                 }
-            }
-        });
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(6.0);
-    widgets::wrapped_label(
-        ui,
-        &tr_logical!("workspace-footer"),
-        FontId::proportional(SIZE_SMALL),
-        p.text_dim,
-    );
-    ui.add_space(4.0);
-    picked
+            });
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        widgets::wrapped_label(
+            ui,
+            &tr_logical!("workspace-footer"),
+            FontId::proportional(SIZE_SMALL),
+            p.text_dim,
+        );
+        ui.add_space(4.0);
+        picked
+    })
+    .inner
 }
 
 /// One row of the workspace menu: accent stripe, icon tile, title with a status badge, the
@@ -1113,15 +1200,25 @@ fn workspace_row(ui: &mut Ui, w: Workspace, key_highlight: bool) -> bool {
     if current || (enabled && (response.hovered() || key_highlight)) {
         painter.rect_filled(r, CornerRadius::same(RADIUS_MD - 1), soft);
     }
-    painter.rect_filled(
+    let rtl = i18n::is_rtl();
+    let stripe = if rtl {
+        Rect::from_min_max(
+            pos2(r.right() - 6.0, r.top() + 7.0),
+            pos2(r.right() - 2.0, r.bottom() - 7.0),
+        )
+    } else {
         Rect::from_min_max(
             r.min + vec2(2.0, 7.0),
             pos2(r.left() + 6.0, r.bottom() - 7.0),
-        ),
-        CornerRadius::same(RADIUS_SM / 2),
-        accent,
-    );
-    let tile = Rect::from_center_size(pos2(r.left() + 40.0, r.center().y), Vec2::splat(44.0));
+        )
+    };
+    painter.rect_filled(stripe, CornerRadius::same(RADIUS_SM / 2), accent);
+    let tile_cx = if rtl {
+        r.right() - 40.0
+    } else {
+        r.left() + 40.0
+    };
+    let tile = Rect::from_center_size(pos2(tile_cx, r.center().y), Vec2::splat(44.0));
     let tile_fill = if planned { p.panel_header } else { soft };
     painter.rect_filled(tile, CornerRadius::same(RADIUS_LG + 1), tile_fill);
     let icon_ink = if enabled {
@@ -1132,25 +1229,57 @@ fn workspace_row(ui: &mut Ui, w: Workspace, key_highlight: bool) -> bool {
     paint_icon(painter, Icon::Workspace(w), tile.shrink(7.0), icon_ink);
 
     let text = if enabled { p.text } else { p.text_dim };
-    let x = r.left() + 74.0;
     let y = r.top() + 17.0;
     let title = painter.layout_no_wrap(w.title(), FontId::proportional(SIZE_HEADING), text);
-    let badge_x = x + title.size().x + 9.0;
-    semibold(painter, pos2(x, y - title.size().y * 0.5), title, text);
     let badge = painter.layout_no_wrap(
         status.label(),
         FontId::proportional(SIZE_SMALL),
         if current { p.on_accent } else { accent },
     );
-    let badge_rect = Rect::from_min_size(pos2(badge_x, y - 8.0), badge.size() + vec2(12.0, 3.0));
+    let badge_size = badge.size() + vec2(12.0, 3.0);
+    let (title_x, badge_x, text_max_w, right_edge, left_edge) = if rtl {
+        let right_edge = r.right() - 74.0;
+        let tx = right_edge - title.size().x;
+        let bx = tx - 9.0 - badge_size.x;
+        (
+            tx,
+            bx,
+            right_edge - r.left() - 6.0,
+            right_edge,
+            r.left() + 6.0,
+        )
+    } else {
+        let left_edge = r.left() + 74.0;
+        let bx = left_edge + title.size().x + 9.0;
+        (
+            left_edge,
+            bx,
+            r.right() - left_edge - 6.0,
+            r.right() - 6.0,
+            left_edge,
+        )
+    };
+    semibold(
+        painter,
+        pos2(title_x, y - title.size().y * 0.5),
+        title,
+        text,
+    );
+    let badge_rect = Rect::from_min_size(pos2(badge_x, y - 8.0), badge_size);
     let badge_fill = if current { accent } else { soft };
     painter.rect_filled(badge_rect, CornerRadius::same(RADIUS_LG), badge_fill);
     painter.galley(badge_rect.min + vec2(6.0, 1.5), badge, accent);
     let line = |content: String, y: f32| {
         let mut job = LayoutJob::simple_singleline(content, FontId::proportional(SIZE_BODY), text);
-        job.wrap.max_width = r.right() - x - 6.0;
+        job.wrap.max_width = text_max_w;
         job.wrap.max_rows = 1;
-        painter.galley(pos2(x, y), painter.layout_job(job), text);
+        let galley = painter.layout_job(job);
+        let gx = if rtl {
+            right_edge - galley.size().x
+        } else {
+            left_edge
+        };
+        painter.galley(pos2(gx, y), galley, text);
     };
     line(w.description(), r.top() + 29.0);
     if let Some(tabs) = w.tabs() {
@@ -1497,5 +1626,57 @@ mod tests {
             centre.viewport,
             "a click outside the panels must reach the viewport"
         );
+    }
+
+    #[test]
+    fn arabic_mirrors_toolbar_view_cluster_gizmo_and_mode_switch() {
+        i18n::with_language(i18n::Language::Arabic, || {
+            for viewport in viewports() {
+                let (toolbar, slots) = toolbar_layout(viewport);
+                let (cluster, _) = view_cluster_layout(viewport);
+                let gizmo = gizmo_rect(viewport);
+                let expert = expert_rect(viewport);
+                for panel in [toolbar, cluster, expert] {
+                    assert!(viewport.contains_rect(panel), "{panel:?} in {viewport:?}");
+                    assert!(!panel.intersects(gizmo), "{panel:?} on gizmo {gizmo:?}");
+                }
+                assert!(!toolbar.intersects(cluster));
+                assert!(!expert.intersects(cluster));
+                assert_eq!(
+                    toolbar.right_top(),
+                    pos2(viewport.right() - INSET, viewport.top() + INSET)
+                );
+                assert_eq!(
+                    cluster.left_bottom(),
+                    pos2(viewport.left() + INSET, viewport.bottom() - INSET)
+                );
+                assert!(gizmo.center().x > viewport.center().x);
+                // Slots flow right to left in Arabic.
+                for pair in slots.windows(2) {
+                    assert!(pair[0].1.left() > pair[1].1.right());
+                }
+            }
+            // Guided is on the right half and Expert on the left half of Mode switch in Arabic.
+            let guided_pos = |viewport| {
+                let (_, slots) = toolbar_layout(viewport);
+                let r = slots.iter().find(|s| s.0 == Slot::Mode).unwrap().1;
+                pos2(r.left() + r.width() * 0.75, r.center().y)
+            };
+            let expert_pos = |viewport| {
+                let (_, slots) = toolbar_layout(viewport);
+                let r = slots.iter().find(|s| s.0 == Slot::Mode).unwrap().1;
+                pos2(r.left() + r.width() * 0.25, r.center().y)
+            };
+            assert_eq!(click_at_with_mode(guided_pos, false).command, None);
+            assert_eq!(
+                click_at_with_mode(expert_pos, false).command,
+                Some(Command::ToggleExpert)
+            );
+            assert_eq!(click_at_with_mode(expert_pos, true).command, None);
+            assert_eq!(
+                click_at_with_mode(guided_pos, true).command,
+                Some(Command::ToggleExpert)
+            );
+        });
     }
 }

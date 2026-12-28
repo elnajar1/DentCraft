@@ -12,8 +12,8 @@ use dentcraft_workflow::{Session, StepId, plan};
 use glam::DVec3;
 
 use eframe::egui::{
-    self, Align, Align2, ColorImage, CornerRadius, Key, KeyboardShortcut, Layout, Margin,
-    Modifiers, RichText, Stroke, TextureHandle, TextureOptions, vec2,
+    self, Align, Align2, ColorImage, CornerRadius, Key, KeyboardShortcut, Margin, Modifiers,
+    RichText, Stroke, TextureHandle, TextureOptions, vec2,
 };
 
 use crate::anatomy_step::{self, ANATOMY, AnatomyStep, LibrarySource};
@@ -51,7 +51,7 @@ use crate::tools::{self, MEASURE, Measure, Tools};
 use crate::tooth_view::{self, FrameTrigger};
 use crate::viewport::Viewport;
 use crate::widgets::{
-    Icon, icon_button, paint_icon, small_button, small_icon_button, wrapped_label,
+    self, Icon, icon_button, paint_icon, small_button, small_icon_button, wrapped_label,
     wrapped_label_strong,
 };
 use crate::workflow_panel::{self, StepAction, ToothResults, WorkflowView};
@@ -1581,25 +1581,28 @@ impl DentCraftApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(360.0);
-                ui.label(RichText::new(tr!("recovery-title")).heading().color(p.text));
-                wrapped_label(
-                    ui,
-                    refused.unwrap_or(question),
-                    egui::FontId::proportional(SIZE_BODY),
-                    p.text_dim,
-                );
-                ui.add_space(12.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if refused.is_some() {
-                        acknowledged = small_button(ui, &tr!("action-ok"), true, true).clicked();
-                        return;
-                    }
-                    if small_button(ui, &tr!("recovery-restore"), true, true).clicked() {
-                        restore = Some(true);
-                    }
-                    if small_button(ui, &tr!("recovery-discard"), true, false).clicked() {
-                        restore = Some(false);
-                    }
+                ui.with_layout(widgets::panel_layout(), |ui| {
+                    ui.label(RichText::new(tr!("recovery-title")).heading().color(p.text));
+                    wrapped_label(
+                        ui,
+                        refused.unwrap_or(question),
+                        egui::FontId::proportional(SIZE_BODY),
+                        p.text_dim,
+                    );
+                    ui.add_space(12.0);
+                    ui.with_layout(widgets::end_layout(Align::Center), |ui| {
+                        if refused.is_some() {
+                            acknowledged =
+                                small_button(ui, &tr!("action-ok"), true, true).clicked();
+                            return;
+                        }
+                        if small_button(ui, &tr!("recovery-restore"), true, true).clicked() {
+                            restore = Some(true);
+                        }
+                        if small_button(ui, &tr!("recovery-discard"), true, false).clicked() {
+                            restore = Some(false);
+                        }
+                    });
                 });
             });
         if acknowledged {
@@ -1738,16 +1741,18 @@ impl DentCraftApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(360.0);
-                ui.label(RichText::new(tr!("discard-title")).heading().color(p.text));
-                wrapped_label(ui, &body, egui::FontId::proportional(SIZE_BODY), p.text_dim);
-                ui.add_space(12.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_button(ui, &tr!("discard-confirm"), true, true).clicked() {
-                        choice = Some(true);
-                    }
-                    if small_button(ui, &tr!("discard-cancel"), true, false).clicked() {
-                        choice = Some(false);
-                    }
+                ui.with_layout(widgets::panel_layout(), |ui| {
+                    ui.label(RichText::new(tr!("discard-title")).heading().color(p.text));
+                    wrapped_label(ui, &body, egui::FontId::proportional(SIZE_BODY), p.text_dim);
+                    ui.add_space(12.0);
+                    ui.with_layout(widgets::end_layout(Align::Center), |ui| {
+                        if small_button(ui, &tr!("discard-confirm"), true, true).clicked() {
+                            choice = Some(true);
+                        }
+                        if small_button(ui, &tr!("discard-cancel"), true, false).clicked() {
+                            choice = Some(false);
+                        }
+                    });
                 });
             });
         if choice.is_none() && modal.should_close() {
@@ -1807,29 +1812,31 @@ impl DentCraftApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(360.0);
-                wrapped_label_strong(
-                    ui,
-                    &tr_logical!("close-title", name = name.as_str()),
-                    egui::FontId::proportional(SIZE_HEADING),
-                    p.text,
-                );
-                wrapped_label(
-                    ui,
-                    &tr_logical!("close-body"),
-                    egui::FontId::proportional(SIZE_BODY),
-                    p.text_dim,
-                );
-                ui.add_space(12.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_button(ui, &tr!("file-save"), true, true).clicked() {
-                        choice = Some(CloseChoice::Save);
-                    }
-                    if small_button(ui, &tr!("close-dont-save"), true, false).clicked() {
-                        choice = Some(CloseChoice::DontSave);
-                    }
-                    if small_button(ui, &tr!("auto-design-cancel"), true, false).clicked() {
-                        choice = Some(CloseChoice::Cancel);
-                    }
+                ui.with_layout(widgets::panel_layout(), |ui| {
+                    wrapped_label_strong(
+                        ui,
+                        &tr_logical!("close-title", name = name.as_str()),
+                        egui::FontId::proportional(SIZE_HEADING),
+                        p.text,
+                    );
+                    wrapped_label(
+                        ui,
+                        &tr_logical!("close-body"),
+                        egui::FontId::proportional(SIZE_BODY),
+                        p.text_dim,
+                    );
+                    ui.add_space(12.0);
+                    ui.with_layout(widgets::end_layout(Align::Center), |ui| {
+                        if small_button(ui, &tr!("file-save"), true, true).clicked() {
+                            choice = Some(CloseChoice::Save);
+                        }
+                        if small_button(ui, &tr!("close-dont-save"), true, false).clicked() {
+                            choice = Some(CloseChoice::DontSave);
+                        }
+                        if small_button(ui, &tr!("auto-design-cancel"), true, false).clicked() {
+                            choice = Some(CloseChoice::Cancel);
+                        }
+                    });
                 });
             });
         if choice.is_none() && modal.should_close() {
@@ -1959,7 +1966,7 @@ impl DentCraftApp {
     /// Row 1: logo, app name, undo and redo, case name, view preset and theme toggle.
     fn app_bar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
-        ui.horizontal_centered(|ui| {
+        ui.with_layout(widgets::row_layout(Align::Center), |ui| {
             ui.add(
                 egui::Image::new(egui::load::SizedTexture::new(
                     self.logo_small.id(),
@@ -2007,7 +2014,7 @@ impl DentCraftApp {
                 );
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(widgets::end_layout(Align::Center), |ui| {
                 let icon = match self.theme {
                     ThemeKind::Dark => Icon::Sun,
                     ThemeKind::Light => Icon::Moon,
@@ -2033,20 +2040,22 @@ impl DentCraftApp {
                     .selected_text(current)
                     .width(96.0)
                     .show_ui(ui, |ui| {
-                        for (n, preset) in ViewPreset::ALL.into_iter().enumerate() {
-                            let on = self.viewport.preset == Some(preset);
-                            if ui
-                                .selectable_label(on, i18n::view_preset(preset))
-                                .on_hover_text(tr!(
-                                    "view-preset-tip",
-                                    view = i18n::view_preset_logical(preset),
-                                    key = n + 1
-                                ))
-                                .clicked()
-                            {
-                                chosen = Some(preset);
+                        ui.with_layout(widgets::panel_layout(), |ui| {
+                            for (n, preset) in ViewPreset::ALL.into_iter().enumerate() {
+                                let on = self.viewport.preset == Some(preset);
+                                if ui
+                                    .selectable_label(on, i18n::view_preset(preset))
+                                    .on_hover_text(tr!(
+                                        "view-preset-tip",
+                                        view = i18n::view_preset_logical(preset),
+                                        key = n + 1
+                                    ))
+                                    .clicked()
+                                {
+                                    chosen = Some(preset);
+                                }
                             }
-                        }
+                        });
                     })
                     .response
                     .on_hover_text(tr!("view-tip"));
@@ -2414,32 +2423,39 @@ impl DentCraftApp {
             )
             .on_hover_text(tr!("file-menu-tip"));
         let mut chosen = None;
+        let align = if i18n::is_rtl() {
+            egui::RectAlign::BOTTOM_END
+        } else {
+            egui::RectAlign::BOTTOM_START
+        };
         egui::Popup::menu(&response)
-            .align(egui::RectAlign::BOTTOM_START)
+            .align(align)
             .gap(4.0)
             .show(|ui| {
                 ui.set_min_width(184.0);
-                if ui.button(tr!("file-new")).clicked() {
-                    chosen = Some(Command::New);
-                    ui.close();
-                }
-                if ui.button(tr!("file-open")).clicked() {
-                    chosen = Some(Command::Open);
-                    ui.close();
-                }
-                if ui.button(tr!("file-save")).clicked() {
-                    chosen = Some(Command::Save);
-                    ui.close();
-                }
-                if ui.button(tr!("file-import")).clicked() {
-                    chosen = Some(Command::Import);
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button(tr!("file-save-report")).clicked() {
-                    chosen = Some(Command::SaveDesignReport);
-                    ui.close();
-                }
+                ui.with_layout(widgets::panel_layout(), |ui| {
+                    if ui.button(tr!("file-new")).clicked() {
+                        chosen = Some(Command::New);
+                        ui.close();
+                    }
+                    if ui.button(tr!("file-open")).clicked() {
+                        chosen = Some(Command::Open);
+                        ui.close();
+                    }
+                    if ui.button(tr!("file-save")).clicked() {
+                        chosen = Some(Command::Save);
+                        ui.close();
+                    }
+                    if ui.button(tr!("file-import")).clicked() {
+                        chosen = Some(Command::Import);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(tr!("file-save-report")).clicked() {
+                        chosen = Some(Command::SaveDesignReport);
+                        ui.close();
+                    }
+                });
             });
         if let Some(command) = chosen {
             self.run(command);
@@ -2459,20 +2475,27 @@ impl DentCraftApp {
                 .frame(false),
             )
             .on_hover_text(tr!("help-menu-tip"));
+        let align = if i18n::is_rtl() {
+            egui::RectAlign::BOTTOM_START
+        } else {
+            egui::RectAlign::BOTTOM_END
+        };
         egui::Popup::menu(&response)
-            .align(egui::RectAlign::BOTTOM_END)
+            .align(align)
             .gap(4.0)
             .show(|ui| {
                 ui.set_min_width(172.0);
-                if ui.button(tr!("help-about")).clicked() {
-                    self.about_open = true;
-                    ui.close();
-                }
-                if ui.button(tr!("help-check-updates")).clicked() {
-                    ui.ctx()
-                        .open_url(egui::OpenUrl::new_tab(brand::RELEASES_URL));
-                    ui.close();
-                }
+                ui.with_layout(widgets::panel_layout(), |ui| {
+                    if ui.button(tr!("help-about")).clicked() {
+                        self.about_open = true;
+                        ui.close();
+                    }
+                    if ui.button(tr!("help-check-updates")).clicked() {
+                        ui.ctx()
+                            .open_url(egui::OpenUrl::new_tab(brand::RELEASES_URL));
+                        ui.close();
+                    }
+                });
             });
     }
 
@@ -2484,14 +2507,16 @@ impl DentCraftApp {
             .selected_text(self.language.short())
             .width(44.0)
             .show_ui(ui, |ui| {
-                for language in i18n::menu_languages(self.arabic_available) {
-                    if ui
-                        .selectable_label(language == self.language, language.native_name())
-                        .clicked()
-                    {
-                        chosen = Some(language);
+                ui.with_layout(widgets::panel_layout(), |ui| {
+                    for language in i18n::menu_languages(self.arabic_available) {
+                        if ui
+                            .selectable_label(language == self.language, language.native_name())
+                            .clicked()
+                        {
+                            chosen = Some(language);
+                        }
                     }
-                }
+                });
             })
             .response
             .on_hover_text(tr!("language-tip"));
@@ -2529,127 +2554,136 @@ impl DentCraftApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(width);
-                ui.label(
-                    RichText::new(tr!("case-setup-title"))
-                        .heading()
-                        .color(p.text),
-                );
-                wrapped_label(
-                    ui,
-                    &i18n::message_logical("case-setup-intro"),
-                    egui::FontId::proportional(SIZE_SMALL),
-                    p.text_dim,
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.with_layout(widgets::panel_layout(), |ui| {
                     ui.label(
-                        RichText::new(tr!("section-case"))
-                            .size(SIZE_SMALL)
-                            .color(p.text_dim),
+                        RichText::new(tr!("case-setup-title"))
+                            .heading()
+                            .color(p.text),
                     );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.case.name)
-                            .hint_text(tr!("case-name-hint"))
-                            .desired_width(280.0)
-                            .margin(Margin::symmetric(8, 4)),
+                    wrapped_label(
+                        ui,
+                        &i18n::message_logical("case-setup-intro"),
+                        egui::FontId::proportional(SIZE_SMALL),
+                        p.text_dim,
                     );
-                });
-                ui.add_space(8.0);
-                let column = (width - 16.0) * 0.5;
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 16.0;
-                    for left in [true, false] {
-                        ui.allocate_ui_with_layout(
-                            vec2(column, height),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_width(column);
-                                egui::ScrollArea::vertical()
-                                    .id_salt(("case_setup_column", left))
-                                    .max_height(height)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        if left {
-                                            self.case_panel(ui);
-                                        } else {
-                                            self.setup_material_scans(ui);
-                                        }
-                                    });
-                            },
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr!("section-case"))
+                                .size(SIZE_SMALL)
+                                .color(p.text_dim),
                         );
-                    }
-                });
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    let dark = self.theme == ThemeKind::Dark;
-                    let brand_resp = ui
-                        .horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if let Some((tex, size)) =
-                                brand::texture(ctx, BrandAsset::Mark, 22.0, dark)
-                            {
-                                ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                                    tex.id(),
-                                    size,
-                                )));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.case.name)
+                                .hint_text(tr!("case-name-hint"))
+                                .desired_width(280.0)
+                                .margin(Margin::symmetric(8, 4)),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    let column = (width - 16.0) * 0.5;
+                    ui.allocate_ui_with_layout(
+                        vec2(width, height),
+                        widgets::row_layout(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 16.0;
+                            for left in [true, false] {
+                                ui.allocate_ui_with_layout(
+                                    vec2(column, height),
+                                    widgets::panel_layout(),
+                                    |ui| {
+                                        ui.set_width(column);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(("case_setup_column", left))
+                                            .max_height(height)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.with_layout(widgets::panel_layout(), |ui| {
+                                                    if left {
+                                                        self.case_panel(ui);
+                                                    } else {
+                                                        self.setup_material_scans(ui);
+                                                    }
+                                                });
+                                            });
+                                    },
+                                );
                             }
-                            ui.label(
-                                RichText::new(tr!("about-support-short"))
-                                    .size(SIZE_SMALL)
-                                    .color(p.text_dim),
-                            );
-                        })
-                        .response
-                        .interact(egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(brand::SUPPORT_URL);
-                    if brand_resp.clicked() {
-                        ctx.open_url(egui::OpenUrl::new_tab(brand::SUPPORT_URL));
-                    }
+                        },
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let dark = self.theme == ThemeKind::Dark;
+                        let brand_resp = ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if let Some((tex, size)) =
+                                    brand::texture(ctx, BrandAsset::Mark, 22.0, dark)
+                                {
+                                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                        tex.id(),
+                                        size,
+                                    )));
+                                }
+                                ui.label(
+                                    RichText::new(tr!("about-support-short"))
+                                        .size(SIZE_SMALL)
+                                        .color(p.text_dim),
+                                );
+                            })
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(brand::SUPPORT_URL);
+                        if brand_resp.clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(brand::SUPPORT_URL));
+                        }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let start_button = egui::Button::new(
-                            RichText::new(tr!("case-setup-start")).color(if can_start {
-                                p.on_primary
+                        ui.with_layout(widgets::end_layout(Align::Center), |ui| {
+                            let start_button = egui::Button::new(
+                                RichText::new(tr!("case-setup-start")).color(if can_start {
+                                    p.on_primary
+                                } else {
+                                    p.text_dim
+                                }),
+                            )
+                            .min_size(vec2(116.0, 30.0));
+                            let start_button = if can_start {
+                                start_button.fill(p.primary)
                             } else {
-                                p.text_dim
-                            }),
-                        )
-                        .min_size(vec2(116.0, 30.0));
-                        let start_button = if can_start {
-                            start_button.fill(p.primary)
-                        } else {
-                            start_button
-                        };
-                        let start_resp = ui.add_enabled(can_start, start_button);
-                        let start_resp = if let Some(why) = blocker {
-                            start_resp.on_disabled_hover_text(why.message())
-                        } else {
-                            start_resp.on_hover_text(tr!("case-setup-start-tip"))
-                        };
-                        if start_resp.clicked() {
-                            start_design = true;
-                        }
+                                start_button
+                            };
+                            let start_resp = ui.add_enabled(can_start, start_button);
+                            let start_resp = if let Some(why) = blocker {
+                                start_resp.on_disabled_hover_text(why.message())
+                            } else {
+                                start_resp.on_hover_text(tr!("case-setup-start-tip"))
+                            };
+                            if start_resp.clicked() {
+                                start_design = true;
+                            }
 
-                        let close_button =
-                            egui::Button::new(RichText::new(tr!("case-setup-close")).color(p.text))
-                                .min_size(vec2(84.0, 30.0));
-                        if ui
-                            .add(close_button)
-                            .on_hover_text(tr!("case-setup-close-tip"))
-                            .clicked()
-                        {
-                            close = true;
-                        }
+                            let close_button = egui::Button::new(
+                                RichText::new(tr!("case-setup-close")).color(p.text),
+                            )
+                            .min_size(vec2(84.0, 30.0));
+                            if ui
+                                .add(close_button)
+                                .on_hover_text(tr!("case-setup-close-tip"))
+                                .clicked()
+                            {
+                                close = true;
+                            }
 
-                        if let Some(why) = blocker {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(why.message())
-                                    .size(SIZE_SMALL)
-                                    .color(p.text_dim),
-                            );
-                        }
+                            if let Some(why) = blocker {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(why.message())
+                                        .size(SIZE_SMALL)
+                                        .color(p.text_dim),
+                                );
+                            }
+                        });
                     });
                 });
                 if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -2704,124 +2738,127 @@ impl DentCraftApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(width);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    ui.add(
-                        egui::Image::new(egui::load::SizedTexture::new(
-                            self.logo_large.id(),
-                            [48.0, 48.0],
-                        ))
-                        .corner_radius(CornerRadius::same(RADIUS_LG)),
-                    );
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(RichText::new("DentCraft").heading().strong().color(p.text));
-                        ui.label(
-                            RichText::new(tr!(
-                                "about-version",
-                                version = brand::VERSION,
-                                date = brand::BUILD_DATE,
-                                hash = brand::GIT_HASH
+                ui.with_layout(widgets::panel_layout(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.add(
+                            egui::Image::new(egui::load::SizedTexture::new(
+                                self.logo_large.id(),
+                                [48.0, 48.0],
                             ))
-                            .size(SIZE_SMALL)
-                            .color(p.text_dim),
+                            .corner_radius(CornerRadius::same(RADIUS_LG)),
                         );
-                        ui.label(
-                            RichText::new(tr!("about-licence", licence = brand::LICENCE))
+                        ui.with_layout(widgets::panel_layout(), |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new("DentCraft").heading().strong().color(p.text));
+                            ui.label(
+                                RichText::new(tr!(
+                                    "about-version",
+                                    version = brand::VERSION,
+                                    date = brand::BUILD_DATE,
+                                    hash = brand::GIT_HASH
+                                ))
                                 .size(SIZE_SMALL)
                                 .color(p.text_dim),
-                        );
-                    });
-                });
-
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(10.0);
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    if let Some((tex, size)) =
-                        brand::texture(ctx, BrandAsset::Horizontal, 54.0, dark)
-                    {
-                        let img = ui
-                            .add(
-                                egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
-                                    .sense(egui::Sense::click()),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(brand::SUPPORT_URL);
-                        if img.clicked() {
-                            ctx.open_url(egui::OpenUrl::new_tab(brand::SUPPORT_URL));
-                        }
-                    }
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        wrapped_label(
-                            ui,
-                            &tr_logical!("about-support"),
-                            egui::FontId::proportional(SIZE_BODY),
-                            p.text,
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.hyperlink_to(tr!("about-website"), brand::SUPPORT_URL);
-                            ui.label(RichText::new("·").color(p.text_dim));
-                            ui.hyperlink_to(tr!("about-github"), brand::REPO_URL);
-                            ui.label(RichText::new("·").color(p.text_dim));
-                            ui.hyperlink_to(tr!("about-updates"), brand::RELEASES_URL);
+                            );
+                            ui.label(
+                                RichText::new(tr!("about-licence", licence = brand::LICENCE))
+                                    .size(SIZE_SMALL)
+                                    .color(p.text_dim),
+                            );
                         });
                     });
-                });
 
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(10.0);
 
-                ui.label(
-                    RichText::new(tr!("about-credits-heading"))
-                        .size(SIZE_SMALL)
-                        .strong()
-                        .color(p.text),
-                );
-                ui.add_space(4.0);
-                wrapped_label(
-                    ui,
-                    &tr_logical!("about-credits-crates"),
-                    egui::FontId::proportional(SIZE_SMALL),
-                    p.text_dim,
-                );
-                ui.add_space(4.0);
-                wrapped_label(
-                    ui,
-                    &tr_logical!(
-                        "about-credits-library",
-                        library = self.anatomy.library_label()
-                    ),
-                    egui::FontId::proportional(SIZE_SMALL),
-                    p.text_dim,
-                );
-                ui.add_space(4.0);
-                wrapped_label(
-                    ui,
-                    &tr_logical!("about-brand-note"),
-                    egui::FontId::proportional(SIZE_SMALL),
-                    p.text_dim,
-                );
-                ui.add_space(6.0);
-                wrapped_label(
-                    ui,
-                    &tr_logical!("about-disclaimer"),
-                    egui::FontId::proportional(SIZE_SMALL),
-                    p.text_dim,
-                );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        if let Some((tex, size)) =
+                            brand::texture(ctx, BrandAsset::Horizontal, 54.0, dark)
+                        {
+                            let img = ui
+                                .add(
+                                    egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(brand::SUPPORT_URL);
+                            if img.clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(brand::SUPPORT_URL));
+                            }
+                        }
+                        ui.with_layout(widgets::panel_layout(), |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            wrapped_label(
+                                ui,
+                                &tr_logical!("about-support"),
+                                egui::FontId::proportional(SIZE_BODY),
+                                p.text,
+                            );
+                            widgets::horizontal_wrapped(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.hyperlink_to(tr!("about-website"), brand::SUPPORT_URL);
+                                ui.label(RichText::new("·").color(p.text_dim));
+                                ui.hyperlink_to(tr!("about-github"), brand::REPO_URL);
+                                ui.label(RichText::new("·").color(p.text_dim));
+                                ui.hyperlink_to(tr!("about-updates"), brand::RELEASES_URL);
+                            });
+                        });
+                    });
 
-                ui.add_space(14.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = egui::Button::new(RichText::new(tr!("about-close")).color(p.text))
-                        .min_size(vec2(96.0, 28.0));
-                    if ui.add(button).clicked() {
-                        close = true;
-                    }
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    ui.label(
+                        RichText::new(tr!("about-credits-heading"))
+                            .size(SIZE_SMALL)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(4.0);
+                    wrapped_label(
+                        ui,
+                        &tr_logical!("about-credits-crates"),
+                        egui::FontId::proportional(SIZE_SMALL),
+                        p.text_dim,
+                    );
+                    ui.add_space(4.0);
+                    wrapped_label(
+                        ui,
+                        &tr_logical!(
+                            "about-credits-library",
+                            library = self.anatomy.library_label()
+                        ),
+                        egui::FontId::proportional(SIZE_SMALL),
+                        p.text_dim,
+                    );
+                    ui.add_space(4.0);
+                    wrapped_label(
+                        ui,
+                        &tr_logical!("about-brand-note"),
+                        egui::FontId::proportional(SIZE_SMALL),
+                        p.text_dim,
+                    );
+                    ui.add_space(6.0);
+                    wrapped_label(
+                        ui,
+                        &tr_logical!("about-disclaimer"),
+                        egui::FontId::proportional(SIZE_SMALL),
+                        p.text_dim,
+                    );
+
+                    ui.add_space(14.0);
+                    ui.with_layout(widgets::end_layout(Align::Center), |ui| {
+                        let button =
+                            egui::Button::new(RichText::new(tr!("about-close")).color(p.text))
+                                .min_size(vec2(96.0, 28.0));
+                        if ui.add(button).clicked() {
+                            close = true;
+                        }
+                    });
                 });
             });
         if close || modal.should_close() {
@@ -2909,7 +2946,7 @@ impl DentCraftApp {
             let mut import = false;
             browser::body(ui, |ui| {
                 let needs_scan = !case_setup::has_needed_jaw_scan(&self.case, &self.objects);
-                ui.horizontal_wrapped(|ui| {
+                widgets::horizontal_wrapped(ui, |ui| {
                     if small_icon_button(ui, Icon::Plus, &tr!("scans-add"), true, needs_scan)
                         .on_hover_text(tr!("scans-import-tip"))
                         .clicked()
@@ -3097,15 +3134,17 @@ impl DentCraftApp {
             .selected_text(i18n::material_name(&self.case.material))
             .width(ui.available_width() - 8.0)
             .show_ui(ui, |ui| {
-                for preset in Material::presets() {
-                    let on = preset == self.case.material;
-                    if ui
-                        .selectable_label(on, i18n::material_name(&preset))
-                        .clicked()
-                    {
-                        chosen = Some(preset);
+                ui.with_layout(widgets::panel_layout(), |ui| {
+                    for preset in Material::presets() {
+                        let on = preset == self.case.material;
+                        if ui
+                            .selectable_label(on, i18n::material_name(&preset))
+                            .clicked()
+                        {
+                            chosen = Some(preset);
+                        }
                     }
-                }
+                });
             });
         if let Some(material) = chosen {
             self.case.material = material;
@@ -3130,46 +3169,47 @@ impl DentCraftApp {
             ),
         ];
         ui.add_space(4.0);
-        egui::CollapsingHeader::new(
+        widgets::collapsing(
+            ui,
+            "case_setup_material_more",
             RichText::new(tr!("material-more"))
                 .size(SIZE_SMALL)
                 .color(p.text_dim),
-        )
-        .id_salt("case_setup_material_more")
-        .default_open(false)
-        .show(ui, |ui| {
-            let width = ((ui.available_width() - 6.0) * 0.5).max(60.0);
-            for row in values.chunks(2) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for (label, value) in row {
-                        egui::Frame::new()
-                            .fill(p.panel_header)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.set_width((width - 20.0).max(40.0));
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.label(
-                                        RichText::new(label.as_str())
-                                            .size(SIZE_SMALL - 1.0)
-                                            .color(p.text_dim),
-                                    );
-                                    ui.label(RichText::new(value).color(p.text).strong());
+            false,
+            |ui| {
+                let width = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+                for row in values.chunks(2) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (label, value) in row {
+                            egui::Frame::new()
+                                .fill(p.panel_header)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width((width - 20.0).max(40.0));
+                                    ui.with_layout(widgets::panel_layout(), |ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.label(
+                                            RichText::new(label.as_str())
+                                                .size(SIZE_SMALL - 1.0)
+                                                .color(p.text_dim),
+                                        );
+                                        ui.label(RichText::new(value).color(p.text).strong());
+                                    });
                                 });
-                            });
-                    }
-                });
-                ui.add_space(-2.0);
-            }
-        });
+                        }
+                    });
+                    ui.add_space(-2.0);
+                }
+            },
+        );
     }
 
     fn status_bar(&self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let p = self.palette();
         let small = |t: String| RichText::new(t).size(SIZE_SMALL).color(p.text_dim);
-        ui.horizontal_centered(|ui| {
+        ui.with_layout(widgets::row_layout(Align::Center), |ui| {
             if let Some(readout) = &self.map_hover {
                 let color = if readout.below_min() {
                     p.danger
@@ -3195,7 +3235,7 @@ impl DentCraftApp {
                     None => ui.label(small(tr!("status-hover-hint"))),
                 };
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(widgets::end_layout(Align::Center), |ui| {
                 let ms = frame.info().cpu_usage.unwrap_or(0.0) * 1000.0;
                 ui.label(small(tr!("status-frame-ms", ms = format!("{ms:.1}"))));
                 ui.label(small("·".to_owned()));
@@ -3689,44 +3729,49 @@ impl DentCraftApp {
             rect.center_top() + vec2(-width * 0.5, toolbar::INSET + toolbar::HEIGHT + 8.0),
             vec2(width, rect.height() * 0.5),
         );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
-            for (index, toast) in self.toasts.iter().enumerate() {
-                egui::Frame::new()
-                    .fill(p.panel_header)
-                    .stroke(Stroke::new(1.0, p.danger.gamma_multiply(0.7)))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(14, 10))
-                    .shadow(ui.visuals().popup_shadow)
-                    .show(ui, |ui| {
-                        ui.set_width(width - 28.0);
-                        ui.horizontal(|ui| {
-                            let (dot, _) =
-                                ui.allocate_exact_size(vec2(10.0, 18.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 4.0, p.danger);
-                            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                                if icon_button(ui, Icon::Close, 22.0)
-                                    .on_hover_text(tr!("toast-dismiss"))
-                                    .clicked()
-                                {
-                                    dismissed = Some(index);
-                                }
-                                ui.with_layout(
-                                    Layout::left_to_right(Align::TOP).with_main_wrap(true),
-                                    |ui| {
-                                        wrapped_label(
-                                            ui,
-                                            &toast.message,
-                                            egui::FontId::proportional(SIZE_BODY),
-                                            p.text,
-                                        );
-                                    },
-                                );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(area)
+                .layout(widgets::panel_layout()),
+            |ui| {
+                for (index, toast) in self.toasts.iter().enumerate() {
+                    egui::Frame::new()
+                        .fill(p.panel_header)
+                        .stroke(Stroke::new(1.0, p.danger.gamma_multiply(0.7)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .shadow(ui.visuals().popup_shadow)
+                        .show(ui, |ui| {
+                            ui.set_width(width - 28.0);
+                            ui.horizontal(|ui| {
+                                let (dot, _) =
+                                    ui.allocate_exact_size(vec2(10.0, 18.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 4.0, p.danger);
+                                ui.with_layout(widgets::end_layout(Align::TOP), |ui| {
+                                    if icon_button(ui, Icon::Close, 22.0)
+                                        .on_hover_text(tr!("toast-dismiss"))
+                                        .clicked()
+                                    {
+                                        dismissed = Some(index);
+                                    }
+                                    ui.with_layout(
+                                        widgets::row_layout(Align::TOP).with_main_wrap(true),
+                                        |ui| {
+                                            wrapped_label(
+                                                ui,
+                                                &toast.message,
+                                                egui::FontId::proportional(SIZE_BODY),
+                                                p.text,
+                                            );
+                                        },
+                                    );
+                                });
                             });
                         });
-                    });
-                ui.add_space(6.0);
-            }
-        });
+                    ui.add_space(6.0);
+                }
+            },
+        );
         if let Some(index) = dismissed {
             self.toasts.remove(index);
         }
@@ -4051,7 +4096,7 @@ fn object_row(ui: &mut egui::Ui, obj: &mut SceneObject, hovered: bool, p: &Palet
             egui::color_picker::color_edit_button_srgb(ui, &mut obj.color)
                 .on_hover_text(tr!("scan-colour"));
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.with_layout(widgets::end_layout(Align::Center), |ui| {
             if hovered
                 && icon_button(ui, Icon::Close, 24.0)
                     .on_hover_text(tr!("scan-remove"))
@@ -4072,7 +4117,7 @@ fn object_row(ui: &mut egui::Ui, obj: &mut SceneObject, hovered: bool, p: &Palet
             }
             let name =
                 RichText::new(&obj.name).color(if obj.visible { p.text } else { p.text_dim });
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.with_layout(widgets::row_layout(Align::Center), |ui| {
                 ui.add(egui::Label::new(name).truncate())
                     .on_hover_text(obj.path.display().to_string());
             });
@@ -4091,9 +4136,11 @@ fn object_row(ui: &mut egui::Ui, obj: &mut SceneObject, hovered: bool, p: &Palet
             .selected_text(i18n::scan_role(obj.role))
             .width(150.0)
             .show_ui(ui, |ui| {
-                for role in ScanRole::ALL {
-                    ui.selectable_value(&mut obj.role, role, i18n::scan_role(role));
-                }
+                ui.with_layout(widgets::panel_layout(), |ui| {
+                    for role in ScanRole::ALL {
+                        ui.selectable_value(&mut obj.role, role, i18n::scan_role(role));
+                    }
+                });
             });
         ui.spacing_mut().slider_width = (ui.available_width() - 44.0).max(40.0);
         ui.add(egui::Slider::new(&mut obj.opacity, 0.0..=1.0).show_value(false))

@@ -58,6 +58,11 @@ impl Language {
         }
     }
 
+    /// Whether this language is laid out right to left.
+    pub fn is_rtl(self) -> bool {
+        self == Self::Arabic
+    }
+
     fn source(self) -> &'static str {
         match self {
             Self::English => include_str!("../locales/en.ftl"),
@@ -119,6 +124,11 @@ pub fn language() -> Language {
         2 => Language::Arabic,
         _ => Language::English,
     }
+}
+
+/// Whether the current interface language reads right to left (Arabic).
+pub fn is_rtl() -> bool {
+    language().is_rtl()
 }
 
 /// The message `id` in the current language, ready for egui to draw.

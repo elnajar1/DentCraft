@@ -23,8 +23,8 @@ use dentcraft_mesh::{Bvh, RayHit, TriMesh};
 use dentcraft_render::{ClipPlane, MeshData, MeshId, colormap};
 use dentcraft_workflow::{Session, StepId};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense,
-    Stroke, StrokeKind, Ui, pos2, vec2,
+    self, Align, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 use glam::DVec3;
 
@@ -852,8 +852,17 @@ impl ColorMaps {
 /// Rectangle of the floating colour-map legend at the bottom-centre of the clear viewport,
 /// staying clear of the toolbar, objects panel, wizard panel, view cluster, gizmo and Expert strip.
 pub fn legend_rect(viewport: Rect, expert: bool, has_note: bool) -> Rect {
-    let left_bound = viewport.left() + crate::objects_panel::WIDTH + toolbar::INSET + 10.0;
-    let right_bound = crate::workflow_panel::wizard_rect(viewport).left() - 10.0;
+    let (left_bound, right_bound) = if crate::i18n::is_rtl() {
+        (
+            crate::workflow_panel::wizard_rect(viewport).right() + 10.0,
+            viewport.right() - crate::objects_panel::WIDTH - toolbar::INSET - 10.0,
+        )
+    } else {
+        (
+            viewport.left() + crate::objects_panel::WIDTH + toolbar::INSET + 10.0,
+            crate::workflow_panel::wizard_rect(viewport).left() - 10.0,
+        )
+    };
     let corridor = (right_bound - left_bound).max(0.0);
     let width = LEGEND_WIDTH.min(corridor.max(180.0));
     let height = LEGEND_HEIGHT + if has_note { LEGEND_NOTE_HEIGHT } else { 0.0 };
@@ -895,146 +904,152 @@ pub fn show_legend(
     toolbar::floating_panel(ui, panel, ui.scope_id().with("color_map_legend"));
     let p = widgets::palette(ui);
     let mut close = false;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(panel.shrink(8.0)), |ui| {
-        ui.set_clip_rect(panel.shrink(4.0));
-        ui.spacing_mut().item_spacing.y = 4.0;
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(kind.label())
-                    .size(SIZE_SMALL)
-                    .strong()
-                    .color(p.text),
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(panel.shrink(8.0))
+            .layout(widgets::panel_layout()),
+        |ui| {
+            ui.set_clip_rect(panel.shrink(4.0));
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(kind.label())
+                        .size(SIZE_SMALL)
+                        .strong()
+                        .color(p.text),
+                );
+                ui.with_layout(widgets::end_layout(Align::Center), |ui| {
+                    if widgets::icon_button(ui, Icon::Close, 18.0)
+                        .on_hover_text(tr!("map-hide"))
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                    if kind == ColorMapKind::Thickness {
+                        let label = if has_occlusal_band {
+                            tr!(
+                                "map-min-range",
+                                min = widgets::fmt_mm(wall.min(occlusal), 1),
+                                max = widgets::fmt_mm(wall.max(occlusal), 1)
+                            )
+                        } else {
+                            tr!("map-min-single", val = widgets::fmt_mm(wall, 2))
+                        };
+                        let tip = tr_logical!(
+                            "map-min-tip",
+                            wall = widgets::fmt_mm(wall, 2),
+                            occlusal = widgets::fmt_mm(occlusal, 2)
+                        );
+                        let resp =
+                            ui.label(RichText::new(label).size(SIZE_SMALL - 0.5).color(p.danger));
+                        let _ = widgets::hover_tooltip(resp, &tip);
+                    }
+                });
+            });
+
+            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
+            let steps = 48usize;
+            let painter = ui.painter();
+            let (lo, hi, tick_val) = match kind {
+                ColorMapKind::Thickness => (0.0, thickness_scale_max_mm(wall, occlusal), wall),
+                ColorMapKind::Contacts | ColorMapKind::Occlusion => (MAP_MIN_MM, MAP_MAX_MM, 0.0),
+            };
+            for i in 0..steps {
+                let t = (i as f64 + 0.5) / steps as f64;
+                let value = lo + t * (hi - lo);
+                let color = match kind {
+                    ColorMapKind::Thickness => {
+                        rgba_to_color32(thickness_color_against(value, wall, hi))
+                    }
+                    ColorMapKind::Contacts | ColorMapKind::Occlusion => {
+                        rgba_to_color32(color_for(kind, value, wall))
+                    }
+                };
+                let x0 = bar.left() + bar.width() * i as f32 / steps as f32;
+                let x1 = bar.left() + bar.width() * (i + 1) as f32 / steps as f32;
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(x0, bar.top()), pos2(x1 + 0.5, bar.bottom())),
+                    0.0,
+                    color,
+                );
+            }
+            painter.rect_stroke(bar, 0.0, Stroke::new(1.0, p.border), StrokeKind::Inside);
+
+            let tick_frac = ((tick_val - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+            let tick_x = bar.left() + bar.width() * tick_frac;
+            painter.vline(
+                tick_x,
+                bar.top() - 1.0..=bar.bottom() + 1.0,
+                Stroke::new(1.5, p.text),
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::icon_button(ui, Icon::Close, 18.0)
-                    .on_hover_text(tr!("map-hide"))
-                    .clicked()
-                {
-                    close = true;
-                }
-                if kind == ColorMapKind::Thickness {
-                    let label = if has_occlusal_band {
-                        tr!(
-                            "map-min-range",
-                            min = widgets::fmt_mm(wall.min(occlusal), 1),
-                            max = widgets::fmt_mm(wall.max(occlusal), 1)
+            let occ_tick_x = if kind == ColorMapKind::Thickness && has_occlusal_band {
+                let occ_frac = ((occlusal - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+                let x = bar.left() + bar.width() * occ_frac;
+                painter.vline(
+                    x,
+                    bar.top() - 1.0..=bar.bottom() + 1.0,
+                    Stroke::new(1.5, p.danger),
+                );
+                Some(x)
+            } else {
+                None
+            };
+
+            let (ticks, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
+            let painter = ui.painter();
+            let font = FontId::proportional(SIZE_SMALL - 1.0);
+            let (lo_label, mid_label, hi_label, mid_color) = match kind {
+                ColorMapKind::Thickness => (
+                    "0.0".to_owned(),
+                    if has_occlusal_band {
+                        format!(
+                            "{}\u{2013}{}",
+                            widgets::fmt_mm(wall.min(occlusal), 1),
+                            widgets::fmt_mm(wall.max(occlusal), 1)
                         )
                     } else {
-                        tr!("map-min-single", val = widgets::fmt_mm(wall, 2))
-                    };
-                    let tip = tr_logical!(
-                        "map-min-tip",
-                        wall = widgets::fmt_mm(wall, 2),
-                        occlusal = widgets::fmt_mm(occlusal, 2)
-                    );
-                    let resp =
-                        ui.label(RichText::new(label).size(SIZE_SMALL - 0.5).color(p.danger));
-                    let _ = widgets::hover_tooltip(resp, &tip);
-                }
-            });
-        });
-
-        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
-        let steps = 48usize;
-        let painter = ui.painter();
-        let (lo, hi, tick_val) = match kind {
-            ColorMapKind::Thickness => (0.0, thickness_scale_max_mm(wall, occlusal), wall),
-            ColorMapKind::Contacts | ColorMapKind::Occlusion => (MAP_MIN_MM, MAP_MAX_MM, 0.0),
-        };
-        for i in 0..steps {
-            let t = (i as f64 + 0.5) / steps as f64;
-            let value = lo + t * (hi - lo);
-            let color = match kind {
-                ColorMapKind::Thickness => {
-                    rgba_to_color32(thickness_color_against(value, wall, hi))
-                }
-                ColorMapKind::Contacts | ColorMapKind::Occlusion => {
-                    rgba_to_color32(color_for(kind, value, wall))
-                }
+                        widgets::fmt_mm(tick_val, 1)
+                    },
+                    format!("{} mm", widgets::fmt_mm(hi, 1)),
+                    p.danger,
+                ),
+                ColorMapKind::Contacts | ColorMapKind::Occlusion => (
+                    widgets::fmt_signed(lo, 1),
+                    "0.0".to_owned(),
+                    format!("{} mm", widgets::fmt_signed(hi, 1)),
+                    p.text,
+                ),
             };
-            let x0 = bar.left() + bar.width() * i as f32 / steps as f32;
-            let x1 = bar.left() + bar.width() * (i + 1) as f32 / steps as f32;
-            painter.rect_filled(
-                Rect::from_min_max(pos2(x0, bar.top()), pos2(x1 + 0.5, bar.bottom())),
-                0.0,
-                color,
+            painter.text(
+                pos2(ticks.left(), ticks.center().y),
+                Align2::LEFT_CENTER,
+                lo_label,
+                font.clone(),
+                p.text_dim,
             );
-        }
-        painter.rect_stroke(bar, 0.0, Stroke::new(1.0, p.border), StrokeKind::Inside);
-
-        let tick_frac = ((tick_val - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
-        let tick_x = bar.left() + bar.width() * tick_frac;
-        painter.vline(
-            tick_x,
-            bar.top() - 1.0..=bar.bottom() + 1.0,
-            Stroke::new(1.5, p.text),
-        );
-        let occ_tick_x = if kind == ColorMapKind::Thickness && has_occlusal_band {
-            let occ_frac = ((occlusal - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
-            let x = bar.left() + bar.width() * occ_frac;
-            painter.vline(
-                x,
-                bar.top() - 1.0..=bar.bottom() + 1.0,
-                Stroke::new(1.5, p.danger),
+            let mid_anchor = occ_tick_x.map_or(tick_x, |x| (tick_x + x) * 0.5);
+            let mid_x = mid_anchor.clamp(ticks.left() + 30.0, ticks.right() - 48.0);
+            painter.text(
+                pos2(mid_x, ticks.center().y),
+                Align2::CENTER_CENTER,
+                mid_label,
+                font.clone(),
+                mid_color,
             );
-            Some(x)
-        } else {
-            None
-        };
+            painter.text(
+                pos2(ticks.right(), ticks.center().y),
+                Align2::RIGHT_CENTER,
+                hi_label,
+                font,
+                p.text_dim,
+            );
 
-        let (ticks, _) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
-        let painter = ui.painter();
-        let font = FontId::proportional(SIZE_SMALL - 1.0);
-        let (lo_label, mid_label, hi_label, mid_color) = match kind {
-            ColorMapKind::Thickness => (
-                "0.0".to_owned(),
-                if has_occlusal_band {
-                    format!(
-                        "{}\u{2013}{}",
-                        widgets::fmt_mm(wall.min(occlusal), 1),
-                        widgets::fmt_mm(wall.max(occlusal), 1)
-                    )
-                } else {
-                    widgets::fmt_mm(tick_val, 1)
-                },
-                format!("{} mm", widgets::fmt_mm(hi, 1)),
-                p.danger,
-            ),
-            ColorMapKind::Contacts | ColorMapKind::Occlusion => (
-                widgets::fmt_signed(lo, 1),
-                "0.0".to_owned(),
-                format!("{} mm", widgets::fmt_signed(hi, 1)),
-                p.text,
-            ),
-        };
-        painter.text(
-            pos2(ticks.left(), ticks.center().y),
-            Align2::LEFT_CENTER,
-            lo_label,
-            font.clone(),
-            p.text_dim,
-        );
-        let mid_anchor = occ_tick_x.map_or(tick_x, |x| (tick_x + x) * 0.5);
-        let mid_x = mid_anchor.clamp(ticks.left() + 30.0, ticks.right() - 48.0);
-        painter.text(
-            pos2(mid_x, ticks.center().y),
-            Align2::CENTER_CENTER,
-            mid_label,
-            font.clone(),
-            mid_color,
-        );
-        painter.text(
-            pos2(ticks.right(), ticks.center().y),
-            Align2::RIGHT_CENTER,
-            hi_label,
-            font,
-            p.text_dim,
-        );
-
-        if let Some(note) = note {
-            ui.label(RichText::new(note).size(SIZE_SMALL - 0.5).color(p.text_dim));
-        }
-    });
+            if let Some(note) = note {
+                ui.label(RichText::new(note).size(SIZE_SMALL - 0.5).color(p.text_dim));
+            }
+        },
+    );
     close
 }
 
@@ -1075,14 +1090,18 @@ pub fn paint_hover_readout(ui: &Ui, viewport: Rect, readout: &HoverReadout, mult
         StrokeKind::Inside,
     );
     let dot_color = rgba_to_color32(readout.swatch_color());
-    let dot_center = pos2(pill.left() + pad_x + swatch * 0.5, pill.center().y);
+    let (dot_cx, text_x) = if crate::i18n::is_rtl() {
+        (pill.right() - pad_x - swatch * 0.5, pill.left() + pad_x)
+    } else {
+        (
+            pill.left() + pad_x + swatch * 0.5,
+            pill.left() + pad_x + swatch + 6.0,
+        )
+    };
+    let dot_center = pos2(dot_cx, pill.center().y);
     painter.circle_filled(dot_center, swatch * 0.5, dot_color);
     painter.circle_stroke(dot_center, swatch * 0.5, Stroke::new(1.0, p.border));
-    painter.galley(
-        pos2(pill.left() + pad_x + swatch + 6.0, pill.top() + pad_y),
-        galley,
-        p.text,
-    );
+    painter.galley(pos2(text_x, pill.top() + pad_y), galley, p.text);
 }
 
 #[cfg(test)]

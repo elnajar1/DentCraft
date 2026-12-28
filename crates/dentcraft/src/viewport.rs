@@ -502,7 +502,12 @@ impl Viewport {
 
 /// Centre of the axis gizmo in the viewport `rect`, and the length of its arrows.
 fn gizmo_centre(rect: Rect) -> (Pos2, f32) {
-    (rect.left_bottom() + vec2(52.0, -52.0), 30.0)
+    let center = if crate::i18n::is_rtl() {
+        rect.right_bottom() + vec2(-52.0, -52.0)
+    } else {
+        rect.left_bottom() + vec2(52.0, -52.0)
+    };
+    (center, 30.0)
 }
 
 /// The area the axis gizmo paints in: arrows and their tip labels.

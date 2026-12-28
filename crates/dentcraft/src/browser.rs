@@ -1,8 +1,8 @@
 //! Browser panels: collapsible sections with a title row, as in the side panels of a CAD app.
 
 use eframe::egui::{
-    self, Align, Align2, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, Sense, TextStyle,
-    Ui, UiBuilder, vec2,
+    self, Align, Align2, CornerRadius, CursorIcon, FontId, Margin, Rect, Sense, TextStyle, Ui,
+    UiBuilder, vec2,
 };
 
 use crate::theme::{RADIUS_SM, SIZE_SMALL};
@@ -138,9 +138,25 @@ pub fn header(
         } else {
             Icon::ChevronRight
         };
-        let icon = Rect::from_center_size(rect.left_center() + vec2(12.0, 0.0), vec2(10.0, 10.0));
+        let rtl = crate::i18n::is_rtl();
+        let (icon_center, badge_center, title_pos, title_align) = if rtl {
+            (
+                rect.right_center() + vec2(-12.0, 0.0),
+                rect.right_center() + vec2(-30.0, 0.0),
+                rect.right_center() + vec2(-44.0, 0.0),
+                Align2::RIGHT_CENTER,
+            )
+        } else {
+            (
+                rect.left_center() + vec2(12.0, 0.0),
+                rect.left_center() + vec2(30.0, 0.0),
+                rect.left_center() + vec2(44.0, 0.0),
+                Align2::LEFT_CENTER,
+            )
+        };
+        let icon = Rect::from_center_size(icon_center, vec2(10.0, 10.0));
         paint_icon(ui.painter(), chevron, icon, p.text_dim);
-        let badge = Rect::from_center_size(rect.left_center() + vec2(30.0, 0.0), vec2(16.0, 16.0));
+        let badge = Rect::from_center_size(badge_center, vec2(16.0, 16.0));
         ui.painter()
             .rect_filled(badge, CornerRadius::same(RADIUS_SM), p.accent_soft);
         ui.painter().text(
@@ -151,18 +167,13 @@ pub fn header(
             p.selected_ink,
         );
         let font: FontId = TextStyle::Body.resolve(ui.style());
-        ui.painter().text(
-            rect.left_center() + vec2(44.0, 0.0),
-            Align2::LEFT_CENTER,
-            section.title(),
-            font,
-            p.text,
-        );
+        ui.painter()
+            .text(title_pos, title_align, section.title(), font, p.text);
     }
     let mut row = ui.new_child(
         UiBuilder::new()
             .max_rect(rect.shrink2(vec2(6.0, 0.0)))
-            .layout(Layout::right_to_left(Align::Center)),
+            .layout(widgets::end_layout(Align::Center)),
     );
     extra(&mut row);
     if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -179,7 +190,7 @@ pub fn body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = ui.ctx().global_style().spacing.item_spacing;
-            add(ui)
+            ui.with_layout(widgets::panel_layout(), add).inner
         })
         .inner
 }

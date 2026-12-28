@@ -2160,9 +2160,25 @@ fn paint_bubble(
     let font = egui::FontId::proportional(SIZE_SMALL - 1.0);
     let span = format!("{:.1}", 2.0 * section.half_extent_mm);
     let scale_text = tr!("margin-bubble-section", span = span);
+    let rtl = crate::i18n::is_rtl();
+    let (scale_x, scale_align, badge_x, badge_align) = if rtl {
+        (
+            rect.right() - 10.0,
+            egui::Align2::RIGHT_CENTER,
+            rect.left() + 10.0,
+            egui::Align2::LEFT_CENTER,
+        )
+    } else {
+        (
+            rect.left() + 10.0,
+            egui::Align2::LEFT_CENTER,
+            rect.right() - 10.0,
+            egui::Align2::RIGHT_CENTER,
+        )
+    };
     painter.text(
-        egui::pos2(rect.left() + 10.0, rect.bottom() - 12.0),
-        egui::Align2::LEFT_CENTER,
+        egui::pos2(scale_x, rect.bottom() - 12.0),
+        scale_align,
         scale_text,
         font.clone(),
         p.text_dim,
@@ -2174,8 +2190,8 @@ fn paint_bubble(
             (tr!("margin-bubble-snap"), p.accent)
         };
         painter.text(
-            egui::pos2(rect.right() - 10.0, rect.bottom() - 12.0),
-            egui::Align2::RIGHT_CENTER,
+            egui::pos2(badge_x, rect.bottom() - 12.0),
+            badge_align,
             badge,
             font,
             color,
