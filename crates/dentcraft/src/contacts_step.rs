@@ -785,13 +785,9 @@ impl ContactsStep {
             };
             self.adapt_requested = false;
             self.auto.insert(tooth, base.clone());
-            let m = &f.case.material;
+            let (min_occlusal, min_wall) = crate::thickness_step::minimums(f.case, tooth);
             // The Anatomy step already notes a ledge reduced for a thin material.
-            let (params, _) = BuildParams::with_capped_ledge(
-                m.min_occlusal_thickness,
-                m.min_wall_thickness,
-                None,
-            );
+            let (params, _) = BuildParams::with_capped_ledge(min_occlusal, min_wall, None);
             Some((stamp, surface, params))
         } else if self.shown.as_ref() != Some(&wanted) && self.failed.as_ref() != Some(&wanted) {
             None

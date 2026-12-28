@@ -32,6 +32,7 @@ mod selection;
 mod step_parameters;
 mod step_view;
 mod theme;
+mod thickness_step;
 mod toolbar;
 mod tools;
 mod tooth_view;

@@ -21,7 +21,7 @@ use crate::axis_step::{self, AXIS, AxisStep};
 use crate::brand::{self, BrandAsset};
 use crate::browser::{self, SECTIONS_KEY, Section, Sections};
 use crate::chart::{self, ChartEdit};
-use crate::color_maps::{self, ColorMaps, HoverReadout, ToothInput};
+use crate::color_maps::{self, ColorMapKind, ColorMaps, HoverReadout, ToothInput};
 use crate::connectors_step::ConnectorsStep;
 use crate::contacts_step::{self, CONTACTS, ContactsStep};
 use crate::crash;
@@ -43,6 +43,7 @@ use crate::selection::{self, Object as SelectedObject, Selection};
 use crate::step_parameters;
 use crate::step_view;
 use crate::theme::{self, Palette, RADIUS_LG, SIZE_SMALL, ThemeKind};
+use crate::thickness_step::{self, ThicknessCard, ThicknessStep};
 use crate::toolbar::{self, Command, ToolbarView, WorkspaceMenu};
 use crate::tools::{self, MEASURE, Measure, Tools};
 use crate::tooth_view::{self, FrameTrigger};
@@ -263,6 +264,8 @@ pub struct DentCraftApp {
     parts: Vec<DesignPart>,
     /// The Occlusion & contacts step's jobs, adapted crowns and distance map.
     contacts: ContactsStep,
+    /// The Minimum thickness step's override drags.
+    thickness: ThicknessStep,
     /// Toggleable viewport colour maps (wall thickness, proximal contacts, occlusal clearance).
     color_maps: ColorMaps,
     /// Last colour-map readout under the pointer when hovering a coloured crown.
@@ -394,6 +397,7 @@ impl DentCraftApp {
             design_objects: DesignObjects::default(),
             parts: Vec::new(),
             contacts: ContactsStep::new(Some(cc.egui_ctx.clone())),
+            thickness: ThicknessStep::default(),
             color_maps: ColorMaps::new(Some(cc.egui_ctx.clone())),
             map_hover: None,
             connectors: ConnectorsStep::new(Some(cc.egui_ctx.clone())),
@@ -657,6 +661,7 @@ impl DentCraftApp {
                         | StepId::Anatomy
                         | StepId::PonticBase
                         | StepId::Occlusion
+                        | StepId::Thickness
                 )
             })
             .map(|s| s.teeth.clone());
@@ -896,6 +901,38 @@ impl DentCraftApp {
             }
             StepAction::MapReference(reference) => {
                 self.contacts.reference = reference;
+                return;
+            }
+            StepAction::SetThickness(param, value, dragging) => {
+                if let Some(tooth) = self.tooth {
+                    // The panel never offers less than the material's minimum; a refused value
+                    // leaves the design as it was.
+                    let _ = self.thickness.set_override(
+                        &mut self.case.design,
+                        &mut self.history,
+                        &self.case.material,
+                        tooth,
+                        param,
+                        value,
+                        dragging,
+                    );
+                }
+                return;
+            }
+            StepAction::EndThicknessDrag => {
+                self.thickness.end_drag(&mut self.history);
+                return;
+            }
+            StepAction::ResetThickness => {
+                if let Some(tooth) = self.tooth {
+                    thickness_step::reset(&mut self.case.design, &mut self.history, tooth);
+                }
+                return;
+            }
+            StepAction::ToggleThicknessMap => {
+                if self.can_show_color_maps() {
+                    self.color_maps.toggle(ColorMapKind::Thickness);
+                }
                 return;
             }
             StepAction::AdaptContacts => {
@@ -1411,6 +1448,7 @@ impl DentCraftApp {
         self.anatomy.reset();
         self.pontic.reset();
         self.contacts.reset();
+        self.thickness = ThicknessStep::default();
         self.color_maps.reset();
         self.map_hover = None;
         self.connectors.reset();
@@ -2283,8 +2321,6 @@ impl DentCraftApp {
     }
 
     fn update_color_maps(&mut self, allowed: bool) {
-        let min_wall_mm = self.case.material.min_wall_thickness;
-        let min_occlusal_mm = self.case.material.min_occlusal_thickness;
         let inputs: Vec<ToothInput> = if allowed && self.color_maps.active().is_some() {
             self.case
                 .units
@@ -2314,6 +2350,8 @@ impl DentCraftApp {
                     let jaw = margin_step::arch_scan(&self.objects, tooth);
                     let antagonist =
                         contacts_step::antagonist_scan(&self.objects, tooth).map(|o| o.id);
+                    let (min_occlusal_mm, min_wall_mm) =
+                        thickness_step::minimums(&self.case, tooth);
                     Some(ToothInput {
                         tooth,
                         crown,
@@ -2933,6 +2971,7 @@ impl DentCraftApp {
                         .or(self.anatomy.busy().then_some("Building crown\u{2026}")),
                 )
             }),
+            thickness: self.tooth.map(|t| self.thickness_card(t)),
             connectors,
             export,
             auto_design: self.auto_design.as_ref().map(|r| r.label()),
@@ -2942,6 +2981,41 @@ impl DentCraftApp {
         if let Some(action) = action {
             self.apply_step_action(action);
         }
+    }
+
+    /// Whether `tooth` has an Occlusion step, whose adaptation follows a rebuilt crown.
+    fn adapts_contacts(&self, tooth: Fdi) -> bool {
+        self.session
+            .steps()
+            .iter()
+            .any(|s| s.id == StepId::Occlusion && s.teeth.contains(&tooth))
+    }
+
+    /// The Minimum thickness step's card for `tooth`, measured on the crown the export writes.
+    fn thickness_card(&self, tooth: Fdi) -> ThicknessCard {
+        let crown = self.anatomy.crown(&self.case, tooth).map(|base| {
+            self.contacts
+                .adapted(&self.case, &self.objects, tooth, &base)
+                .unwrap_or(base)
+        });
+        let mut card = ThicknessCard::new(&self.case, tooth, crown.as_deref().map(|c| &c.report));
+        let inner = self
+            .inner
+            .card(&self.case.design, &self.case.material, tooth);
+        let anatomy = self.anatomy.card(
+            &self.case,
+            tooth,
+            inner.busy.is_some(),
+            inner.error.filter(|_| inner.has_margin && inner.has_axis),
+        );
+        let adapting = self.adapts_contacts(tooth) && self.contacts.busy();
+        card.busy = anatomy
+            .busy
+            .or(adapting.then_some("Adapting crown\u{2026}"));
+        card.error = anatomy.error;
+        card.map_available = self.can_show_color_maps();
+        card.map_on = self.color_maps.active() == Some(ColorMapKind::Thickness);
+        card
     }
 
     fn material_picker(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -3226,7 +3300,7 @@ impl DentCraftApp {
             .filter(|s| {
                 matches!(
                     s.id,
-                    StepId::InnerSurface | StepId::Anatomy | StepId::Occlusion
+                    StepId::InnerSurface | StepId::Anatomy | StepId::Occlusion | StepId::Thickness
                 )
             })
             .and(self.tooth);
@@ -3238,10 +3312,16 @@ impl DentCraftApp {
             tooth,
         });
         // The crown is built on the inner surface, which the Inner step keeps computing here.
+        // The Minimum thickness step rebuilds it here too when an override changes.
         let tooth = self
             .session
             .current()
-            .filter(|s| matches!(s.id, StepId::Anatomy | StepId::Occlusion))
+            .filter(|s| {
+                matches!(
+                    s.id,
+                    StepId::Anatomy | StepId::Occlusion | StepId::Thickness
+                )
+            })
             .and(self.tooth);
         self.anatomy.update(anatomy_step::StepFrame {
             case: &self.case,
@@ -3272,11 +3352,18 @@ impl DentCraftApp {
             neighbours: pontic_neighbours,
             library: self.anatomy.library_source(),
         });
+        // A crown rebuilt in the Minimum thickness step is adapted to its contacts again.
         let tooth = self
             .session
             .current()
-            .filter(|s| s.id == StepId::Occlusion)
-            .and(self.tooth);
+            .filter(|s| s.id == StepId::Occlusion || s.id == StepId::Thickness)
+            .and(self.tooth)
+            .filter(|&t| {
+                self.session
+                    .current()
+                    .is_some_and(|s| s.id == StepId::Occlusion)
+                    || self.adapts_contacts(t)
+            });
         let jaw = tooth.and_then(|t| {
             let id = margin_step::arch_scan(&self.objects, t)?;
             match self.margin.tracer(id, &self.objects) {

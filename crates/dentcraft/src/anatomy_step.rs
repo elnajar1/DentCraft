@@ -931,18 +931,21 @@ impl AnatomyStep {
             }
         }
         let design = &f.case.design;
-        let material = &f.case.material;
-        let wanted = f.tooth.zip(f.surface).map(|(tooth, surface)| Key {
-            tooth,
-            surface,
-            anatomy: design
-                .teeth
-                .get(&tooth)
-                .map(|t| t.anatomy)
-                .unwrap_or_default(),
-            forward: design.jaw_frame.map(|j| DVec3::from_array(j.forward)),
-            min_occlusal: material.min_occlusal_thickness,
-            min_wall: material.min_wall_thickness,
+        let wanted = f.tooth.zip(f.surface).map(|(tooth, surface)| {
+            // The material's minimums, raised by the Minimum thickness step's overrides.
+            let (min_occlusal, min_wall) = crate::thickness_step::minimums(f.case, tooth);
+            Key {
+                tooth,
+                surface,
+                anatomy: design
+                    .teeth
+                    .get(&tooth)
+                    .map(|t| t.anatomy)
+                    .unwrap_or_default(),
+                forward: design.jaw_frame.map(|j| DVec3::from_array(j.forward)),
+                min_occlusal,
+                min_wall,
+            }
         });
         if wanted.as_ref().map(|k| k.tooth) != self.shown.as_ref().map(|k| k.tooth) {
             // Another tooth (or no surface): drop the other crown now.

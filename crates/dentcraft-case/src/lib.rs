@@ -11,7 +11,7 @@ pub use case::{
 };
 pub use design::{
     AnatomyDesign, ContactDesign, Design, InnerSurfaceOverrides, JawFrame, MarginControl,
-    PonticBaseDesign, PonticBaseKind, ToothDesign,
+    PonticBaseDesign, PonticBaseKind, ThicknessOverrides, ToothDesign,
 };
 pub use material::{InvalidMaterial, Material};
 pub use report::{

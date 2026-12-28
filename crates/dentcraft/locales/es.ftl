@@ -144,3 +144,21 @@ margin-close = Cerrar margen
 margin-close-tip = Cerrar el contorno y guardar el margen trazado (Intro)
 margin-undo-point = Deshacer punto
 margin-undo-point-tip = Quitar el último punto (Ctrl+Z)
+
+## Minimum thickness step
+
+thickness-material-minimum = Mínimo del material: { $value } mm
+thickness-override-tip = Suba el mínimo de este diente por encima del del material. La corona se reconstruye con él.
+thickness-param-reset-tip = Volver al mínimo del material
+thickness-measured = Grosor mín.
+thickness-thickened-area = Engrosado
+thickness-pass = Cumple los mínimos: no se engrosó nada
+thickness-thickened-here = Engrosado aquí: { $area } mm² hasta { $max } mm
+thickness-no-crown = Este diente aún no tiene corona.
+thickness-anatomy-step = Paso de anatomía
+thickness-pontic = El grosor del póntico aún no se mide.
+thickness-reset = Restablecer al material
+thickness-reset-tip = Usar los grosores mínimos del material para este diente
+thickness-show-map = Mostrar mapa de grosor
+thickness-hide-map = Ocultar mapa de grosor
+thickness-map-tip = Colorear las coronas por grosor de pared frente al mínimo requerido

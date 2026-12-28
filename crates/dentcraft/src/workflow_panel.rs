@@ -21,6 +21,7 @@ use crate::i18n::tr;
 use crate::inner_step::InnerParam;
 use crate::pontic_step::{self, CLEARANCE_RANGE, PonticBaseCard};
 use crate::theme::{Palette, RADIUS_SM, SIZE_SMALL};
+use crate::thickness_step::{OVERRIDE_MAX_MM, ThicknessCard, ThicknessParam, Verdict};
 use crate::widgets::{self, Icon, paint_icon, small_button};
 
 /// Shown on every step whose design tools are not built yet.
@@ -106,6 +107,14 @@ pub enum StepAction {
     /// Adapt the current tooth's crown to its neighbours and antagonist.
     AdaptContacts,
     MapReference(crate::contacts_step::MapReference),
+    /// Set a minimum thickness of the current tooth in millimetres; `true` while it is dragged.
+    SetThickness(ThicknessParam, f64, bool),
+    /// A drag of a minimum thickness ended.
+    EndThicknessDrag,
+    /// Put the current tooth's minimum thicknesses back to the material's.
+    ResetThickness,
+    /// Turn the wall thickness colour map on or off.
+    ToggleThicknessMap,
     /// Simplify the crowns before writing them (or not).
     SetSimplify(bool),
     /// Rotate exported meshes so each unit's insertion axis aligns with +Z for CAM.
@@ -299,6 +308,8 @@ pub struct WorkflowView<'a> {
     pub pontic: Option<PonticBaseCard>,
     /// The Occlusion & contacts step's card, when that step is active.
     pub contacts: Option<ContactsCard>,
+    /// The Minimum thickness step's card, when that step is active.
+    pub thickness: Option<ThicknessCard>,
     /// The Connectors step's card, when that step is active.
     pub connectors: Option<ConnectorsCard>,
     /// The Finish & export step's card, when that step is active.
@@ -462,6 +473,7 @@ fn has_tooth_tools(id: StepId) -> bool {
             | StepId::Anatomy
             | StepId::PonticBase
             | StepId::Occlusion
+            | StepId::Thickness
     )
 }
 
@@ -670,6 +682,14 @@ fn active_card(
             .iter()
             .position(|s| s.id == StepId::Anatomy && s.teeth.contains(&card.tooth));
         if let Some(a) = contacts_section(ui, card, anatomy_step, p) {
+            action = Some(a);
+        }
+    } else if let Some(card) = view.thickness.as_ref().filter(|_| id == StepId::Thickness) {
+        let anatomy_step = session
+            .steps()
+            .iter()
+            .position(|s| s.id == StepId::Anatomy && s.teeth.contains(&card.tooth));
+        if let Some(a) = thickness_section(ui, card, anatomy_step, p) {
             action = Some(a);
         }
     } else if let Some(card) = view
@@ -1618,6 +1638,168 @@ fn contacts_section(
 
 /// The Connectors step's card: per-connector cross-section area vs the material minimum with a
 /// green / amber / red indicator. Red warnings stay visible and never block continuing.
+/// The Minimum thickness step's card: the material's minimums and the tooth's raised ones, the
+/// crown's measured thickness with a pass or "thickened here" line, the thickness map and Reset.
+/// `anatomy_step` is the index of the tooth's Anatomy step, for the button when it has no crown.
+fn thickness_section(
+    ui: &mut Ui,
+    card: &ThicknessCard,
+    anatomy_step: Option<usize>,
+    p: &Palette,
+) -> Option<StepAction> {
+    let mut action = None;
+    egui::Frame::new()
+        .fill(p.panel)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Tooth {}", card.tooth))
+                        .strong()
+                        .color(p.text),
+                );
+                if let Some(busy) = card.busy.filter(|_| !card.pontic) {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(busy).size(SIZE_SMALL).color(p.text_dim));
+                        ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                    });
+                }
+            });
+            if card.pontic {
+                ui.label(
+                    RichText::new(tr!("thickness-pontic"))
+                        .size(SIZE_SMALL)
+                        .color(p.text_dim),
+                );
+                return;
+            }
+            for (idx, param) in ThicknessParam::ALL.into_iter().enumerate() {
+                let edited = card.overridden[idx];
+                let material = card.material[idx];
+                ui.horizontal(|ui| {
+                    let name = tr!(param.message_id());
+                    let label = if edited {
+                        RichText::new(format!("\u{2022} {name}"))
+                            .size(SIZE_SMALL)
+                            .color(p.accent)
+                            .strong()
+                    } else {
+                        RichText::new(name).size(SIZE_SMALL).color(p.text_dim)
+                    };
+                    ui.label(label).on_hover_text(tr!(
+                        "thickness-material-minimum",
+                        value = widgets::fmt_mm(material, 2)
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if edited
+                            && small_button(ui, "\u{21ba}", true, false)
+                                .on_hover_text(tr!("thickness-param-reset-tip"))
+                                .clicked()
+                        {
+                            // The material's own value clears the override.
+                            action = Some(StepAction::SetThickness(param, material, false));
+                        }
+                        let mut v = card.values[idx];
+                        let r = ui
+                            .add(
+                                egui::DragValue::new(&mut v)
+                                    .range(material..=OVERRIDE_MAX_MM.max(material))
+                                    .speed(0.01)
+                                    .fixed_decimals(2)
+                                    .suffix(" mm"),
+                            )
+                            .on_hover_text(tr!("thickness-override-tip"));
+                        if r.changed() {
+                            action = Some(StepAction::SetThickness(param, v, r.dragged()));
+                        } else if r.drag_stopped() {
+                            action = Some(StepAction::EndThicknessDrag);
+                        }
+                    });
+                });
+            }
+            if let Some((thickness, area)) = card.measured {
+                let rows = [
+                    (
+                        tr!("thickness-measured"),
+                        format!("{} mm", widgets::fmt_mm(thickness, 3)),
+                    ),
+                    (
+                        tr!("thickness-thickened-area"),
+                        format!("{} mm\u{b2}", widgets::fmt_mm(area, 1)),
+                    ),
+                ];
+                for (name, text) in rows {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(text).color(p.text).strong());
+                        });
+                    });
+                }
+            }
+            match card.verdict {
+                Some(Verdict::Pass) => {
+                    ui.label(
+                        RichText::new(tr!("thickness-pass"))
+                            .size(SIZE_SMALL)
+                            .color(p.ok),
+                    );
+                }
+                Some(Verdict::Thickened { area_mm2, max_mm }) => {
+                    ui.label(
+                        RichText::new(tr!(
+                            "thickness-thickened-here",
+                            area = widgets::fmt_mm(area_mm2, 1),
+                            max = widgets::fmt_mm(max_mm, 2)
+                        ))
+                        .size(SIZE_SMALL)
+                        .color(p.warning),
+                    );
+                }
+                None if card.busy.is_none() && card.error.is_none() => {
+                    ui.label(
+                        RichText::new(tr!("thickness-no-crown"))
+                            .size(SIZE_SMALL)
+                            .color(p.text_dim),
+                    );
+                    if let Some(index) = anatomy_step
+                        && small_button(ui, &tr!("thickness-anatomy-step"), true, true).clicked()
+                    {
+                        action = Some(StepAction::Tooth(index, card.tooth));
+                    }
+                }
+                None => {}
+            }
+            if let Some(error) = &card.error {
+                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if small_button(ui, &tr!("thickness-reset"), card.overridden(), false)
+                    .on_hover_text(tr!("thickness-reset-tip"))
+                    .clicked()
+                {
+                    action = Some(StepAction::ResetThickness);
+                }
+                let label = if card.map_on {
+                    tr!("thickness-hide-map")
+                } else {
+                    tr!("thickness-show-map")
+                };
+                if small_button(ui, &label, card.map_available, card.map_on)
+                    .on_hover_text(tr!("thickness-map-tip"))
+                    .clicked()
+                {
+                    action = Some(StepAction::ToggleThicknessMap);
+                }
+            });
+        });
+    action
+}
+
 fn connectors_section(ui: &mut Ui, card: &ConnectorsCard, p: &Palette) {
     egui::Frame::new()
         .fill(p.panel)
@@ -2313,6 +2495,7 @@ mod tests {
                             anatomy: None,
                             pontic: None,
                             contacts: None,
+                            thickness: None,
                             connectors: None,
                             export: None,
                             auto_design: None,
@@ -2414,6 +2597,7 @@ mod tests {
                     anatomy: None,
                     pontic: Some(card.clone()),
                     contacts: None,
+                    thickness: None,
                     connectors: None,
                     export: None,
                     auto_design: None,
@@ -2424,6 +2608,60 @@ mod tests {
         );
         output.textures_delta.clear();
         assert!(has_tooth_tools(StepId::PonticBase));
+    }
+
+    #[test]
+    fn thickness_step_renders_its_panel_with_and_without_a_crown() {
+        let viewport = Rect::from_min_size(egui::pos2(0.0, 32.0), vec2(1200.0, 800.0));
+        let mut case = Case::new("crown");
+        let tooth = Fdi::new(26).unwrap();
+        case.set_unit(tooth, dentcraft_case::RestorationKind::Crown);
+        let mut session = Session::for_case(&case);
+        while session.current().unwrap().id != StepId::Thickness {
+            session.complete().unwrap();
+        }
+        assert!(has_tooth_tools(StepId::Thickness));
+        let report = dentcraft_design::CrownReport {
+            min_thickness: 0.08,
+            thickened_area: 2.5,
+            max_thickening: 0.12,
+        };
+        let ctx = egui::Context::default();
+        for report in [Some(&report), None] {
+            let mut card = ThicknessCard::new(&case, tooth, report);
+            card.map_available = true;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    WorkflowView {
+                        session: &session,
+                        case: &case,
+                        has_jaw_scan: true,
+                        error: None,
+                        tooth: Some(tooth),
+                        margin: None,
+                        needs_trace: &[],
+                        results: &ToothResults::default(),
+                        orient: None,
+                        axis: None,
+                        inner: None,
+                        anatomy: None,
+                        pontic: None,
+                        contacts: None,
+                        thickness: Some(card.clone()),
+                        connectors: None,
+                        export: None,
+                        auto_design: None,
+                        can_auto_design: false,
+                    }
+                    .show(ui, viewport);
+                },
+            );
+            output.textures_delta.clear();
+        }
     }
 
     #[test]
@@ -2511,6 +2749,7 @@ mod tests {
                         anatomy: None,
                         pontic: None,
                         contacts: None,
+                        thickness: None,
                         connectors: Some(card.clone()),
                         export: None,
                         auto_design: None,

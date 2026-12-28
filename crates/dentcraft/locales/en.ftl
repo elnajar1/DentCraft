@@ -149,6 +149,26 @@ margin-close-tip = Close the loop and store the traced margin (Enter)
 margin-undo-point = Undo point
 margin-undo-point-tip = Remove the last point (Ctrl+Z)
 
+## Minimum thickness step
+
+# $value is in millimetres, already formatted.
+thickness-material-minimum = Material minimum: { $value } mm
+thickness-override-tip = Raise this tooth's minimum above the material's. The crown is rebuilt to it.
+thickness-param-reset-tip = Back to the material's minimum
+thickness-measured = Min thickness
+thickness-thickened-area = Thickened
+thickness-pass = Meets the minimums: nothing was thickened
+# $area in mm², $max in mm, both already formatted.
+thickness-thickened-here = Thickened here: { $area } mm² by up to { $max } mm
+thickness-no-crown = No crown for this tooth yet.
+thickness-anatomy-step = Anatomy step
+thickness-pontic = Pontic thickness is not measured yet.
+thickness-reset = Reset to material
+thickness-reset-tip = Use the material's minimum thicknesses for this tooth
+thickness-show-map = Show thickness map
+thickness-hide-map = Hide thickness map
+thickness-map-tip = Colour the crowns by wall thickness against the required minimum
+
 ## Errors and next actions
 # Each says what happened and what to do next.
 
