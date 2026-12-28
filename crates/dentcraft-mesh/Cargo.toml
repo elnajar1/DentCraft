@@ -11,6 +11,7 @@ glam = { version = "0.34.1", features = ["serde"] }
 parry3d-f64 = "0.31.1"
 serde = { version = "1.0.229", features = ["derive"] }
 manifold-csg = { version = "=0.5.1", optional = true, default-features = false }
+spade.workspace = true
 
 [lints]
 workspace = true

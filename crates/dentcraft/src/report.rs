@@ -461,7 +461,7 @@ mod tests {
     #[test]
     fn report_after_design_edit_uses_live_crown_not_stale_stl() {
         use crate::anatomy_step::LibrarySource;
-        use crate::export_step::PlanItem;
+        use crate::export_step::{ExportTarget, PlanItem};
 
         let dir =
             std::env::temp_dir().join(format!("dentcraft-app-report-stale-{}", std::process::id()));
@@ -486,11 +486,11 @@ mod tests {
         export.start(
             dir.clone(),
             &case,
-            &[PlanItem {
+            &[ExportTarget::Single(PlanItem {
                 tooth,
                 kind: RestorationKind::Crown,
                 crown: Some(crown_v1.clone()),
-            }],
+            })],
         );
         while export.busy() {
             export.update();
@@ -683,7 +683,7 @@ mod tests {
         use dentcraft_render::{MeshData, MeshId};
 
         use crate::anatomy_step::LibrarySource;
-        use crate::export_step::PlanItem;
+        use crate::export_step::{ExportTarget, PlanItem};
         use crate::loader::Loaded;
         use crate::objects::{ObjectState, STONE};
 
@@ -797,21 +797,21 @@ mod tests {
             dir.clone(),
             &case,
             &[
-                PlanItem {
+                ExportTarget::Single(PlanItem {
                     tooth: t14,
                     kind: RestorationKind::Crown,
                     crown: Some(crown_14),
-                },
-                PlanItem {
+                }),
+                ExportTarget::Single(PlanItem {
                     tooth: t15,
                     kind: RestorationKind::Pontic,
                     crown: Some(pontic_15.clone()),
-                },
-                PlanItem {
+                }),
+                ExportTarget::Single(PlanItem {
                     tooth: t16,
                     kind: RestorationKind::Crown,
                     crown: Some(crown_16),
-                },
+                }),
             ],
         );
         while export.busy() {

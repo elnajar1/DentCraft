@@ -2,6 +2,7 @@
 //! Geometry uses `f64`, distances are millimetres, and angles in the public API are degrees.
 
 pub mod axis;
+pub mod bridge;
 pub mod case_export;
 pub mod connector;
 pub mod crown;
@@ -24,6 +25,10 @@ pub use axis::{
     best_common_insertion_axis, best_common_insertion_axis_with_params, best_insertion_axis,
     best_insertion_axis_with_margin, best_insertion_axis_with_margin_and_params,
     best_insertion_axis_with_params, undercut_map, undercut_map_with_params,
+};
+pub use bridge::{
+    BridgePart, BridgeReport, MAX_MARGIN_DEVIATION_MM, MergedBridge, merge_bridge,
+    merge_bridge_meshes,
 };
 pub use case_export::{MAX_SIMPLIFY_ERROR_MM, SavedCaseBuildOptions, build_saved_case_package};
 pub use connector::{

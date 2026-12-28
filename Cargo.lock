@@ -739,6 +739,7 @@ dependencies = [
  "manifold-csg",
  "parry3d-f64",
  "serde",
+ "spade",
 ]
 
 [[package]]
