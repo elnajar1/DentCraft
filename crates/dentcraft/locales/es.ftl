@@ -18,6 +18,15 @@ help-menu-tip = Acerca de DentCraft y actualizaciones
 help-about = Acerca de DentCraft…
 help-check-updates = Buscar actualizaciones
 
+## Start screen
+
+start-title = Comenzar un caso
+start-hint = Arrastre aquí escaneos STL, PLY u OBJ, o un caso .dentcraft
+start-recent = Casos recientes
+start-recent-missing = Archivo no encontrado
+start-recent-no-teeth = Sin dientes
+start-recent-remove = Quitar de la lista
+
 ## About
 
 about-title = Acerca de DentCraft

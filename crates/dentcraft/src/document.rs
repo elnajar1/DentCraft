@@ -88,12 +88,15 @@ pub fn suggested_file_name(case: &Case) -> String {
     format!("{}.{EXTENSION}", stem.trim_end_matches(['.', ' ']))
 }
 
+/// Whether `path` names a DentCraft case file, by its extension.
+pub fn is_case_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION))
+}
+
 /// Gives `path` the case extension when it has none or another one.
 pub fn with_case_extension(mut path: PathBuf) -> PathBuf {
-    let has = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION));
-    if !has {
+    if !is_case_file(&path) {
         path.set_extension(EXTENSION);
     }
     path
@@ -301,5 +304,13 @@ mod tests {
             with_case_extension(PathBuf::from("b.DentCraft")),
             PathBuf::from("b.DentCraft")
         );
+    }
+
+    #[test]
+    fn dropped_case_files_are_told_from_scans_by_extension() {
+        assert!(is_case_file(Path::new("/lab/crown.dentcraft")));
+        assert!(is_case_file(Path::new("C:/Lab/Crown.DENTCRAFT")));
+        assert!(!is_case_file(Path::new("/lab/upper.stl")));
+        assert!(!is_case_file(Path::new("/lab/dentcraft")));
     }
 }
