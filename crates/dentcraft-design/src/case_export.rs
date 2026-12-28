@@ -608,9 +608,9 @@ mod tests {
     fn a_unit_that_cannot_be_built_does_not_stop_the_others() {
         let dir = temp_dir("bad-units");
         let die = stump();
-        // 16 has no upper scan; 36 has a margin that cannot be followed (three copies of one
-        // point: it passes the repair on load, which clears margins of fewer than 3 points, and
-        // fails when it is followed on the scan); 46 is fine.
+        // 16 has no upper scan; 36 has a margin that cannot be followed (three points on one
+        // spot: enough to survive the repair pass that runs when a case file opens, which clears
+        // margins under 3 points); 46 is fine.
         let mut case = case_on(&die, &[t(16), t(36), t(46)], &dir);
         case.design.teeth.get_mut(&t(36)).unwrap().margin = Some(vec![die.margin[0]; 3]);
         let path = dir.join("case.dentcraft");
