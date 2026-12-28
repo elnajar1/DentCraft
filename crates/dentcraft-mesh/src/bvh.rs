@@ -183,6 +183,45 @@ impl Bvh {
             distance: best_distance_squared.sqrt(),
         })
     }
+
+    /// Calls `visit` for every candidate triangle whose leaf box overlaps `bounds`.
+    /// Guaranteed to visit every triangle whose bounding box overlaps `bounds`.
+    /// Invalid or inverted boxes visit nothing.
+    pub fn query_aabb(&self, bounds: Aabb, mut visit: impl FnMut(u32)) {
+        if self.nodes.is_empty()
+            || !bounds.min.is_finite()
+            || !bounds.max.is_finite()
+            || bounds.min.x > bounds.max.x
+            || bounds.min.y > bounds.max.y
+            || bounds.min.z > bounds.max.z
+        {
+            return;
+        }
+        let mut stack = vec![0u32];
+        while let Some(index) = stack.pop() {
+            let node = &self.nodes[index as usize];
+            if !boxes_overlap(&node.bounds, &bounds) {
+                continue;
+            }
+            if node.count > 0 {
+                for &triangle in self.leaf(node) {
+                    visit(triangle);
+                }
+            } else {
+                stack.push(node.first);
+                stack.push(node.first + 1);
+            }
+        }
+    }
+}
+
+fn boxes_overlap(a: &Aabb, b: &Aabb) -> bool {
+    a.min.x <= b.max.x
+        && a.max.x >= b.min.x
+        && a.min.y <= b.max.y
+        && a.max.y >= b.min.y
+        && a.min.z <= b.max.z
+        && a.max.z >= b.min.z
 }
 
 fn triangle_bounds([a, b, c]: [DVec3; 3]) -> Aabb {
@@ -542,5 +581,48 @@ mod tests {
             bvh.raycast(&mesh, DVec3::new(0.5, 0.0, 1.0), -DVec3::Z)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn bvh_query_aabb_visits_every_overlapping_triangle() {
+        let mesh = sphere();
+        let bvh = Bvh::build(&mesh);
+        let query = Aabb {
+            min: DVec3::new(7.0, -2.0, -2.0),
+            max: DVec3::new(11.0, 2.0, 2.0),
+        };
+        let mut visited = std::collections::HashSet::new();
+        bvh.query_aabb(query, |tri| {
+            visited.insert(tri);
+        });
+        assert!(!visited.is_empty());
+        assert!(visited.len() < mesh.triangle_count() / 2);
+        for t in 0..mesh.triangle_count() {
+            if boxes_overlap(&triangle_bounds(mesh.triangle(t)), &query) {
+                assert!(
+                    visited.contains(&(t as u32)),
+                    "triangle {t} overlapped query box but was not visited"
+                );
+            }
+        }
+        // Empty mesh, inverted box and non-finite box visit nothing.
+        let empty = TriMesh::default();
+        let mut count = 0;
+        Bvh::build(&empty).query_aabb(query, |_| count += 1);
+        bvh.query_aabb(
+            Aabb {
+                min: DVec3::ONE,
+                max: DVec3::ZERO,
+            },
+            |_| count += 1,
+        );
+        bvh.query_aabb(
+            Aabb {
+                min: DVec3::NAN,
+                max: DVec3::ONE,
+            },
+            |_| count += 1,
+        );
+        assert_eq!(count, 0);
     }
 }

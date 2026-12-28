@@ -40,7 +40,8 @@ pub struct OpenCaseArgs {
     /// Tooth chart restorations to configure.
     #[serde(default)]
     pub units: Vec<UnitInput>,
-    /// Connected adjacent tooth pairs for bridges, e.g. `[[14, 15], [15, 16]]`.
+    /// Connected adjacent tooth pairs for bridges, e.g. `[[14, 15], [15, 16]]`. Both teeth must be
+    /// adjacent crown, coping or pontic units (pontics already connect to such neighbours).
     #[serde(default)]
     pub connectors: Vec<[u8; 2]>,
     /// Optional folder containing a user tooth library (`library.json` + meshes).
@@ -83,11 +84,13 @@ pub struct SetParameterArgs {
     /// Parameter name: `cement_gap`, `seal_gap`, `seal_width`, `transition_width`,
     /// `min_occlusal_thickness`, `min_wall_thickness`, `margin_thickness`,
     /// `proximal_contact`, `occlusal_clearance`, `mesiodistal`, `buccolingual`,
-    /// `height`, `cusp_height`, `wear`, `rotation_deg`, or `material`.
+    /// `height`, `cusp_height`, `wear`, `rotation_deg`, `material`, or for pontic units
+    /// `pontic_base` and `pontic_clearance`.
     pub parameter: String,
     /// Numeric value in millimetres (or factor/degrees for anatomy parameters).
     pub value: Option<f64>,
-    /// String value (used when `parameter` is `"material"`).
+    /// String value (used when `parameter` is `"material"` or `"pontic_base"`: `ovate`,
+    /// `modified_ridge_lap`, or `sanitary`).
     pub string_value: Option<String>,
 }
 
@@ -111,10 +114,21 @@ pub struct DesignCrownArgs {
 /// Input arguments for `design_bridge`.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct DesignBridgeArgs {
-    /// Optional list of FDI tooth codes forming the bridge. Uses the case's connected
-    /// bridge groups when omitted.
+    /// Optional FDI tooth codes of one connected bridge (any order). Uses the case's first
+    /// multi-unit bridge when omitted.
     #[serde(default)]
     pub teeth: Vec<u8>,
+    /// Share one insertion axis across all crown abutments (default `true`, as in the app).
+    /// `false` designs each abutment as `design_crown` does (its stored axis, else its own best
+    /// axis).
+    pub common_axis: Option<bool>,
+    /// Optional fixed common insertion axis (unit or non-unit vector). When omitted with
+    /// `common_axis` on, the best low-undercut common axis is searched.
+    pub insertion_axis: Option<[f64; 3]>,
+    /// Whether to adapt abutment occlusal contacts against the antagonist scan (default `true`).
+    pub adapt_contacts: Option<bool>,
+    /// Optional inner-surface sampling grid step in mm for the abutments (`0.01`–`0.1`).
+    pub grid_step_mm: Option<f64>,
 }
 
 /// Input arguments for `measure`.
@@ -217,6 +231,9 @@ pub struct CaseInfoOutput {
     pub scans: Vec<ScanInfo>,
     pub validation_issues: Vec<String>,
     pub workflow_progress: [usize; 2],
+    /// What `open_case` repaired in a damaged case file; left out when nothing was.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repairs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -295,13 +312,72 @@ pub struct DesignCrownOutput {
     pub notes: Vec<String>,
 }
 
+/// Shared bridge insertion axis and its undercut metrics.
+#[derive(Clone, Debug, Serialize)]
+pub struct CommonAxisOutput {
+    pub axis: [f64; 3],
+    /// `true` when the axis came from `insertion_axis`, `false` when it was searched.
+    pub fixed: bool,
+    pub total_undercut_area_mm2: f64,
+    pub min_draft_deg: f64,
+    pub max_margin_overhang_mm: Option<f64>,
+    pub tilt_deg: f64,
+    pub abutments: Vec<u8>,
+}
+
+/// Measured tissue clearance of a shaped pontic base.
+#[derive(Clone, Debug, Serialize)]
+pub struct PonticBaseOutput {
+    /// `ovate`, `modified_ridge_lap`, or `sanitary`.
+    pub kind: String,
+    pub clearance_mm: f64,
+    pub target_clearance_mm: f64,
+    pub min_distance_mm: f64,
+    pub mean_contact_distance_mm: f64,
+    pub max_shortfall_mm: f64,
+    pub clamped_vertices: usize,
+}
+
+/// One designed bridge unit (abutment crown or pontic).
+#[derive(Clone, Debug, Serialize)]
+pub struct BridgeUnitOutput {
+    pub tooth: u8,
+    pub kind: String,
+    pub template_source: String,
+    pub insertion_axis: Option<[f64; 3]>,
+    pub vertices: usize,
+    pub triangles: usize,
+    pub closed: bool,
+    pub size_mm: Option<[f64; 3]>,
+    pub volume_mm3: Option<f64>,
+    pub min_thickness_mm: Option<f64>,
+    pub pontic_base: Option<PonticBaseOutput>,
+    pub notes: Vec<String>,
+}
+
+/// Minimum cross-section area of one connector against the material minimum.
+#[derive(Clone, Debug, Serialize)]
+pub struct ConnectorCheckOutput {
+    pub teeth: [u8; 2],
+    pub area_mm2: Option<f64>,
+    pub min_area_mm2: f64,
+    /// `ok`, `marginal` (within 10 % above the minimum), `below_minimum`, or `error`.
+    pub status: String,
+    pub note: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DesignBridgeOutput {
+    /// `designed` when every connector meets the material minimum, else
+    /// `connector_below_minimum` (or `connector_error` when a connector could not be measured).
     pub status: String,
     pub message: String,
     pub teeth: Vec<u8>,
     pub connectors: Vec<[u8; 2]>,
     pub min_connector_area_mm2: f64,
+    pub common_axis: Option<CommonAxisOutput>,
+    pub units: Vec<BridgeUnitOutput>,
+    pub connector_checks: Vec<ConnectorCheckOutput>,
     pub validation_issues: Vec<String>,
 }
 
