@@ -10,6 +10,8 @@ mod engine;
 pub mod params;
 mod state;
 
+pub use engine::Engine;
+
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -22,7 +24,6 @@ use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, tool, tool_handler,
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::engine::Engine;
 use crate::params::*;
 
 /// Dedicated geometry worker stack size (64 MiB), matching the desktop app's worker threads so
