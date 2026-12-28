@@ -110,6 +110,43 @@ impl PonticBaseDesign {
     }
 }
 
+/// How contact adaptation modifies the outer crown surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactAdaptMode {
+    /// Smoothly deform a neighbourhood around the contact so morphology is preserved.
+    #[default]
+    ShapePreserving,
+    /// Trim only the intersecting or over-close region directly to the target distance.
+    PlainCut,
+}
+
+impl ContactAdaptMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A painted spherical region on the crown that contact adaptation must not change.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExclusionBrushDab {
+    pub center: [f64; 3],
+    pub radius: f64,
+}
+
+/// An interproximal cutting disc placed to trim or separate a contact along a plane.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContactDisc {
+    /// Centre of the disc in scan coordinates (mm).
+    pub center: [f64; 3],
+    /// Outward plane normal pointing toward the trimmed / neighbour side.
+    pub normal: [f64; 3],
+    /// Active radius of the disc (mm).
+    pub radius: f64,
+    /// Requested clearance behind the disc plane (mm, >= 0).
+    pub gap: f64,
+}
+
 /// One handle of an edited margin line.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MarginControl {
@@ -122,13 +159,20 @@ pub struct MarginControl {
 
 /// The tooth's contact targets, in millimetres of signed distance (negative = into the other
 /// surface): `proximal_contact` against the mesial and distal neighbours, `occlusal_clearance`
-/// against the antagonist. The default is a light 0.02 mm proximal contact and occlusal contact
-/// without penetration.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// against the antagonist, `mode` for shape-preserving vs plain-cut adaptation, painted
+/// `exclusions` that adaptation must not change, and an optional interproximal cutting `disc`.
+/// The default is a light 0.02 mm proximal contact and occlusal contact without penetration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContactDesign {
     pub proximal_contact: f64,
     pub occlusal_clearance: f64,
+    #[serde(default, skip_serializing_if = "ContactAdaptMode::is_default")]
+    pub mode: ContactAdaptMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusions: Vec<ExclusionBrushDab>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc: Option<ContactDisc>,
 }
 
 impl Default for ContactDesign {
@@ -136,6 +180,9 @@ impl Default for ContactDesign {
         Self {
             proximal_contact: -0.02,
             occlusal_clearance: 0.0,
+            mode: ContactAdaptMode::ShapePreserving,
+            exclusions: Vec::new(),
+            disc: None,
         }
     }
 }
@@ -256,11 +303,25 @@ mod tests {
             contacts: ContactDesign {
                 proximal_contact: -0.05,
                 occlusal_clearance: 0.1,
+                mode: ContactAdaptMode::PlainCut,
+                exclusions: vec![ExclusionBrushDab {
+                    center: [1.0, 2.0, 3.0],
+                    radius: 1.5,
+                }],
+                disc: Some(ContactDisc {
+                    center: [4.0, 0.0, 2.0],
+                    normal: [1.0, 0.0, 0.0],
+                    radius: 5.5,
+                    gap: 0.05,
+                }),
             },
             ..tooth
         };
         let text = serde_json::to_string(&tooth).unwrap();
         assert!(text.contains("contacts"), "{text}");
+        assert!(text.contains("plain_cut"), "{text}");
+        assert!(text.contains("exclusions"), "{text}");
+        assert!(text.contains("disc"), "{text}");
         assert_eq!(serde_json::from_str::<ToothDesign>(&text).unwrap(), tooth);
         let partial: ToothDesign =
             serde_json::from_str(r#"{"contacts":{"occlusal_clearance":0.2}}"#).unwrap();

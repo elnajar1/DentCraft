@@ -34,10 +34,12 @@ pub use connector::{
     measure_units_connector_area_with_params, meshes_touch,
 };
 pub use contacts::{
-    AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, NEIGHBOUR_BEHIND_EXTREME_MM,
-    NEIGHBOUR_BELOW_MARGIN_MM, NEIGHBOUR_BESIDE_CROWN_MM, NEIGHBOUR_BEYOND_EXTREME_MM,
-    NEIGHBOUR_EXCLUDE_MM, NEIGHBOUR_KEEP_MM, NEIGHBOUR_MARGIN_GROW_MM, adapt_to_neighbours,
-    antagonist_near, crop_neighbours, fold_shortfall_note, signed_distance_at, signed_distance_map,
+    AdaptMode, AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, CuttingDisc, DiscTrimReport,
+    ExclusionSphere, NEIGHBOUR_BEHIND_EXTREME_MM, NEIGHBOUR_BELOW_MARGIN_MM,
+    NEIGHBOUR_BESIDE_CROWN_MM, NEIGHBOUR_BEYOND_EXTREME_MM, NEIGHBOUR_EXCLUDE_MM,
+    NEIGHBOUR_KEEP_MM, NEIGHBOUR_MARGIN_GROW_MM, adapt_to_neighbours,
+    adapt_to_neighbours_with_exclusions, antagonist_near, crop_neighbours, exclusion_mask,
+    fold_shortfall_note, signed_distance_at, signed_distance_map, trim_with_disc,
 };
 pub use crown::contacts;
 pub use crown::{

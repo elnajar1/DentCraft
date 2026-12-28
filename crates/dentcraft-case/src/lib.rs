@@ -10,8 +10,8 @@ pub use case::{
     Case, CaseFileError, CaseIssue, CaseRepair, Connector, RestorationKind, Scan, ScanRole, Unit,
 };
 pub use design::{
-    AnatomyDesign, ContactDesign, Design, InnerSurfaceOverrides, JawFrame, MarginControl,
-    PonticBaseDesign, PonticBaseKind, ToothDesign,
+    AnatomyDesign, ContactAdaptMode, ContactDesign, ContactDisc, Design, ExclusionBrushDab,
+    InnerSurfaceOverrides, JawFrame, MarginControl, PonticBaseDesign, PonticBaseKind, ToothDesign,
 };
 pub use material::{InvalidMaterial, Material};
 pub use report::{

@@ -96,7 +96,7 @@ impl ExportParameters {
         let td = case.design.teeth.get(&tooth);
         let overrides = td.map(|t| t.inner_surface).unwrap_or_default();
         let anatomy = td.map(|t| t.anatomy).unwrap_or_default();
-        let contacts = td.map(|t| t.contacts).unwrap_or_default();
+        let contacts = td.map(|t| t.contacts.clone()).unwrap_or_default();
         Self {
             cement_gap_mm: overrides.cement_gap.unwrap_or(case.material.cement_gap),
             seal_gap_mm: overrides.seal_gap.unwrap_or(DEFAULT_SEAL_GAP_MM),
