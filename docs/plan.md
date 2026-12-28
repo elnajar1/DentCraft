@@ -92,6 +92,44 @@ Driven by the Phase 1 comparison table; done in small slices, each with before/a
 - **Owner walkthrough** after each slice: the owner designs one crown from zero; every place he
   hesitates becomes the next fix.
 
+## Phase 3b — Easy for a non-expert
+
+Requested by the owner on 2026-12-26: someone who has never used dental CAD should finish a simple
+crown without help. Measured on the current app (screenshots of every step, crown 33 demo):
+
+| Seen today | Why it stops a beginner |
+|---|---|
+| The app opens on Case setup; its only button is "Close", and adding a scan is a small "+" | No visible first step |
+| Steps show undercut area, draft, seal gap, transition width | Numbers with no meaning to a beginner |
+| "Design with defaults", "Next" and the step's own button are all primary blue | No single next action |
+| The upper jaw covers the prepared tooth in the occlusal view | The work is hidden |
+| "Proximal contac", "Occlusal clearan" are cut off | Labels cannot be read |
+| Export says "Ready" while the contact map is red | The user trusts a crown that does not fit |
+| "Contact adaptation would fold the crown" | Says neither what is wrong nor what to do |
+
+The rule: **Guided mode is the default; Expert shows everything.** Guided hides, it never removes: the
+same steps and the same case file, one switch in the toolbar, remembered. An existing user who had
+the Expert strip open stays in Expert.
+
+Slices, one PR each, with before and after screenshots:
+
+1. **First run (`UX1`)**: start screen with "Open scans", recent cases and drag-and-drop. Case setup
+   reads as 1 Teeth, 2 Scans, 3 Material, ends in one "Start design" button, and says what is still
+   missing when it is disabled. Material numbers fold under "More".
+2. **Guided mode (`UX2`)**: four stages (Scans, Margin, Automatic design, Check and export) over the
+   existing steps. One plain sentence and one primary button per stage; numbers under "More"; every
+   technical word has a tooltip in plain language. No label is cut off at 1200x760.
+3. **The view helps (`UX3`)**: each step frames the working tooth and hides or fades the opposite jaw
+   until the bite matters.
+4. **Honest check screen (`UX4`)**, after the quality checks (#22): green, amber or red per check, in
+   plain words, with a button that goes to the step that fixes it. "Ready" only when nothing is red.
+5. **Arabic interface (`UX5`)**: right-to-left text and layout. egui has no bidirectional text, so it
+   starts with a small trial of text shaping before any translation.
+
+Done when a person who has not used DentCraft designs and exports the demo crown from the start screen
+in under 10 minutes without asking a question. The owner is the first tester; every hesitation becomes
+the next fix.
+
 ## Phase 4 — Widen: bridges and pontics
 
 Using `docs/reference/bridges.md` and cases 03 (3-unit), Atomica's 3-unit and 4-unit bridges.
@@ -140,7 +178,7 @@ self-contained PR:
 
 ## How the work is run
 
-- Order: 0 → 1 and 2 in parallel → 3 → 4 → 5. Phases 2–4 are lists of small single-purpose
+- Order: 0 → 1 and 2 in parallel → 3 → 3b → 4 → 5. Phases 2–4 are lists of small single-purpose
   tasks, one branch each.
 - **Codex does the building** (one job at a time, handoffs that quote file and line); Claude
   plans, writes handoffs, runs the reference study, re-runs the gates and reviews. Claude stays

@@ -112,9 +112,7 @@ fn sanitized_min_occlusal(min_occlusal_mm: f64, min_wall_mm: f64) -> f64 {
 fn sanitized_crown_params(min_occlusal_mm: f64, min_wall_mm: f64) -> CrownParams {
     let min_wall = sanitized_min_wall(min_wall_mm);
     let min_occlusal = sanitized_min_occlusal(min_occlusal_mm, min_wall);
-    let mut params = CrownParams::new(min_occlusal, min_wall);
-    params.margin_thickness = params.margin_thickness.min(min_wall).min(min_occlusal);
-    params
+    CrownParams::with_capped_ledge(min_occlusal, min_wall, None).0
 }
 
 fn thickness_scale_max_mm(min_wall_mm: f64, min_occlusal_mm: f64) -> f64 {
