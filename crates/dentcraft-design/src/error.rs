@@ -1,5 +1,23 @@
 //! Shared failures for restoration design.
 
+/// The bound that stopped a crown build. All but [`Time`](Self::Time) are counted, so the
+/// same input reaches them on every machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CrownBuildLimit {
+    /// More surface queries than any converging correction needs.
+    #[error("work limit of {allowed} surface queries reached")]
+    Work { allowed: u64 },
+    /// A face stretched past the size that can be sampled.
+    #[error("a face grew too large to sample")]
+    FaceSize,
+    /// A vertex moved further than a correction may.
+    #[error("a vertex moved further than allowed")]
+    Displacement,
+    /// The outer wall-clock backstop.
+    #[error("time limit reached")]
+    Time,
+}
+
 /// Invalid input or an unsupported geometric configuration.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum DesignError {
@@ -13,8 +31,16 @@ pub enum DesignError {
     #[error("crown deformation folds or intersects a surface")]
     CrownIntersection,
     /// The locked cervical edge or bounded correction could not satisfy thickness.
-    #[error("crown thickness correction did not converge (worst deficit {deficit:.6} mm)")]
-    CrownThickness { deficit: f64 },
+    #[error(
+        "crown thickness correction did not converge (worst deficit {deficit:.6} mm; {reason})"
+    )]
+    CrownThickness { deficit: f64, reason: &'static str },
+    /// Crown assembly reached one of its bounds; `limit` names which.
+    #[error("crown assembly stopped during {stage}: {limit}")]
+    CrownBuildBudget {
+        stage: &'static str,
+        limit: CrownBuildLimit,
+    },
     /// The projected scan lacks a sufficiently symmetric complete arch.
     #[error("partial arch: forward cannot be determined from this scan")]
     PartialArch,
