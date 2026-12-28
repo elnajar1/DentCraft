@@ -178,6 +178,21 @@ macro_rules! tr {
 }
 pub(crate) use tr;
 
+/// `tr_logical!("id")` or `tr_logical!("id", count = n)`: the message in the current
+/// language in logical reading order (not bidi-reordered), for [`crate::widgets::wrapped_label`]
+/// or interpolation into another message.
+macro_rules! tr_logical {
+    ($id:expr) => {
+        $crate::i18n::message_logical($id)
+    };
+    ($id:expr, $($name:ident = $value:expr),+ $(,)?) => {{
+        let mut args = ::fluent_bundle::FluentArgs::new();
+        $(args.set(stringify!($name), $value);)+
+        $crate::i18n::message_args_logical($id, &args)
+    }};
+}
+pub(crate) use tr_logical;
+
 fn restoration_id(kind: RestorationKind) -> &'static str {
     match kind {
         RestorationKind::Crown => "restoration-crown",
@@ -199,15 +214,54 @@ pub fn restoration_logical(kind: RestorationKind) -> String {
     message_logical(restoration_id(kind))
 }
 
-/// Shown name of a scan role.
-pub fn scan_role(role: ScanRole) -> String {
-    message(match role {
+fn scan_role_id(role: ScanRole) -> &'static str {
+    match role {
         ScanRole::Upper => "role-upper",
         ScanRole::Lower => "role-lower",
         ScanRole::UpperPreOp => "role-upper-pre-op",
         ScanRole::LowerPreOp => "role-lower-pre-op",
         ScanRole::Bite => "role-bite",
         ScanRole::Other => "role-other",
+    }
+}
+
+/// Shown name of a scan role.
+pub fn scan_role(role: ScanRole) -> String {
+    message(scan_role_id(role))
+}
+
+/// Logical (un-reordered) name of a scan role, for interpolation into another message.
+pub fn scan_role_logical(role: ScanRole) -> String {
+    message_logical(scan_role_id(role))
+}
+
+fn view_preset_id(preset: dentcraft_render::ViewPreset) -> &'static str {
+    match preset {
+        dentcraft_render::ViewPreset::Occlusal => "view-occlusal",
+        dentcraft_render::ViewPreset::Facial => "view-facial",
+        dentcraft_render::ViewPreset::Lingual => "view-lingual",
+        dentcraft_render::ViewPreset::Left => "view-left",
+        dentcraft_render::ViewPreset::Right => "view-right",
+        dentcraft_render::ViewPreset::Bottom => "view-bottom",
+    }
+}
+
+/// Shown name of a camera view preset.
+pub fn view_preset(preset: dentcraft_render::ViewPreset) -> String {
+    message(view_preset_id(preset))
+}
+
+/// Logical (un-reordered) name of a camera view preset, for interpolation into another message.
+pub fn view_preset_logical(preset: dentcraft_render::ViewPreset) -> String {
+    message_logical(view_preset_id(preset))
+}
+
+/// Shown name of a pontic base style.
+pub fn pontic_base_kind(kind: dentcraft_case::PonticBaseKind) -> String {
+    message(match kind {
+        dentcraft_case::PonticBaseKind::Ovate => "pontic-kind-ovate",
+        dentcraft_case::PonticBaseKind::ModifiedRidgeLap => "pontic-kind-ridge-lap",
+        dentcraft_case::PonticBaseKind::Sanitary => "pontic-kind-sanitary",
     })
 }
 
@@ -371,6 +425,7 @@ mod tests {
             }
             for call in [
                 "tr!(\"",
+                "tr_logical!(\"",
                 "message(\"",
                 "message_args(\"",
                 "message_logical(\"",
@@ -400,14 +455,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_message_formats_in_every_language() {
-        // Variables some messages need; a missing one is a formatting error.
-        let a = args(&[
+    fn sample_args() -> FluentArgs<'static> {
+        args(&[
             ("count", 3.into()),
             ("current", 2.into()),
             ("total", 4.into()),
-            ("stage", "Margin".into()),
+            ("stage", "X".into()),
             ("reason", "empty mesh".into()),
             ("tooth", "16".into()),
             ("a", "14".into()),
@@ -415,13 +468,49 @@ mod tests {
             ("quadrant", 1.into()),
             ("tooth_type", "molar".into()),
             ("arch", "upper".into()),
-            ("kind", "Crown".into()),
+            ("kind", "X".into()),
             ("version", "0.2.1".into()),
             ("date", "2026-12-10".into()),
             ("hash", "70882f9".into()),
             ("licence", "MIT OR Apache-2.0".into()),
             ("library", "DentCraft parametric".into()),
-        ]);
+            ("action", "X".into()),
+            ("view", "X".into()),
+            ("key", 1.into()),
+            ("name", "Case 1".into()),
+            ("time", "12:30".into()),
+            ("ms", "8.4".into()),
+            ("path", "case.dentcraft".into()),
+            ("title", "X".into()),
+            ("source", "14".into()),
+            ("group", "X".into()),
+            ("what", "X".into()),
+            ("min", "0.5".into()),
+            ("max", "1.0".into()),
+            ("val", "0.50".into()),
+            ("wall", "0.50".into()),
+            ("occlusal", "0.70".into()),
+            ("value", "0.70".into()),
+            ("span", "3.0".into()),
+            ("param", "X".into()),
+            ("direction", "X".into()),
+            ("step", "0.1".into()),
+            ("amount", "0.10".into()),
+            ("area", "9.0".into()),
+            ("pontic", "15".into()),
+            ("other", "14".into()),
+            ("triangles", "12,400".into()),
+            ("thickness", "0.80".into()),
+            ("size", "410.0 kB".into()),
+            ("files", 2.into()),
+            ("failed", 1.into()),
+            ("warning", "X".into()),
+        ])
+    }
+
+    #[test]
+    fn every_message_formats_in_every_language() {
+        let a = sample_args();
         for id in ids(Language::English.source()) {
             for language in Language::ALL {
                 let text = translate(language, &id, Some(&a));
@@ -617,39 +706,21 @@ mod tests {
     fn every_arabic_key_exists_in_english_with_the_same_variables() {
         let en = message_variables(Language::English.source());
         let ar = message_variables(Language::Arabic.source());
+        let es = message_variables(Language::Spanish.source());
         assert!(!ar.is_empty(), "ar.ftl must not be empty");
-        for (id, ar_vars) in &ar {
-            let en_vars = en
-                .get(id)
-                .unwrap_or_else(|| panic!("ar.ftl key `{id}` is missing from en.ftl"));
-            assert_eq!(
-                ar_vars, en_vars,
-                "ar.ftl key `{id}` variables {ar_vars:?} differ from en.ftl {en_vars:?}"
-            );
-        }
+        assert_eq!(
+            ar, en,
+            "ar.ftl and en.ftl must have the exact same keys and variables"
+        );
+        assert_eq!(
+            es, en,
+            "es.ftl and en.ftl must have the exact same keys and variables"
+        );
     }
 
     #[test]
     fn english_and_spanish_output_is_unchanged_by_bidi() {
-        let a = args(&[
-            ("count", 3.into()),
-            ("current", 2.into()),
-            ("total", 4.into()),
-            ("stage", "Margin".into()),
-            ("reason", "empty mesh".into()),
-            ("tooth", "16".into()),
-            ("a", "14".into()),
-            ("b", "15".into()),
-            ("quadrant", 1.into()),
-            ("tooth_type", "molar".into()),
-            ("arch", "upper".into()),
-            ("kind", "Crown".into()),
-            ("version", "0.2.1".into()),
-            ("date", "2026-12-10".into()),
-            ("hash", "70882f9".into()),
-            ("licence", "MIT OR Apache-2.0".into()),
-            ("library", "DentCraft parametric".into()),
-        ]);
+        let a = sample_args();
         for lang in [Language::English, Language::Spanish] {
             for id in ids(Language::English.source()) {
                 let logical = translate_logical(lang, &id, Some(&a));
@@ -713,7 +784,91 @@ mod tests {
             translate(Language::Arabic, "guided-stage-auto", None),
             "التلقائي التصميم"
         );
-        // Untranslated messages fall back to English unchanged.
-        assert_eq!(translate(Language::Arabic, "file-save", None), "Save");
+        check("file-save", "حفظ");
+        assert_eq!(
+            translate(Language::Arabic, "no-such-id", None),
+            "no-such-id"
+        );
+    }
+
+    /// Whole-word / whole-phrase case-insensitive ASCII match for English glossary terms.
+    fn contains_english_term(text: &str, term: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut start = 0;
+        while let Some(pos) = lower[start..].find(term) {
+            let abs = start + pos;
+            let end = abs + term.len();
+            let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+            let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+            start = abs + 1;
+        }
+        false
+    }
+
+    #[test]
+    fn arabic_messages_use_the_exact_glossary_terms() {
+        const GLOSSARY: &[(&str, &str)] = &[
+            ("crown", "تاج"),
+            ("bridge", "جسر"),
+            ("pontic", "سن تعويضي"),
+            ("abutment", "دعامة"),
+            ("connector", "وصلة"),
+            ("coping", "قلنسوة"),
+            ("veneer", "قشرة"),
+            ("inlay", "حشوة داخلية"),
+            ("onlay", "حشوة مغطية"),
+            ("preparation", "السن المحضّر"),
+            ("margin line", "خط الإنهاء"),
+            ("insertion axis", "محور الإدخال"),
+            ("undercut", "غؤور"),
+            ("draft", "زاوية الميل"),
+            ("inner surface", "السطح الداخلي"),
+            ("cement gap", "فراغ الأسمنت"),
+            ("seal", "منطقة الإحكام"),
+            ("anatomy", "شكل السن"),
+            ("cusp", "حدبة"),
+            ("occlusion", "الإطباق"),
+            ("occlusal surface", "السطح الإطباقي"),
+            ("occlusal clearance", "المسافة الإطباقية"),
+            ("antagonist", "السن المقابل"),
+            ("proximal contact", "نقطة التماس مع السن المجاور"),
+            ("minimum thickness", "أقل سُمك"),
+            ("mesial", "أنسي"),
+            ("distal", "وحشي"),
+            ("facial", "شفوي"),
+            ("lingual", "لساني"),
+            ("scan", "المسح"),
+            ("tooth library", "مكتبة الأسنان"),
+            ("export", "تصدير"),
+            ("opacity", "العتامة"),
+        ];
+
+        // The article "ال" comes and goes with Arabic grammar ("المسح", "مسح الفك"): compare
+        // the terms without it, word by word.
+        let bare = |text: &str| {
+            text.split_whitespace()
+                .map(|w| w.strip_prefix("ال").unwrap_or(w))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        let a = sample_args();
+        for id in ids(Language::English.source()) {
+            let en = translate_logical(Language::English, &id, Some(&a));
+            let ar = translate_logical(Language::Arabic, &id, Some(&a));
+            for &(en_term, ar_term) in GLOSSARY {
+                if !contains_english_term(&en, en_term) {
+                    continue;
+                }
+                assert!(
+                    bare(&ar).contains(&bare(ar_term)),
+                    "`{id}`: English `{en}` contains `{en_term}`, so Arabic `{ar}` must contain `{ar_term}`"
+                );
+            }
+        }
     }
 }

@@ -77,7 +77,7 @@ pub struct ContactsCard {
     /// An opposing-jaw scan is loaded.
     pub antagonist: bool,
     /// What the step is busy with.
-    pub busy: Option<&'static str>,
+    pub busy: Option<String>,
     /// Recoverable fallback note when adaptation would fold the crown.
     pub note: Option<String>,
     pub error: Option<String>,
@@ -89,9 +89,8 @@ pub use dentcraft_design::{antagonist_near, crop_neighbours as neighbours};
 /// Range of the distance colour map, in mm: penetration red, contact white, gap blue.
 pub const MAP_MIN_MM: f64 = -0.1;
 pub const MAP_MAX_MM: f64 = 0.3;
-/// Shown when the adaptation stopped at the material's minimum thickness.
-pub const THIN_WARNING: &str = "Occlusion needs a thinner crown than the material allows \u{2014} reduce the antagonist contact or adjust the prep";
 /// Shown when contact adaptation would fold or intersect the crown and the original crown is kept.
+#[cfg(test)]
 pub const FOLD_FALLBACK_NOTE: &str = "Contact adaptation would fold the crown \u{2014} keeping the original crown; inspect the distance map.";
 /// Renderer id of the crown mesh, clear of the other steps' ids.
 const MESH: MeshId = MeshId(u64::MAX - 3);
@@ -306,7 +305,7 @@ fn adapt_result_to_outcome(
         })),
         Err(DesignError::CrownIntersection) => Ok(AdaptOutcome::Folded {
             stamp,
-            note: FOLD_FALLBACK_NOTE.to_owned(),
+            note: crate::i18n::tr_logical!("contact-fold-note"),
         }),
         Err(e) => Err(describe(e)),
     }
@@ -635,7 +634,7 @@ impl ContactsStep {
         objects: &[SceneObject],
         tooth: Fdi,
         base: Option<&Arc<Crown>>,
-        upstream: Option<&'static str>,
+        upstream: Option<String>,
     ) -> ContactsCard {
         let contacts = case
             .design
@@ -651,9 +650,9 @@ impl ContactsStep {
                 .filter(|(s, _)| s == stamp)
                 .map(|(_, text)| text.clone())
         });
-        let busy = upstream.or(match self.running {
-            Some(true) => Some("Adapting crown\u{2026}"),
-            Some(false) => Some("Measuring distances\u{2026}"),
+        let busy = upstream.or_else(|| match self.running {
+            Some(true) => Some(crate::i18n::tr!("contacts-busy-adapting")),
+            Some(false) => Some(crate::i18n::tr!("contacts-busy-measuring")),
             None => None,
         });
         ContactsCard {

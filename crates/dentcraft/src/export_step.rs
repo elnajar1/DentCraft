@@ -20,6 +20,8 @@ use dentcraft_mesh::{DecimateOptions, TriMesh, decimate};
 use eframe::egui;
 use glam::DVec3;
 
+use crate::i18n::{tr, tr_logical};
+
 /// Largest distance simplification may move the crown's surface, in millimetres.
 pub const MAX_ERROR_MM: f64 = MAX_SIMPLIFY_ERROR_MM;
 
@@ -94,7 +96,7 @@ fn prepare_crown_mesh(crown: &Crown, simplify: bool) -> Result<TriMesh, String> 
     if simplify {
         decimate(&crown.mesh, &simplify_options(crown))
             .map(|(m, _)| m)
-            .map_err(|e| format!("Simplify failed: {e:?}"))
+            .map_err(|e| tr_logical!("export-simplify-failed", reason = format!("{e:?}")))
     } else {
         Ok(crown.mesh.clone())
     }
@@ -125,7 +127,8 @@ pub fn write_crown_oriented(
     if let Some(axis) = axis_to_z {
         mesh = rotate_mesh(&mesh, rotation_to_plus_z(axis));
     }
-    dentcraft_io::save_mesh(path, &mesh).map_err(|e| format!("Write failed: {e}"))?;
+    dentcraft_io::save_mesh(path, &mesh)
+        .map_err(|e| tr_logical!("export-write-failed", reason = e.to_string()))?;
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     Ok(Written {
         path: path.to_owned(),
@@ -198,10 +201,11 @@ pub fn write_case_zip(
 ) -> Result<ExportZipReport, String> {
     let package = build_open_case_package(case, items, simplify)?;
     write_export_zip(zip_path, &[package], ExportZipOptions { axis_z })
-        .map_err(|e| format!("ZIP export failed: {e}"))
+        .map_err(|e| tr_logical!("export-zip-failed", reason = e.to_string()))
 }
 
 /// Shown when the open case's own file was also picked for the multi-case ZIP.
+#[cfg(test)]
 pub const OPEN_CASE_LEFT_OUT: &str =
     "The open case's own file was left out: the open case is already in the ZIP";
 
@@ -229,7 +233,7 @@ fn write_multi_case_zip(
     let mut packages = Vec::new();
     let mut open_case_index = None;
     if let Some((case, items)) = open_case {
-        on_progress(format!("Preparing {}\u{2026}", case.name));
+        on_progress(tr!("export-preparing-case", name = case.name.as_str()));
         let pkg = build_open_case_package(case, items, build_options.simplify)?;
         if !pkg.units.is_empty() {
             open_case_index = Some(packages.len());
@@ -242,12 +246,17 @@ fn write_multi_case_zip(
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        on_progress(format!("Building {label}\u{2026} {}/{total}", idx + 1));
+        on_progress(tr!(
+            "export-building-case",
+            name = label.as_str(),
+            current = idx + 1,
+            total = total
+        ));
         packages.push(build_saved_case_package(path, library, &build_options)?);
     }
-    on_progress("Writing ZIP\u{2026}".to_owned());
+    on_progress(tr!("export-writing-zip"));
     let report = write_export_zip(zip_path, &packages, ExportZipOptions { axis_z })
-        .map_err(|e| format!("ZIP export failed: {e}"))?;
+        .map_err(|e| tr_logical!("export-zip-failed", reason = e.to_string()))?;
     Ok((open_case_index, report))
 }
 
@@ -332,6 +341,42 @@ impl Summary {
             text.push_str(&format!(" \u{b7} {} failed", self.failed));
         }
         text
+    }
+
+    /// Logical (un-reordered) localized summary line for the step card.
+    pub fn localized_line_logical(&self) -> String {
+        let size = format_bytes(self.bytes);
+        if let Some(zip) = &self.zip {
+            let name = zip
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| zip.display().to_string());
+            if self.failed > 0 {
+                return tr_logical!(
+                    "export-zip-summary-failed",
+                    name = name,
+                    files = self.files,
+                    size = size,
+                    failed = self.failed
+                );
+            }
+            return tr_logical!(
+                "export-zip-summary",
+                name = name,
+                files = self.files,
+                size = size
+            );
+        }
+        if self.failed > 0 {
+            tr_logical!(
+                "export-summary-failed",
+                files = self.files,
+                size = size,
+                failed = self.failed
+            )
+        } else {
+            tr_logical!("export-summary", files = self.files, size = size)
+        }
     }
 }
 
@@ -439,7 +484,7 @@ impl ExportStep {
         self.zip_warnings.clear();
         self.zip_error = None;
         self.summary = None;
-        self.progress = Some("Starting export\u{2026}".to_owned());
+        self.progress = Some(tr!("export-starting"));
         self.dir = Some(dir);
         self.zip_target = None;
         let simplify = self.simplify;
@@ -455,11 +500,22 @@ impl ExportStep {
         let work = move || {
             let total = jobs.len();
             for (n, (tooth, path, crown, axis)) in jobs.into_iter().enumerate() {
-                let verb = if simplify { "Simplifying" } else { "Writing" };
-                let _ = tx.send(Message::Progress(format!(
-                    "{verb} {tooth}\u{2026} {}/{total}",
-                    n + 1
-                )));
+                let progress = if simplify {
+                    tr!(
+                        "export-simplifying",
+                        tooth = tooth.to_string(),
+                        current = n + 1,
+                        total = total
+                    )
+                } else {
+                    tr!(
+                        "export-writing",
+                        tooth = tooth.to_string(),
+                        current = n + 1,
+                        total = total
+                    )
+                };
+                let _ = tx.send(Message::Progress(progress));
                 poke();
                 let outcome = match axis {
                     Some(a) => write_crown_oriented(&crown, &path, simplify, Some(a)),
@@ -490,7 +546,7 @@ impl ExportStep {
         self.zip_warnings.clear();
         self.zip_error = None;
         self.summary = None;
-        self.progress = Some("Writing ZIP\u{2026}".to_owned());
+        self.progress = Some(tr!("export-writing-zip"));
         self.dir = Some(zip_path.parent().map(Path::to_path_buf).unwrap_or_default());
         self.zip_target = Some(zip_path.clone());
         let simplify = self.simplify;
@@ -510,7 +566,7 @@ impl ExportStep {
         };
         let poke_done = poke.clone();
         let work = move || {
-            let _ = tx.send(Message::Progress("Packaging ZIP\u{2026}".to_owned()));
+            let _ = tx.send(Message::Progress(tr!("export-packaging-zip")));
             poke();
             let result = write_case_zip(&zip_path, &case, &items, simplify, axis_z);
             let _ = tx.send(Message::ZipDone(ZipOutcome {
@@ -567,7 +623,7 @@ impl ExportStep {
         self.zip_warnings.clear();
         self.zip_error = None;
         self.summary = None;
-        self.progress = Some("Preparing cases\u{2026}".to_owned());
+        self.progress = Some(tr!("export-preparing-cases"));
         let left_out = open_case.is_some()
             && open_path.is_some_and(|p| leave_out_open_case(&mut extra_case_files, p));
         self.dir = Some(zip_path.parent().map(Path::to_path_buf).unwrap_or_default());
@@ -611,7 +667,9 @@ impl ExportStep {
             ) {
                 Ok((open_case_index, mut report)) => {
                     if left_out {
-                        report.warnings.push(OPEN_CASE_LEFT_OUT.to_owned());
+                        report
+                            .warnings
+                            .push(tr_logical!("export-open-case-left-out"));
                     }
                     let _ = tx.send(Message::ZipDone(ZipOutcome {
                         open_case_index,
@@ -777,7 +835,7 @@ impl ExportStep {
             simplify: self.simplify,
             axis_z: self.axis_z,
             busy: self.progress.clone(),
-            summary: self.summary.as_ref().map(Summary::line),
+            summary: self.summary.as_ref().map(Summary::localized_line_logical),
             warnings: self.zip_warnings.clone(),
             error: self.zip_error.clone(),
             folder: self.summary.as_ref().map(|s| s.dir.clone()),
@@ -1428,5 +1486,48 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(84_100), "84.1 kB");
         assert_eq!(format_bytes(1_250_000), "1.25 MB");
+    }
+
+    #[test]
+    fn localized_summary_matches_english_line_for_stl_and_zip() {
+        let cases = [
+            Summary {
+                dir: PathBuf::from("out"),
+                files: 1,
+                bytes: 84_100,
+                failed: 0,
+                zip: None,
+            },
+            Summary {
+                dir: PathBuf::from("out"),
+                files: 2,
+                bytes: 1_250_000,
+                failed: 1,
+                zip: None,
+            },
+            Summary {
+                dir: PathBuf::from("out"),
+                files: 1,
+                bytes: 84_100,
+                failed: 0,
+                zip: Some(PathBuf::from("out/case.zip")),
+            },
+            Summary {
+                dir: PathBuf::from("out"),
+                files: 3,
+                bytes: 1_250_000,
+                failed: 1,
+                zip: Some(PathBuf::from("out/batch.zip")),
+            },
+        ];
+        for summary in &cases {
+            crate::i18n::with_language(crate::i18n::Language::English, || {
+                assert_eq!(summary.localized_line_logical(), summary.line());
+            });
+            crate::i18n::with_language(crate::i18n::Language::Arabic, || {
+                let ar = summary.localized_line_logical();
+                assert!(crate::bidi::has_rtl(&ar), "{ar}");
+            });
+        }
     }
 }

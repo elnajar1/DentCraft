@@ -18,18 +18,18 @@ use dentcraft_render::Overlay;
 use eframe::egui;
 use glam::DVec3;
 
+use crate::i18n::{self, tr, tr_logical};
 use crate::theme::Palette;
 use crate::tools::rgb;
 
 /// Actionable guidance shown on a connector that falls below the material minimum.
+#[cfg(test)]
 pub const RAISE_CONNECTOR_NOTE: &str =
     "Below minimum \u{2014} raise the connector size to increase its cross-section area.";
 /// Gentle note shown on a connector that meets the minimum with less than 10 % margin.
+#[cfg(test)]
 pub const MARGINAL_CONNECTOR_NOTE: &str =
     "Close to the material minimum \u{2014} consider raising the connector size.";
-/// Non-blocking summary banner shown when any connector is below the material minimum.
-pub const RED_SUMMARY_NOTE: &str = "One or more connectors are below the material minimum. \
-                                    Raise the connector size to fix; you can still continue.";
 
 /// Display state of a single connector row in the Connectors step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +66,7 @@ pub struct ConnectorsCard {
     pub material_name: String,
     pub min_area_mm2: f64,
     pub rows: Vec<ConnectorRow>,
-    pub busy: Option<&'static str>,
+    pub busy: Option<String>,
     pub error: Option<String>,
 }
 
@@ -92,15 +92,15 @@ pub fn status_color(state: ConnectorRowState, p: &Palette) -> egui::Color32 {
 }
 
 /// Short badge label for a connector row state.
-pub fn status_label(state: ConnectorRowState) -> &'static str {
-    match state {
-        ConnectorRowState::Measured(ConnectorStatus::Ok) => "OK",
-        ConnectorRowState::Measured(ConnectorStatus::Marginal) => "Marginal",
-        ConnectorRowState::Measured(ConnectorStatus::BelowMinimum) => "Too small",
-        ConnectorRowState::Pending => "Pending",
-        ConnectorRowState::Unavailable => "Unavailable",
-        ConnectorRowState::Error => "Error",
-    }
+pub fn status_label(state: ConnectorRowState) -> String {
+    tr!(match state {
+        ConnectorRowState::Measured(ConnectorStatus::Ok) => "connector-status-ok",
+        ConnectorRowState::Measured(ConnectorStatus::Marginal) => "connector-status-marginal",
+        ConnectorRowState::Measured(ConnectorStatus::BelowMinimum) => "connector-status-too-small",
+        ConnectorRowState::Pending => "connector-status-pending",
+        ConnectorRowState::Unavailable => "connector-status-unavailable",
+        ConnectorRowState::Error => "connector-status-error",
+    })
 }
 
 /// Sorts connectors along the arch for consistent display.
@@ -152,8 +152,8 @@ fn row_from_check(
         Ok(check) => {
             let note = match check.status {
                 ConnectorStatus::Ok => None,
-                ConnectorStatus::Marginal => Some(MARGINAL_CONNECTOR_NOTE.to_owned()),
-                ConnectorStatus::BelowMinimum => Some(RAISE_CONNECTOR_NOTE.to_owned()),
+                ConnectorStatus::Marginal => Some(tr_logical!("connector-marginal-note")),
+                ConnectorStatus::BelowMinimum => Some(tr_logical!("connector-raise-note")),
             };
             ConnectorRow {
                 connector,
@@ -236,53 +236,57 @@ fn missing_unit_row(
     let (state, note) = match (missing_pontic_a, missing_pontic_b, has_a, has_b) {
         (true, true, _, _) => (
             ConnectorRowState::Unavailable,
-            format!(
-                "Pontic geometry for units {} and {} is not available yet.",
-                connector.a, connector.b
+            tr_logical!(
+                "connector-pontic-unavailable-both",
+                a = connector.a.to_string(),
+                b = connector.b.to_string()
             ),
         ),
         (true, false, _, true) => (
             ConnectorRowState::Unavailable,
-            format!(
-                "Pontic geometry for unit {} is not available yet.",
-                connector.a
+            tr_logical!(
+                "connector-pontic-unavailable-one",
+                tooth = connector.a.to_string()
             ),
         ),
         (true, false, _, false) => (
             ConnectorRowState::Unavailable,
-            format!(
-                "Pontic geometry for unit {} is not available yet; build unit {} first.",
-                connector.a, connector.b
+            tr_logical!(
+                "connector-pontic-unavailable-build",
+                pontic = connector.a.to_string(),
+                other = connector.b.to_string()
             ),
         ),
         (false, true, true, _) => (
             ConnectorRowState::Unavailable,
-            format!(
-                "Pontic geometry for unit {} is not available yet.",
-                connector.b
+            tr_logical!(
+                "connector-pontic-unavailable-one",
+                tooth = connector.b.to_string()
             ),
         ),
         (false, true, false, _) => (
             ConnectorRowState::Unavailable,
-            format!(
-                "Pontic geometry for unit {} is not available yet; build unit {} first.",
-                connector.b, connector.a
+            tr_logical!(
+                "connector-pontic-unavailable-build",
+                pontic = connector.b.to_string(),
+                other = connector.a.to_string()
             ),
         ),
         (false, false, false, false) => (
             ConnectorRowState::Pending,
-            format!(
-                "Build units {} and {} first to measure.",
-                connector.a, connector.b
+            tr_logical!(
+                "connector-pending-both",
+                a = connector.a.to_string(),
+                b = connector.b.to_string()
             ),
         ),
         (false, false, false, true) => (
             ConnectorRowState::Pending,
-            format!("Build unit {} first to measure.", connector.a),
+            tr_logical!("connector-pending-one", tooth = connector.a.to_string()),
         ),
         (false, false, true, false) => (
             ConnectorRowState::Pending,
-            format!("Build unit {} first to measure.", connector.b),
+            tr_logical!("connector-pending-one", tooth = connector.b.to_string()),
         ),
         (false, false, true, true) => (ConnectorRowState::Pending, String::new()),
     };
@@ -491,10 +495,10 @@ impl ConnectorsStep {
             )
         };
         ConnectorsCard {
-            material_name: case.material.name.clone(),
+            material_name: i18n::material_name(&case.material),
             min_area_mm2: case.material.min_connector_area,
             rows,
-            busy: self.busy().then_some("Measuring\u{2026}"),
+            busy: self.busy().then(|| tr!("connectors-busy")),
             error: self.error.clone(),
         }
     }

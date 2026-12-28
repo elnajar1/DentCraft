@@ -10,18 +10,17 @@ use eframe::egui::{
 use crate::anatomy_step::{AnatomyParam, NUDGE_MM};
 use crate::app::group_thousands;
 use crate::chart::{ON_FILL, kind_color};
-use crate::connectors_step::{
-    ConnectorRowState, ConnectorsCard, RED_SUMMARY_NOTE, status_color, status_label,
-};
-use crate::contacts_step::{
-    ContactParam, ContactsCard, MAP_MAX_MM, MAP_MIN_MM, THIN_WARNING, distance_color,
-};
+use crate::connectors_step::{ConnectorRowState, ConnectorsCard, status_color, status_label};
+use crate::contacts_step::{ContactParam, ContactsCard, MAP_MAX_MM, MAP_MIN_MM, distance_color};
 use crate::export_step::{ExportCard, format_bytes};
-use crate::i18n::tr;
+use crate::i18n::{self, tr, tr_logical};
 use crate::inner_step::InnerParam;
 use crate::pontic_step::{self, CLEARANCE_RANGE, PonticBaseCard};
-use crate::theme::{Palette, RADIUS_SM, SIZE_SMALL};
-use crate::widgets::{self, Icon, compact_button, paint_icon, small_button};
+use crate::theme::{Palette, RADIUS_SM, SIZE_BODY, SIZE_SMALL};
+use crate::widgets::{
+    self, Icon, compact_button, hover_tooltip, paint_icon, small_button, wrapped_label,
+    wrapped_label_italics, wrapped_label_strong,
+};
 
 /// Why the Scans step cannot be completed yet.
 pub const NEEDS_RESTORATION: &str = "Add a restoration in the tooth chart to continue.";
@@ -160,8 +159,24 @@ impl TechnicalTerm {
         }
     }
 
-    pub fn tooltip(self) -> String {
-        crate::i18n::message(self.tooltip_id())
+    #[cfg(test)]
+    pub fn english_name(self) -> &'static str {
+        match self {
+            Self::MarginLine => "Margin line",
+            Self::InsertionAxis => "Insertion axis",
+            Self::Undercut => "Undercut",
+            Self::Draft => "Draft",
+            Self::CementGap => "Cement gap",
+            Self::Seal => "Seal",
+            Self::Antagonist => "Antagonist",
+            Self::ProximalContact => "Proximal contact",
+            Self::OcclusalClearance => "Occlusal clearance",
+        }
+    }
+
+    /// Logical (un-reordered) tooltip sentence, for [`hover_tooltip`].
+    pub fn tooltip_logical(self) -> String {
+        crate::i18n::message_logical(self.tooltip_id())
     }
 }
 
@@ -176,25 +191,27 @@ pub fn step_title(id: StepId) -> String {
         StepId::Anatomy => tr!("step-title-anatomy"),
         StepId::PonticBase => tr!("step-title-pontic"),
         StepId::Occlusion => tr!("step-title-occlusion"),
+        StepId::Sculpt => tr!("step-title-sculpt"),
         StepId::Connectors => tr!("step-title-connectors"),
+        StepId::Thickness => tr!("step-title-thickness"),
         StepId::Finish => tr!("step-title-finish"),
-        StepId::Sculpt | StepId::Thickness => id.title().to_owned(),
     }
 }
 
-fn step_summary(id: StepId) -> String {
+fn step_summary_logical(id: StepId) -> String {
     match id {
-        StepId::Scans => tr!("step-summary-scans"),
-        StepId::Orient => tr!("step-summary-orient"),
-        StepId::Margin => tr!("step-summary-margin"),
-        StepId::InsertionAxis => tr!("step-summary-axis"),
-        StepId::InnerSurface => tr!("step-summary-inner"),
-        StepId::Anatomy => tr!("step-summary-anatomy"),
-        StepId::PonticBase => tr!("step-summary-pontic"),
-        StepId::Occlusion => tr!("step-summary-occlusion"),
-        StepId::Connectors => tr!("step-summary-connectors"),
-        StepId::Finish => tr!("step-summary-finish"),
-        StepId::Sculpt | StepId::Thickness => id.summary().to_owned(),
+        StepId::Scans => tr_logical!("step-summary-scans"),
+        StepId::Orient => tr_logical!("step-summary-orient"),
+        StepId::Margin => tr_logical!("step-summary-margin"),
+        StepId::InsertionAxis => tr_logical!("step-summary-axis"),
+        StepId::InnerSurface => tr_logical!("step-summary-inner"),
+        StepId::Anatomy => tr_logical!("step-summary-anatomy"),
+        StepId::PonticBase => tr_logical!("step-summary-pontic"),
+        StepId::Occlusion => tr_logical!("step-summary-occlusion"),
+        StepId::Sculpt => tr_logical!("step-summary-sculpt"),
+        StepId::Connectors => tr_logical!("step-summary-connectors"),
+        StepId::Thickness => tr_logical!("step-summary-thickness"),
+        StepId::Finish => tr_logical!("step-summary-finish"),
     }
 }
 
@@ -215,6 +232,19 @@ pub fn localized_blocker(msg: &'static str) -> String {
         tr!("workflow-needs-restoration")
     } else if msg == MARGIN_HINT {
         tr!("margin-hint")
+    } else {
+        msg.to_owned()
+    }
+}
+
+/// Logical (un-reordered) form of [`localized_blocker`], for [`wrapped_label`].
+pub fn localized_blocker_logical(msg: &'static str) -> String {
+    if msg == NEEDS_JAW_SCAN {
+        tr_logical!("workflow-needs-jaw-scan")
+    } else if msg == NEEDS_RESTORATION {
+        tr_logical!("workflow-needs-restoration")
+    } else if msg == MARGIN_HINT {
+        tr_logical!("margin-hint")
     } else {
         msg.to_owned()
     }
@@ -473,7 +503,7 @@ fn slider_row(
 ) -> (f64, bool, bool, bool) {
     let mut lbl = ui.label(RichText::new(spec.label).size(SIZE_SMALL).color(p.text_dim));
     if let Some(tip) = &spec.tooltip {
-        lbl = lbl.on_hover_text(tip);
+        lbl = hover_tooltip(lbl, tip);
     }
     let _ = lbl;
     let mut v = value;
@@ -487,7 +517,7 @@ fn slider_row(
             .suffix(spec.suffix),
     );
     if let Some(tip) = spec.tooltip {
-        resp = resp.on_hover_text(tip);
+        resp = hover_tooltip(resp, &tip);
     }
     ui.spacing_mut().slider_width = prev;
     (v, resp.changed(), resp.dragged(), resp.drag_stopped())
@@ -603,7 +633,7 @@ pub struct AnatomyCard {
     /// Minimum thickness (mm) and thickened area (mm²) of the shown crown.
     pub report: Option<(f64, f64)>,
     /// What the step is busy with.
-    pub busy: Option<&'static str>,
+    pub busy: Option<String>,
     /// Where the crowns come from: the tooth library's folder name or "DentCraft parametric".
     pub library: String,
     /// The tooth library could not be loaded.
@@ -613,9 +643,6 @@ pub struct AnatomyCard {
     pub library_note: Option<String>,
     pub error: Option<String>,
 }
-
-/// Shown for a pontic in the Anatomy step.
-pub const PONTIC_NOTE: &str = "Pontics arrive with bridges";
 
 /// What the Inner surface step's card shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -633,7 +660,7 @@ pub struct InnerCard {
     pub overridden: bool,
     pub section: bool,
     /// What the step is busy with.
-    pub busy: Option<&'static str>,
+    pub busy: Option<String>,
     pub error: Option<String>,
 }
 
@@ -652,7 +679,7 @@ pub struct AxisCard {
     pub undercut_mm2: Option<f64>,
     pub min_draft_deg: Option<f64>,
     /// What the step is busy with.
-    pub busy: Option<&'static str>,
+    pub busy: Option<String>,
     pub error: Option<String>,
 }
 
@@ -672,7 +699,7 @@ impl AxisCard {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OrientCard {
     /// What the step is busy with.
-    pub busy: Option<&'static str>,
+    pub busy: Option<String>,
     pub error: Option<String>,
     /// A gentle note, such as an estimated front of the arch.
     pub note: Option<String>,
@@ -687,7 +714,7 @@ pub struct MarginCard {
     /// Length of the margin, once there is one.
     pub length_mm: Option<f64>,
     /// What the step is busy with.
-    pub busy: Option<&'static str>,
+    pub busy: Option<String>,
     pub error: Option<String>,
     pub can_detect_again: bool,
     /// Waypoints placed so far, while the margin is traced by hand.
@@ -1134,21 +1161,26 @@ fn tooth_chip(
         paint_icon(ui.painter(), Icon::Check, at, ink);
     }
     if let Some(unit) = case.unit(tooth) {
-        let done = if mark.done {
+        let id = if mark.done {
             match step {
-                StepId::Margin => " · margin done".to_owned(),
-                StepId::InsertionAxis => " · axis set".to_owned(),
-                StepId::InnerSurface => " · inner surface built".to_owned(),
-                StepId::Anatomy => " · crown built".to_owned(),
-                StepId::Occlusion => " · contacts done".to_owned(),
-                _ => " · done".to_owned(),
+                StepId::Margin => "chip-hover-margin-done",
+                StepId::InsertionAxis => "chip-hover-axis-done",
+                StepId::InnerSurface => "chip-hover-inner-done",
+                StepId::Anatomy => "chip-hover-anatomy-done",
+                StepId::Occlusion => "chip-hover-contacts-done",
+                _ => "chip-hover-done",
             }
         } else if mark.needs_trace {
-            format!(" · {}", tr!("margin-needs-trace"))
+            "chip-hover-needs-trace"
         } else {
-            String::new()
+            "chip-hover"
         };
-        response = response.on_hover_text(format!("{tooth} · {}{done}", unit.kind.label()));
+        let tip = tr!(
+            id,
+            tooth = tooth.to_string(),
+            kind = i18n::restoration_logical(unit.kind)
+        );
+        response = response.on_hover_text(tip);
     }
     mark.clickable && response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
@@ -1164,11 +1196,11 @@ fn active_card(
     let p = ctx.p;
     let session = view.session;
     let mut action = None;
-    let term_tip = step_term(id).map(TechnicalTerm::tooltip);
+    let term_tip = step_term(id).map(TechnicalTerm::tooltip_logical);
     ui.horizontal(|ui| {
         let mut title = ui.label(RichText::new(step_title(id)).heading().color(p.text));
         if let Some(tip) = &term_tip {
-            title = title.on_hover_text(tip);
+            title = hover_tooltip(title, tip);
         }
         let _ = title;
         if id.is_optional() {
@@ -1181,9 +1213,14 @@ fn active_card(
             });
         }
     });
-    let mut summary = ui.label(RichText::new(step_summary(id)).color(p.text_dim));
+    let mut summary = wrapped_label(
+        ui,
+        &step_summary_logical(id),
+        FontId::proportional(SIZE_BODY),
+        p.text_dim,
+    );
     if let Some(tip) = &term_tip {
-        summary = summary.on_hover_text(tip);
+        summary = hover_tooltip(summary, tip);
     }
     let _ = summary;
     if !teeth.is_empty() {
@@ -1215,10 +1252,11 @@ fn active_card(
     ui.add_space(4.0);
     let has_units = !view.case.units.is_empty();
     if !has_units {
-        ui.label(
-            RichText::new(tr!("workflow-add-restoration"))
-                .color(p.accent)
-                .strong(),
+        wrapped_label_strong(
+            ui,
+            &tr_logical!("workflow-add-restoration"),
+            FontId::proportional(SIZE_BODY),
+            p.accent,
         );
         ui.add_space(4.0);
     }
@@ -1288,9 +1326,9 @@ fn active_card(
         }
     } else if id == StepId::Scans {
         let note = if view.has_jaw_scan {
-            tr!("workflow-scans-ready")
+            tr_logical!("workflow-scans-ready")
         } else {
-            tr!("workflow-needs-jaw-scan")
+            tr_logical!("workflow-needs-jaw-scan")
         };
         note_box(ui, &note, p);
     }
@@ -1305,28 +1343,21 @@ fn active_card(
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 6.0;
                 let banner = if ctx.guided {
-                    tr!("auto-design-running-guided", stage = stage)
+                    tr_logical!("auto-design-running-guided", stage = stage)
                 } else {
-                    tr!("auto-design-running-expert", stage = stage)
+                    tr_logical!("auto-design-running-expert", stage = stage)
                 };
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(banner)
-                                .size(SIZE_SMALL)
-                                .color(p.text)
-                                .strong(),
-                        )
-                        .wrap(),
-                    );
+                    wrapped_label_strong(ui, &banner, FontId::proportional(SIZE_SMALL), p.text);
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let is_primary = ctx.is_primary(GuidedPrimary::CancelAutoDesign, false);
-                    if ctx
-                        .button(ui, &tr!("auto-design-cancel"), true, is_primary)
-                        .on_hover_text(tr!("auto-design-cancel-tip"))
-                        .clicked()
+                    if hover_tooltip(
+                        ctx.button(ui, &tr!("auto-design-cancel"), true, is_primary),
+                        &tr_logical!("auto-design-cancel-tip"),
+                    )
+                    .clicked()
                     {
                         action = Some(StepAction::CancelAutoDesign);
                     }
@@ -1340,10 +1371,11 @@ fn active_card(
             tr!("auto-design-start-expert")
         };
         let is_primary = ctx.is_primary(GuidedPrimary::DesignAutomatically, true);
-        if ctx
-            .button(ui, &label, true, is_primary)
-            .on_hover_text(tr!("auto-design-tip"))
-            .clicked()
+        if hover_tooltip(
+            ctx.button(ui, &label, true, is_primary),
+            &tr_logical!("auto-design-tip"),
+        )
+        .clicked()
         {
             action = Some(StepAction::DesignWithDefaults);
         }
@@ -1352,18 +1384,20 @@ fn active_card(
         let targets = crate::step_parameters::targets(view.case, session, view.tooth, None);
         if !targets.is_empty() {
             ui.add_space(6.0);
-            if ctx
-                .button(
+            let tip = tr_logical!(
+                "step-apply-other-teeth-tip",
+                what = crate::step_parameters::label_logical(id)
+            );
+            if hover_tooltip(
+                ctx.button(
                     ui,
-                    &format!("Apply to {} other teeth", targets.len()),
+                    &tr!("step-apply-other-teeth", count = targets.len()),
                     true,
                     false,
-                )
-                .on_hover_text(format!(
-                    "Copy {} from the current tooth, then review changed teeth with Next. Undo reverts the whole group.",
-                    crate::step_parameters::label(id).unwrap_or("settings")
-                ))
-                .clicked()
+                ),
+                &tip,
+            )
+            .clicked()
             {
                 action = Some(StepAction::ApplyParameters(
                     crate::step_parameters::Scope::Step,
@@ -1372,12 +1406,7 @@ fn active_card(
         }
     }
     if let Some(error) = view.error {
-        ui.label(
-            RichText::new(error)
-                .size(SIZE_SMALL)
-                .color(p.text_dim)
-                .italics(),
-        );
+        wrapped_label_italics(ui, error, FontId::proportional(SIZE_SMALL), p.text_dim);
     }
     action
 }
@@ -1410,7 +1439,7 @@ fn margin_section(
                         .color(p.text),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(busy) = card.busy {
+                    if let Some(busy) = &card.busy {
                         ui.label(RichText::new(busy).size(SIZE_SMALL).color(p.text_dim));
                         ui.add(egui::Spinner::new().size(12.0).color(p.accent));
                     } else if let Some(length) = card.length_mm {
@@ -1419,36 +1448,36 @@ fn margin_section(
                                 .color(p.text)
                                 .strong(),
                         );
-                        ui.label(
+                        let lbl = ui.label(
                             RichText::new(tr!("margin-length"))
                                 .size(SIZE_SMALL)
                                 .color(p.text_dim),
-                        )
-                        .on_hover_text(TechnicalTerm::MarginLine.tooltip());
+                        );
+                        let _ = hover_tooltip(lbl, &TechnicalTerm::MarginLine.tooltip_logical());
                     }
                 });
             });
             let hint = if card.waypoints.is_some() {
                 if card.magnetic {
-                    tr!("margin-magnetic-hint")
+                    tr_logical!("margin-magnetic-hint")
                 } else {
-                    tr!("margin-manual-hint")
+                    tr_logical!("margin-manual-hint")
                 }
             } else if has_margin && card.can_guide {
-                tr!("margin-drag-guide-hint")
+                tr_logical!("margin-drag-guide-hint")
             } else if has_margin {
-                tr!("margin-drag-hint")
+                tr_logical!("margin-drag-hint")
             } else {
-                tr!("margin-hint")
+                tr_logical!("margin-hint")
             };
             if let Some(note) = &card.note {
                 // Detection failed: the one sentence on what to do replaces the hint.
-                ui.label(RichText::new(note).size(SIZE_SMALL).color(p.text).strong());
+                wrapped_label_strong(ui, note, FontId::proportional(SIZE_SMALL), p.text);
             } else {
-                ui.label(RichText::new(hint).size(SIZE_SMALL).color(p.text_dim));
+                wrapped_label(ui, &hint, FontId::proportional(SIZE_SMALL), p.text_dim);
             }
             if let Some(error) = &card.error {
-                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+                wrapped_label(ui, error, FontId::proportional(SIZE_SMALL), p.danger);
             }
             if let Some(count) = card.waypoints {
                 ui.horizontal(|ui| {
@@ -1459,15 +1488,14 @@ fn margin_section(
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let mut mag = card.magnetic;
-                        if ui
-                            .checkbox(
+                        if hover_tooltip(
+                            ui.checkbox(
                                 &mut mag,
                                 RichText::new(tr!("margin-magnetic-snap")).size(SIZE_SMALL),
-                            )
-                            .on_hover_text(
-                                "Snap each traced segment to the strongest curvature ridge nearby (hold Ctrl to suspend)",
-                            )
-                            .changed()
+                            ),
+                            &tr_logical!("margin-magnetic-snap-tip"),
+                        )
+                        .changed()
                         {
                             action = Some(StepAction::SetMagnetic(mag));
                         }
@@ -1484,59 +1512,67 @@ fn margin_section(
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                 if card.waypoints.is_some() {
                     let close_primary = ctx.is_primary(GuidedPrimary::CloseMargin, true);
-                    if ctx
-                        .button(ui, &tr!("margin-close"), card.can_finish, close_primary)
-                        .on_hover_text(tr!("margin-close-tip"))
-                        .clicked()
+                    if hover_tooltip(
+                        ctx.button(ui, &tr!("margin-close"), card.can_finish, close_primary),
+                        &tr_logical!("margin-close-tip"),
+                    )
+                    .clicked()
                     {
                         action = Some(StepAction::FinishTrace);
                     }
-                    if ctx
-                        .button(ui, &tr!("margin-undo-point"), card.can_undo_point, false)
-                        .on_hover_text(tr!("margin-undo-point-tip"))
-                        .clicked()
+                    if hover_tooltip(
+                        ctx.button(ui, &tr!("margin-undo-point"), card.can_undo_point, false),
+                        &tr_logical!("margin-undo-point-tip"),
+                    )
+                    .clicked()
                     {
                         action = Some(StepAction::UndoPoint);
                     }
-                    if ctx
-                        .button(ui, &tr!("auto-design-cancel"), true, false)
-                        .on_hover_text("Drop the trace (Escape)")
-                        .clicked()
+                    if hover_tooltip(
+                        ctx.button(ui, &tr!("auto-design-cancel"), true, false),
+                        &tr_logical!("margin-cancel-tip"),
+                    )
+                    .clicked()
                     {
                         action = Some(StepAction::CancelTrace);
                     }
                 } else {
-                    if ctx
-                        .button(ui, &tr!("margin-magnetic-trace"), true, false)
-                        .on_hover_text(
-                            "Trace segments that snap to the sharpest curvature ridge (hold Ctrl to suspend)",
-                        )
-                        .clicked()
+                    if hover_tooltip(
+                        ctx.button(ui, &tr!("margin-magnetic-trace"), true, false),
+                        &tr_logical!("margin-magnetic-trace-tip"),
+                    )
+                    .clicked()
                     {
                         action = Some(StepAction::MagneticTrace);
                     }
-                    if ctx
-                        .button(ui, &tr!("margin-trace-hand"), true, false)
-                        .on_hover_text(
-                            "Click points along the finish line; the line follows the edge between them",
-                        )
-                        .clicked()
+                    if hover_tooltip(
+                        ctx.button(ui, &tr!("margin-trace-hand"), true, false),
+                        &tr_logical!("margin-trace-hand-tip"),
+                    )
+                    .clicked()
                     {
                         action = Some(StepAction::TraceByHand);
                     }
                 }
-                if ctx
-                    .button(ui, &tr!("margin-detect-again"), card.can_detect_again, false)
-                    .on_hover_text("Propose the margin again from the last click")
-                    .on_disabled_hover_text(MARGIN_HINT)
-                    .clicked()
+                if hover_tooltip(
+                    ctx.button(
+                        ui,
+                        &tr!("margin-detect-again"),
+                        card.can_detect_again,
+                        false,
+                    ),
+                    &tr_logical!("margin-detect-again-tip"),
+                )
+                .on_disabled_hover_text(tr!("margin-hint"))
+                .clicked()
                 {
                     action = Some(StepAction::DetectAgain);
                 }
-                if ctx
-                    .button(ui, &tr!("margin-clear"), has_margin, false)
-                    .on_hover_text("Remove this tooth's margin")
-                    .clicked()
+                if hover_tooltip(
+                    ctx.button(ui, &tr!("margin-clear"), has_margin, false),
+                    &tr_logical!("margin-clear-tip"),
+                )
+                .clicked()
                 {
                     action = Some(StepAction::ClearMargin);
                 }
@@ -1545,24 +1581,26 @@ fn margin_section(
                 more_section(ui, ("margin_more", card.tooth), ctx.guided, p, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                        ui.label(
+                        let lbl = ui.label(
                             RichText::new(tr!("margin-shift-line"))
                                 .size(SIZE_SMALL)
                                 .color(p.text_dim),
-                        )
-                        .on_hover_text(TechnicalTerm::MarginLine.tooltip());
+                        );
+                        let _ = hover_tooltip(lbl, &TechnicalTerm::MarginLine.tooltip_logical());
                         let step = crate::margin_step::MARGIN_NUDGE_MM;
-                        if ctx
-                            .button(ui, "\u{2212}0.05 mm", card.busy.is_none(), false)
-                            .on_hover_text("Move the whole margin down 0.05 mm (-)")
-                            .clicked()
+                        if hover_tooltip(
+                            ctx.button(ui, "\u{2212}0.05 mm", card.busy.is_none(), false),
+                            &tr_logical!("margin-nudge-down-tip"),
+                        )
+                        .clicked()
                         {
                             action = Some(StepAction::NudgeMargin(-step));
                         }
-                        if ctx
-                            .button(ui, "+0.05 mm", card.busy.is_none(), false)
-                            .on_hover_text("Move the whole margin up 0.05 mm (+)")
-                            .clicked()
+                        if hover_tooltip(
+                            ctx.button(ui, "+0.05 mm", card.busy.is_none(), false),
+                            &tr_logical!("margin-nudge-up-tip"),
+                        )
+                        .clicked()
                         {
                             action = Some(StepAction::NudgeMargin(step));
                         }
@@ -1591,11 +1629,11 @@ fn axis_section(
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("Tooth {}", card.tooth))
+                    RichText::new(tr!("tooth-menu-title", tooth = card.tooth.to_string()))
                         .strong()
                         .color(p.text),
                 );
-                if let Some(busy) = card.busy {
+                if let Some(busy) = &card.busy {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(busy).size(SIZE_SMALL).color(p.text_dim));
                         ui.add(egui::Spinner::new().size(12.0).color(p.accent));
@@ -1603,18 +1641,20 @@ fn axis_section(
                 }
             });
             if !card.has_margin {
-                ui.label(
-                    RichText::new(tr!("axis-needs-margin"))
-                        .size(SIZE_SMALL)
-                        .color(p.text_dim),
-                )
-                .on_hover_text(TechnicalTerm::MarginLine.tooltip());
+                let lbl = wrapped_label(
+                    ui,
+                    &tr_logical!("axis-needs-margin"),
+                    FontId::proportional(SIZE_SMALL),
+                    p.text_dim,
+                );
+                let _ = hover_tooltip(lbl, &TechnicalTerm::MarginLine.tooltip_logical());
                 if let Some(index) = margin_step {
                     let is_primary = ctx.is_primary(GuidedPrimary::GoToPrerequisite, true);
-                    if ctx
-                        .button(ui, &tr!("axis-margin-step"), true, is_primary)
-                        .on_hover_text(TechnicalTerm::MarginLine.tooltip())
-                        .clicked()
+                    if hover_tooltip(
+                        ctx.button(ui, &tr!("axis-margin-step"), true, is_primary),
+                        &TechnicalTerm::MarginLine.tooltip_logical(),
+                    )
+                    .clicked()
                     {
                         action = Some(StepAction::Tooth(index, card.tooth));
                     }
@@ -1623,32 +1663,39 @@ fn axis_section(
             }
             undercut_legend(ui, p);
             if card.is_clear() {
-                ui.label(
-                    RichText::new(tr!("axis-clear-note"))
-                        .size(SIZE_SMALL)
-                        .color(p.accent)
-                        .strong(),
-                )
-                .on_hover_text(TechnicalTerm::Undercut.tooltip());
+                let lbl = wrapped_label_strong(
+                    ui,
+                    &tr_logical!("axis-clear-note"),
+                    FontId::proportional(SIZE_SMALL),
+                    p.accent,
+                );
+                let _ = hover_tooltip(lbl, &TechnicalTerm::Undercut.tooltip_logical());
             }
-            ui.label(
-                RichText::new(tr!("axis-drag-hint"))
-                    .size(SIZE_SMALL)
-                    .color(p.text_dim),
-            )
-            .on_hover_text(TechnicalTerm::InsertionAxis.tooltip());
+            let lbl = wrapped_label(
+                ui,
+                &tr_logical!("axis-drag-hint"),
+                FontId::proportional(SIZE_SMALL),
+                p.text_dim,
+            );
+            let _ = hover_tooltip(lbl, &TechnicalTerm::InsertionAxis.tooltip_logical());
             if let Some(error) = &card.error {
-                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+                wrapped_label(ui, error, FontId::proportional(SIZE_SMALL), p.danger);
             }
             more_section(ui, ("axis_more", card.tooth), ctx.guided, p, |ui| {
                 let value = |ui: &mut Ui, name: String, tip: String, text: Option<String>| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim))
-                            .on_hover_text(&tip);
+                        let _ = hover_tooltip(
+                            ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim)),
+                            &tip,
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let text = text.unwrap_or_else(|| "\u{2013}".to_owned());
-                            ui.label(RichText::new(text).size(SIZE_SMALL).color(p.text).strong())
-                                .on_hover_text(&tip);
+                            let _ = hover_tooltip(
+                                ui.label(
+                                    RichText::new(text).size(SIZE_SMALL).color(p.text).strong(),
+                                ),
+                                &tip,
+                            );
                         });
                     });
                 };
@@ -1656,33 +1703,32 @@ fn axis_section(
                 value(
                     ui,
                     tr!("axis-tilt"),
-                    TechnicalTerm::InsertionAxis.tooltip(),
+                    TechnicalTerm::InsertionAxis.tooltip_logical(),
                     card.tilt_deg.map(degrees),
                 );
                 value(
                     ui,
                     tr!("axis-undercut-area"),
-                    TechnicalTerm::Undercut.tooltip(),
+                    TechnicalTerm::Undercut.tooltip_logical(),
                     card.undercut_mm2
                         .map(|a| format!("{} mm\u{b2}", widgets::fmt_mm(a, 2))),
                 );
                 value(
                     ui,
                     tr!("axis-min-draft"),
-                    TechnicalTerm::Draft.tooltip(),
+                    TechnicalTerm::Draft.tooltip_logical(),
                     card.min_draft_deg.map(degrees),
                 );
                 if card.bridge_abutments >= 2 {
                     let mut shared = card.bridge_common;
-                    if ui
-                        .checkbox(
+                    if hover_tooltip(
+                        ui.checkbox(
                             &mut shared,
-                            format!("One axis for bridge ({} abutments)", card.bridge_abutments),
-                        )
-                        .on_hover_text(
-                            "Share one insertion axis across all abutments (uncheck for 5-axis milling or printing)",
-                        )
-                        .changed()
+                            tr!("axis-bridge-common", count = card.bridge_abutments),
+                        ),
+                        &tr_logical!("axis-bridge-common-tip"),
+                    )
+                    .changed()
                     {
                         action = Some(StepAction::SetBridgeCommonAxis(shared));
                     }
@@ -1691,17 +1737,19 @@ fn axis_section(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let best_primary = !ctx.guided;
-                if ctx
-                    .button(ui, &tr!("axis-best"), card.busy.is_none(), best_primary)
-                    .on_hover_text("Find the axis with the least undercut and the most draft")
-                    .clicked()
+                if hover_tooltip(
+                    ctx.button(ui, &tr!("axis-best"), card.busy.is_none(), best_primary),
+                    &tr_logical!("axis-best-tip"),
+                )
+                .clicked()
                 {
                     action = Some(StepAction::BestAxis);
                 }
-                if ctx
-                    .button(ui, &tr!("axis-from-view"), true, false)
-                    .on_hover_text("Insert along the direction you are looking from")
-                    .clicked()
+                if hover_tooltip(
+                    ctx.button(ui, &tr!("axis-from-view"), true, false),
+                    &tr_logical!("axis-from-view-tip"),
+                )
+                .clicked()
                 {
                     action = Some(StepAction::AxisFromView);
                 }
@@ -1729,11 +1777,11 @@ fn inner_section(
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("Tooth {}", card.tooth))
+                    RichText::new(tr!("tooth-menu-title", tooth = card.tooth.to_string()))
                         .strong()
                         .color(p.text),
                 );
-                if let Some(busy) = card.busy {
+                if let Some(busy) = &card.busy {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(busy).size(SIZE_SMALL).color(p.text_dim));
                         ui.add(egui::Spinner::new().size(12.0).color(p.accent));
@@ -1742,17 +1790,21 @@ fn inner_section(
             });
             let missing = if !card.has_margin {
                 Some((
-                    tr!("axis-needs-margin"),
+                    tr_logical!("axis-needs-margin"),
                     tr!("axis-margin-step"),
                     margin_step,
                 ))
             } else if !card.has_axis {
-                Some((tr!("inner-needs-axis"), tr!("inner-axis-step"), axis_step))
+                Some((
+                    tr_logical!("inner-needs-axis"),
+                    tr!("inner-axis-step"),
+                    axis_step,
+                ))
             } else {
                 None
             };
             if let Some((hint, button, index)) = missing {
-                ui.label(RichText::new(hint).size(SIZE_SMALL).color(p.text_dim));
+                wrapped_label(ui, &hint, FontId::proportional(SIZE_SMALL), p.text_dim);
                 if let Some(index) = index {
                     let is_primary = ctx.is_primary(GuidedPrimary::GoToPrerequisite, true);
                     if ctx.button(ui, &button, true, is_primary).clicked() {
@@ -1767,44 +1819,53 @@ fn inner_section(
                 {
                     let edited = card.param_overridden[idx];
                     let tip = match param {
-                        InnerParam::CementGap => TechnicalTerm::CementGap.tooltip(),
+                        InnerParam::CementGap => TechnicalTerm::CementGap.tooltip_logical(),
                         InnerParam::SealGap
                         | InnerParam::SealWidth
-                        | InnerParam::TransitionWidth => TechnicalTerm::Seal.tooltip(),
+                        | InnerParam::TransitionWidth => TechnicalTerm::Seal.tooltip_logical(),
                     };
-                    let display = param.label();
                     ui.horizontal(|ui| {
                         let label = if edited {
-                            RichText::new(format!("• {display}"))
-                                .size(SIZE_SMALL)
-                                .color(p.accent)
-                                .strong()
+                            RichText::new(tr!(
+                                "inner-param-overridden",
+                                param = param.label_logical()
+                            ))
+                            .size(SIZE_SMALL)
+                            .color(p.accent)
+                            .strong()
                         } else {
-                            RichText::new(&display).size(SIZE_SMALL).color(p.text_dim)
+                            RichText::new(param.label())
+                                .size(SIZE_SMALL)
+                                .color(p.text_dim)
                         };
-                        ui.label(label).on_hover_text(&tip);
+                        let _ = hover_tooltip(ui.label(label), &tip);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if edited
-                                && compact_button(ui, "\u{21ba}", true)
-                                    .on_hover_text(format!(
-                                        "Reset {} to material default",
-                                        param.name().to_lowercase()
-                                    ))
+                            if edited {
+                                let reset_param = if i18n::language() == i18n::Language::English {
+                                    param.name().to_lowercase()
+                                } else {
+                                    param.label_logical()
+                                };
+                                let reset_tip =
+                                    tr_logical!("inner-reset-param-tip", param = reset_param);
+                                if hover_tooltip(compact_button(ui, "\u{21ba}", true), &reset_tip)
                                     .clicked()
-                            {
-                                action = Some(StepAction::ResetInnerParam(param));
+                                {
+                                    action = Some(StepAction::ResetInnerParam(param));
+                                }
                             }
                             let mut v = value;
                             let step = 10f64.powi(-(param.decimals() as i32));
-                            let r = ui
-                                .add(
+                            let r = hover_tooltip(
+                                ui.add(
                                     egui::DragValue::new(&mut v)
                                         .range(card.ranges[idx].clone())
                                         .speed(step)
                                         .fixed_decimals(param.decimals())
                                         .suffix(" mm"),
-                                )
-                                .on_hover_text(&tip);
+                                ),
+                                &tip,
+                            );
                             if r.changed() {
                                 action = Some(StepAction::SetInner(param, v, r.dragged()));
                             } else if r.drag_stopped() {
@@ -1813,30 +1874,33 @@ fn inner_section(
                         });
                     });
                 }
-                if ctx
-                    .button(ui, &tr!("inner-reset"), card.overridden, false)
-                    .on_hover_text("Use the material's cement gap and seal")
-                    .clicked()
+                if hover_tooltip(
+                    ctx.button(ui, &tr!("inner-reset"), card.overridden, false),
+                    &tr_logical!("inner-reset-tip"),
+                )
+                .clicked()
                 {
                     action = Some(StepAction::ResetInner);
                 }
             });
             if let Some(error) = &card.error {
-                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+                wrapped_label(ui, error, FontId::proportional(SIZE_SMALL), p.danger);
                 if let Some(index) = axis_step
-                    && ctx
-                        .button(ui, &tr!("inner-axis-step"), true, false)
-                        .on_hover_text("Open the Insertion axis step on this tooth")
-                        .clicked()
+                    && hover_tooltip(
+                        ctx.button(ui, &tr!("inner-axis-step"), true, false),
+                        &tr_logical!("inner-axis-step-tip"),
+                    )
+                    .clicked()
                 {
                     action = Some(StepAction::Tooth(index, card.tooth));
                 }
             }
             let mut on = card.section;
-            if ui
-                .checkbox(&mut on, tr!("inner-section"))
-                .on_hover_text("Cut the view through the preparation along the axis")
-                .changed()
+            if hover_tooltip(
+                ui.checkbox(&mut on, tr!("inner-section")),
+                &tr_logical!("inner-section-tip"),
+            )
+            .changed()
             {
                 action = Some(StepAction::ToggleSection);
             }
@@ -1864,49 +1928,55 @@ fn anatomy_section(
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("Tooth {}", card.tooth))
+                    RichText::new(tr!("tooth-menu-title", tooth = card.tooth.to_string()))
                         .strong()
                         .color(p.text),
                 );
-                if let Some(busy) = card.busy.filter(|_| !card.pontic) {
+                if let Some(busy) = card.busy.as_ref().filter(|_| !card.pontic) {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(busy).size(SIZE_SMALL).color(p.text_dim));
                         ui.add(egui::Spinner::new().size(12.0).color(p.accent));
                     });
                 }
             });
-            ui.label(
-                RichText::new(format!("Crowns from: {}", card.library))
-                    .size(SIZE_SMALL)
-                    .color(p.text_dim),
+            wrapped_label(
+                ui,
+                &tr_logical!("anatomy-crowns-from", library = card.library.as_str()),
+                FontId::proportional(SIZE_SMALL),
+                p.text_dim,
             );
             if let Some(error) = &card.library_error {
-                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+                wrapped_label(ui, error, FontId::proportional(SIZE_SMALL), p.danger);
             }
             if let Some(note) = &card.library_note {
-                ui.label(RichText::new(note).size(SIZE_SMALL).color(p.accent));
+                wrapped_label(ui, note, FontId::proportional(SIZE_SMALL), p.accent);
             }
             if card.pontic {
-                ui.label(
-                    RichText::new(PONTIC_NOTE)
-                        .size(SIZE_SMALL)
-                        .color(p.text_dim),
+                wrapped_label(
+                    ui,
+                    &tr_logical!("anatomy-pontic-note"),
+                    FontId::proportional(SIZE_SMALL),
+                    p.text_dim,
                 );
                 return;
             }
             let missing = if !card.has_margin {
                 Some((
-                    tr!("axis-needs-margin"),
+                    tr_logical!("axis-needs-margin"),
                     tr!("axis-margin-step"),
                     margin_step,
                 ))
             } else if !card.has_axis {
-                Some((tr!("inner-needs-axis"), tr!("inner-axis-step"), axis_step))
+                Some((
+                    tr_logical!("inner-needs-axis"),
+                    tr!("inner-axis-step"),
+                    axis_step,
+                ))
             } else {
                 None
             };
             if let Some((hint, button, index)) = missing {
-                ui.label(RichText::new(hint).size(SIZE_SMALL).color(p.text_dim));
+                wrapped_label(ui, &hint, FontId::proportional(SIZE_SMALL), p.text_dim);
                 if let Some(index) = index {
                     let is_primary = ctx.is_primary(GuidedPrimary::GoToPrerequisite, true);
                     if ctx.button(ui, &button, true, is_primary).clicked() {
@@ -1957,10 +2027,23 @@ fn anatomy_section(
                         action = Some(StepAction::EndAnatomyDrag);
                     }
                 }
+                let step = format!("{NUDGE_MM:.1}");
                 let axes = [
-                    (tr!("anatomy-offset-mesial"), "Distal", "Mesial"),
-                    (tr!("anatomy-offset-facial"), "Lingual", "Facial"),
-                    (tr!("anatomy-offset-occlusal"), "Cervical", "Occlusal"),
+                    (
+                        tr!("anatomy-offset-mesial"),
+                        tr_logical!("anatomy-dir-distal"),
+                        tr_logical!("anatomy-dir-mesial"),
+                    ),
+                    (
+                        tr!("anatomy-offset-facial"),
+                        tr_logical!("anatomy-dir-lingual"),
+                        tr_logical!("anatomy-dir-facial"),
+                    ),
+                    (
+                        tr!("anatomy-offset-occlusal"),
+                        tr_logical!("anatomy-dir-cervical"),
+                        tr_logical!("anatomy-dir-occlusal"),
+                    ),
                 ];
                 for (axis, ((name, minus, plus), &value)) in
                     axes.iter().zip(&card.offset).enumerate()
@@ -1969,7 +2052,11 @@ fn anatomy_section(
                         ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if compact_button(ui, "+", true)
-                                .on_hover_text(format!("{plus} {NUDGE_MM:.1} mm"))
+                                .on_hover_text(tr!(
+                                    "anatomy-nudge-tip",
+                                    direction = plus.as_str(),
+                                    step = step.as_str()
+                                ))
                                 .clicked()
                             {
                                 action = Some(StepAction::NudgeAnatomy(axis, NUDGE_MM));
@@ -1980,7 +2067,11 @@ fn anatomy_section(
                                     .color(p.text),
                             );
                             if compact_button(ui, "\u{2212}", true)
-                                .on_hover_text(format!("{minus} {NUDGE_MM:.1} mm"))
+                                .on_hover_text(tr!(
+                                    "anatomy-nudge-tip",
+                                    direction = minus.as_str(),
+                                    step = step.as_str()
+                                ))
                                 .clicked()
                             {
                                 action = Some(StepAction::NudgeAnatomy(axis, -NUDGE_MM));
@@ -1988,22 +2079,24 @@ fn anatomy_section(
                         });
                     });
                 }
-                if ctx
-                    .button(ui, &tr!("anatomy-reset"), card.adjusted, false)
-                    .on_hover_text("Back to the library shape and the automatic placement")
-                    .clicked()
+                if hover_tooltip(
+                    ctx.button(ui, &tr!("anatomy-reset"), card.adjusted, false),
+                    &tr_logical!("anatomy-reset-tip"),
+                )
+                .clicked()
                 {
                     action = Some(StepAction::ResetAnatomy);
                 }
             });
             if let Some(error) = &card.error {
-                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+                wrapped_label(ui, error, FontId::proportional(SIZE_SMALL), p.danger);
                 if card.inner_failed
                     && let Some(index) = inner_step
-                    && ctx
-                        .button(ui, &tr!("anatomy-inner-step"), true, false)
-                        .on_hover_text("Open the Inner surface step on this tooth")
-                        .clicked()
+                    && hover_tooltip(
+                        ctx.button(ui, &tr!("anatomy-inner-step"), true, false),
+                        &tr_logical!("anatomy-inner-step-tip"),
+                    )
+                    .clicked()
                 {
                     action = Some(StepAction::Tooth(index, card.tooth));
                 }
@@ -2029,11 +2122,11 @@ fn pontic_base_section(
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("Tooth {}", card.tooth))
+                    RichText::new(tr!("tooth-menu-title", tooth = card.tooth.to_string()))
                         .strong()
                         .color(p.text),
                 );
-                if let Some(busy) = card.busy {
+                if let Some(busy) = &card.busy {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(busy).size(SIZE_SMALL).color(p.text_dim));
                         ui.add(egui::Spinner::new().size(12.0).color(p.accent));
@@ -2048,12 +2141,15 @@ fn pontic_base_section(
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     egui::ComboBox::from_id_salt(("pontic_base_type", card.tooth))
-                        .selected_text(card.kind.label())
+                        .selected_text(i18n::pontic_base_kind(card.kind))
                         .width(146.0)
                         .show_ui(ui, |ui| {
                             for kind in PonticBaseKind::ALL {
                                 if ui
-                                    .selectable_label(kind == card.kind, kind.label())
+                                    .selectable_label(
+                                        kind == card.kind,
+                                        i18n::pontic_base_kind(kind),
+                                    )
                                     .clicked()
                                 {
                                     action = Some(StepAction::SetPonticBaseKind(kind));
@@ -2062,10 +2158,11 @@ fn pontic_base_section(
                         });
                 });
             });
-            ui.label(
-                RichText::new(pontic_step::base_type_hint(card.kind))
-                    .size(SIZE_SMALL)
-                    .color(p.text_dim),
+            wrapped_label(
+                ui,
+                &pontic_step::base_type_hint(card.kind),
+                FontId::proportional(SIZE_SMALL),
+                p.text_dim,
             );
             more_section(ui, ("pontic_more", card.tooth), ctx.guided, p, |ui| {
                 let label = tr!("pontic-gingiva-clearance");
@@ -2073,9 +2170,7 @@ fn pontic_base_section(
                     ui,
                     SliderSpec {
                         label: &label,
-                        tooltip: Some(
-                            "Signed distance to the gingiva: negative presses slightly into tissue, positive leaves a gap".to_owned(),
-                        ),
+                        tooltip: Some(tr_logical!("pontic-clearance-tip")),
                         range: CLEARANCE_RANGE,
                         step_by: 0.01,
                         decimals: 2,
@@ -2111,12 +2206,12 @@ fn pontic_base_section(
                 }
                 if let Some(report) = &card.report {
                     let mean_label = if card.kind == PonticBaseKind::Sanitary {
-                        "Underside mean"
+                        tr!("pontic-underside-mean")
                     } else {
-                        "Contact mean"
+                        tr!("pontic-contact-mean")
                     };
                     for (name, val) in [
-                        ("Min distance", report.min_distance),
+                        (tr!("pontic-min-distance"), report.min_distance),
                         (mean_label, report.mean_contact_distance),
                     ] {
                         ui.horizontal(|ui| {
@@ -2132,33 +2227,36 @@ fn pontic_base_section(
                         });
                     }
                     if report.max_shortfall > 0.05 {
-                        ui.label(
-                            RichText::new(format!(
-                                "Shortfall: {} mm below target",
-                                widgets::fmt_mm(report.max_shortfall, 2)
-                            ))
-                            .size(SIZE_SMALL)
-                            .color(p.danger),
+                        wrapped_label(
+                            ui,
+                            &tr_logical!(
+                                "pontic-shortfall",
+                                amount = widgets::fmt_mm(report.max_shortfall, 2)
+                            ),
+                            FontId::proportional(SIZE_SMALL),
+                            p.danger,
                         );
                     }
                 }
-                if ctx
-                    .button(ui, &tr!("pontic-reset"), card.adjusted, false)
-                    .on_hover_text("Back to default pontic base type and 0.00 mm clearance")
-                    .clicked()
+                if hover_tooltip(
+                    ctx.button(ui, &tr!("pontic-reset"), card.adjusted, false),
+                    &tr_logical!("pontic-reset-tip"),
+                )
+                .clicked()
                 {
                     action = Some(StepAction::ResetPonticBase);
                 }
             });
             if !card.has_jaw_scan {
-                ui.label(
-                    RichText::new("Load a jaw scan for this arch to shape the pontic base.")
-                        .size(SIZE_SMALL)
-                        .color(p.text_dim),
+                wrapped_label(
+                    ui,
+                    &tr_logical!("pontic-needs-jaw-scan"),
+                    FontId::proportional(SIZE_SMALL),
+                    p.text_dim,
                 );
             }
             if let Some(error) = &card.error {
-                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+                wrapped_label(ui, error, FontId::proportional(SIZE_SMALL), p.danger);
             }
         });
     action
@@ -2183,11 +2281,11 @@ fn contacts_section(
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("Tooth {}", card.tooth))
+                    RichText::new(tr!("tooth-menu-title", tooth = card.tooth.to_string()))
                         .strong()
                         .color(p.text),
                 );
-                if let Some(busy) = card.busy {
+                if let Some(busy) = &card.busy {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(busy).size(SIZE_SMALL).color(p.text_dim));
                         ui.add(egui::Spinner::new().size(12.0).color(p.accent));
@@ -2195,10 +2293,11 @@ fn contacts_section(
                 }
             });
             if !card.has_crown {
-                ui.label(
-                    RichText::new(tr!("contact-no-crown"))
-                        .size(SIZE_SMALL)
-                        .color(p.text_dim),
+                wrapped_label(
+                    ui,
+                    &tr_logical!("contact-no-crown"),
+                    FontId::proportional(SIZE_SMALL),
+                    p.text_dim,
                 );
                 if let Some(index) = anatomy_step {
                     let is_primary = ctx.is_primary(GuidedPrimary::GoToPrerequisite, true);
@@ -2215,8 +2314,10 @@ fn contacts_section(
                 for (param, &value) in ContactParam::ALL.into_iter().zip(&card.values) {
                     let name = param.label();
                     let tip = match param {
-                        ContactParam::Proximal => TechnicalTerm::ProximalContact.tooltip(),
-                        ContactParam::Occlusal => TechnicalTerm::OcclusalClearance.tooltip(),
+                        ContactParam::Proximal => TechnicalTerm::ProximalContact.tooltip_logical(),
+                        ContactParam::Occlusal => {
+                            TechnicalTerm::OcclusalClearance.tooltip_logical()
+                        }
                     };
                     let (v, changed, dragged, stopped) = slider_row(
                         ui,
@@ -2239,32 +2340,39 @@ fn contacts_section(
                 }
             });
             if !card.antagonist {
-                ui.label(
-                    RichText::new(tr!("contact-no-antagonist-note"))
-                        .size(SIZE_SMALL)
-                        .color(p.text_dim),
-                )
-                .on_hover_text(TechnicalTerm::Antagonist.tooltip());
+                let lbl = wrapped_label(
+                    ui,
+                    &tr_logical!("contact-no-antagonist-note"),
+                    FontId::proportional(SIZE_SMALL),
+                    p.text_dim,
+                );
+                let _ = hover_tooltip(lbl, &TechnicalTerm::Antagonist.tooltip_logical());
             }
             let adapt_primary = ctx.is_primary(GuidedPrimary::AdaptContacts, true);
-            if ctx
-                .button(ui, &tr!("contact-adapt"), card.busy.is_none(), adapt_primary)
-                .on_hover_text(tr!("contact-adapt-tip"))
-                .clicked()
+            if hover_tooltip(
+                ctx.button(
+                    ui,
+                    &tr!("contact-adapt"),
+                    card.busy.is_none(),
+                    adapt_primary,
+                ),
+                &tr_logical!("contact-adapt-tip"),
+            )
+            .clicked()
             {
                 action = Some(StepAction::AdaptContacts);
             }
             if card.outdated {
-                ui.label(
-                    RichText::new(tr!("contact-outdated"))
-                        .size(SIZE_SMALL)
-                        .color(p.accent),
+                wrapped_label(
+                    ui,
+                    &tr_logical!("contact-outdated"),
+                    FontId::proportional(SIZE_SMALL),
+                    p.accent,
                 );
             }
             if let Some(report) = &card.report {
-                let no_neighbour = tr!("contact-no-neighbour");
-                let no_antagonist = tr!("contact-no-antagonist");
-                let review_word = tr!("contact-review");
+                let no_neighbour = tr_logical!("contact-no-neighbour");
+                let no_antagonist = tr_logical!("contact-no-antagonist");
                 let mm = |v: Option<f64>, none: &str| {
                     v.map_or_else(
                         || none.to_owned(),
@@ -2274,57 +2382,73 @@ fn contacts_section(
                 let rows = [
                     (
                         tr!("contact-mesial"),
-                        Some(TechnicalTerm::ProximalContact.tooltip()),
+                        Some(TechnicalTerm::ProximalContact.tooltip_logical()),
                         mm(report.mesial, &no_neighbour),
-                        report
-                            .mesial
-                            .is_some_and(|v| ContactParam::Proximal.needs_review(v, card.values[0])),
+                        report.mesial.is_none(),
+                        report.mesial.is_some_and(|v| {
+                            ContactParam::Proximal.needs_review(v, card.values[0])
+                        }),
                     ),
                     (
                         tr!("contact-distal"),
-                        Some(TechnicalTerm::ProximalContact.tooltip()),
+                        Some(TechnicalTerm::ProximalContact.tooltip_logical()),
                         mm(report.distal, &no_neighbour),
-                        report
-                            .distal
-                            .is_some_and(|v| ContactParam::Proximal.needs_review(v, card.values[0])),
+                        report.distal.is_none(),
+                        report.distal.is_some_and(|v| {
+                            ContactParam::Proximal.needs_review(v, card.values[0])
+                        }),
                     ),
                     (
                         tr!("contact-min-occlusal"),
-                        Some(TechnicalTerm::OcclusalClearance.tooltip()),
+                        Some(TechnicalTerm::OcclusalClearance.tooltip_logical()),
                         mm(report.occlusal, &no_antagonist),
-                        report
-                            .occlusal
-                            .is_some_and(|v| ContactParam::Occlusal.needs_review(v, card.values[1])),
+                        report.occlusal.is_none(),
+                        report.occlusal.is_some_and(|v| {
+                            ContactParam::Occlusal.needs_review(v, card.values[1])
+                        }),
                     ),
                     (
                         tr!("contact-moved-area"),
                         None,
                         format!("{} mm\u{b2}", widgets::fmt_mm(report.moved_area, 1)),
                         false,
+                        false,
                     ),
                 ];
-                for (name, tip, text, review) in rows {
+                for (name, tip, logical_text, is_localized_none, review) in rows {
                     ui.horizontal(|ui| {
-                        let mut lbl = ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim));
+                        let mut lbl =
+                            ui.label(RichText::new(name).size(SIZE_SMALL).color(p.text_dim));
                         if let Some(t) = &tip {
-                            lbl = lbl.on_hover_text(t);
+                            lbl = hover_tooltip(lbl, t);
                         }
                         let _ = lbl;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if review {
-                                ui.label(
-                                    RichText::new(format!("{review_word} · {text}"))
-                                        .size(SIZE_SMALL)
-                                        .color(p.danger)
-                                        .strong(),
-                                )
-                                .on_hover_text("The measured distance is outside the selected target. Inspect this surface in the distance map.");
+                                let lbl = ui.label(
+                                    RichText::new(tr!(
+                                        "contact-review-value",
+                                        value = logical_text.as_str()
+                                    ))
+                                    .size(SIZE_SMALL)
+                                    .color(p.danger)
+                                    .strong(),
+                                );
+                                let _ = hover_tooltip(lbl, &tr_logical!("contact-review-tip"));
                             } else {
+                                let display = if is_localized_none {
+                                    crate::bidi::reorder(&logical_text)
+                                } else {
+                                    logical_text
+                                };
                                 let mut val = ui.label(
-                                    RichText::new(text).size(SIZE_SMALL).color(p.text).strong(),
+                                    RichText::new(display)
+                                        .size(SIZE_SMALL)
+                                        .color(p.text)
+                                        .strong(),
                                 );
                                 if let Some(t) = &tip {
-                                    val = val.on_hover_text(t);
+                                    val = hover_tooltip(val, t);
                                 }
                                 let _ = val;
                             }
@@ -2332,26 +2456,29 @@ fn contacts_section(
                     });
                 }
                 if !report.thickness_ok {
-                    ui.label(RichText::new(THIN_WARNING).size(SIZE_SMALL).color(p.danger));
+                    wrapped_label(
+                        ui,
+                        &tr_logical!("contact-thin-warning"),
+                        FontId::proportional(SIZE_SMALL),
+                        p.danger,
+                    );
                 }
             }
-            ui.label(
+            let lbl = ui.label(
                 RichText::new(tr!("contact-map-ref"))
                     .size(SIZE_SMALL)
                     .color(p.text_dim),
-            )
-            .on_hover_text(TechnicalTerm::Antagonist.tooltip());
+            );
+            let _ = hover_tooltip(lbl, &TechnicalTerm::Antagonist.tooltip_logical());
             egui::ComboBox::from_id_salt(("contacts_map_ref", card.tooth))
                 .selected_text(card.reference.label())
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for reference in crate::contacts_step::MapReference::OPTIONS {
-                        let resp = ui.selectable_label(
-                            reference == card.reference,
-                            reference.label(),
-                        );
+                        let resp =
+                            ui.selectable_label(reference == card.reference, reference.label());
                         let resp = if reference == crate::contacts_step::MapReference::Antagonist {
-                            resp.on_hover_text(TechnicalTerm::Antagonist.tooltip())
+                            hover_tooltip(resp, &TechnicalTerm::Antagonist.tooltip_logical())
                         } else {
                             resp
                         };
@@ -2363,15 +2490,20 @@ fn contacts_section(
             match card.map_available {
                 Some(true) => distance_legend(ui, p),
                 Some(false) => {
-                    ui.weak("No reference surface near this crown");
+                    wrapped_label(
+                        ui,
+                        &tr_logical!("contact-no-reference"),
+                        FontId::proportional(SIZE_SMALL),
+                        p.text_dim,
+                    );
                 }
                 None => {}
             }
             if let Some(note) = &card.note {
-                ui.label(RichText::new(note).size(SIZE_SMALL).color(p.text_dim));
+                wrapped_label(ui, note, FontId::proportional(SIZE_SMALL), p.text_dim);
             }
             if let Some(error) = &card.error {
-                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+                wrapped_label(ui, error, FontId::proportional(SIZE_SMALL), p.danger);
             }
         });
     action
@@ -2389,12 +2521,12 @@ fn connectors_section(ui: &mut Ui, card: &ConnectorsCard, p: &Palette) {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Material minimum")
+                    RichText::new(tr!("connectors-material-min"))
                         .size(SIZE_SMALL)
                         .color(p.text_dim),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(busy) = card.busy {
+                    if let Some(busy) = &card.busy {
                         ui.label(RichText::new(busy).size(SIZE_SMALL).color(p.text_dim));
                         ui.add(egui::Spinner::new().size(12.0).color(p.accent));
                     } else {
@@ -2415,10 +2547,11 @@ fn connectors_section(ui: &mut Ui, card: &ConnectorsCard, p: &Palette) {
                     .color(p.text_dim),
             );
             if card.rows.is_empty() {
-                ui.label(
-                    RichText::new("No connectors defined in this case.")
-                        .size(SIZE_SMALL)
-                        .color(p.text_dim),
+                wrapped_label(
+                    ui,
+                    &tr_logical!("connectors-empty"),
+                    FontId::proportional(SIZE_SMALL),
+                    p.text_dim,
                 );
             }
             for row in &card.rows {
@@ -2445,9 +2578,10 @@ fn connectors_section(ui: &mut Ui, card: &ConnectorsCard, p: &Palette) {
                             let (dot, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
                             ui.painter().circle_filled(dot.center(), 4.0, state_color);
                             ui.label(
-                                RichText::new(format!(
-                                    "Connector {}\u{2013}{}",
-                                    row.connector.a, row.connector.b
+                                RichText::new(tr!(
+                                    "connectors-row-title",
+                                    a = row.connector.a.to_string(),
+                                    b = row.connector.b.to_string()
                                 ))
                                 .strong()
                                 .color(p.text),
@@ -2462,12 +2596,16 @@ fn connectors_section(ui: &mut Ui, card: &ConnectorsCard, p: &Palette) {
                             });
                         });
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Min area").size(SIZE_SMALL).color(p.text_dim));
+                            ui.label(
+                                RichText::new(tr!("connectors-min-area"))
+                                    .size(SIZE_SMALL)
+                                    .color(p.text_dim),
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new(format!(
-                                        "(min {} mm\u{b2})",
-                                        widgets::fmt_mm(row.min_area_mm2, 1)
+                                    RichText::new(tr!(
+                                        "connectors-min-area-value",
+                                        area = widgets::fmt_mm(row.min_area_mm2, 1)
                                     ))
                                     .size(SIZE_SMALL)
                                     .color(p.text_dim),
@@ -2500,12 +2638,7 @@ fn connectors_section(ui: &mut Ui, card: &ConnectorsCard, p: &Palette) {
                                 ) => p.warning,
                                 _ => p.text_dim,
                             };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(note).size(SIZE_SMALL).color(note_color),
-                                )
-                                .wrap(),
-                            );
+                            wrapped_label(ui, note, FontId::proportional(SIZE_SMALL), note_color);
                         }
                     });
             }
@@ -2527,19 +2660,17 @@ fn connectors_section(ui: &mut Ui, card: &ConnectorsCard, p: &Palette) {
                                 Rect::from_center_size(rect.center(), vec2(12.0, 12.0)),
                                 p.danger,
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(RED_SUMMARY_NOTE)
-                                        .size(SIZE_SMALL)
-                                        .color(p.text),
-                                )
-                                .wrap(),
+                            wrapped_label(
+                                ui,
+                                &tr_logical!("connector-red-summary"),
+                                FontId::proportional(SIZE_SMALL),
+                                p.text,
                             );
                         });
                     });
             }
             if let Some(error) = &card.error {
-                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+                wrapped_label(ui, error, FontId::proportional(SIZE_SMALL), p.danger);
             }
         });
 }
@@ -2557,19 +2688,20 @@ fn export_section(ui: &mut Ui, card: &ExportCard, ctx: &mut RenderCtx<'_>) -> Op
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
             if card.rows.is_empty() {
-                ui.label(
-                    RichText::new(tr!("export-no-restorations"))
-                        .size(SIZE_SMALL)
-                        .color(p.text_dim),
+                wrapped_label(
+                    ui,
+                    &tr_logical!("export-no-restorations"),
+                    FontId::proportional(SIZE_SMALL),
+                    p.text_dim,
                 );
             }
             for row in &card.rows {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "{} {}",
-                            row.tooth,
-                            crate::i18n::restoration(row.kind)
+                        RichText::new(tr!(
+                            "export-row-title",
+                            tooth = row.tooth.to_string(),
+                            kind = i18n::restoration_logical(row.kind)
                         ))
                         .strong()
                         .color(p.text),
@@ -2586,58 +2718,60 @@ fn export_section(ui: &mut Ui, card: &ExportCard, ctx: &mut RenderCtx<'_>) -> Op
                 });
                 match row.crown {
                     Some((triangles, thickness)) => {
-                        let mut text = format!(
-                            "{} triangles \u{b7} min {} mm",
-                            group_thousands(triangles),
-                            widgets::fmt_mm(thickness, 2)
-                        );
-                        if let Some(Ok((written, bytes))) = &row.result {
-                            text = format!(
-                                "{} triangles written \u{b7} {}",
-                                group_thousands(*written),
-                                format_bytes(*bytes)
-                            );
-                        }
-                        ui.label(RichText::new(text).size(SIZE_SMALL).color(p.text_dim));
+                        let text = if let Some(Ok((written, bytes))) = &row.result {
+                            tr_logical!(
+                                "export-crown-written",
+                                triangles = group_thousands(*written),
+                                size = format_bytes(*bytes)
+                            )
+                        } else {
+                            tr_logical!(
+                                "export-crown-info",
+                                triangles = group_thousands(triangles),
+                                thickness = widgets::fmt_mm(thickness, 2)
+                            )
+                        };
+                        wrapped_label(ui, &text, FontId::proportional(SIZE_SMALL), p.text_dim);
                     }
                     None => {
                         if let Some(index) = row.anatomy_step
-                            && ctx
-                                .button(ui, &tr!("contact-anatomy-step"), true, false)
-                                .on_hover_text("Build this tooth's crown in the Anatomy step")
-                                .clicked()
+                            && hover_tooltip(
+                                ctx.button(ui, &tr!("contact-anatomy-step"), true, false),
+                                &tr_logical!("export-anatomy-tip"),
+                            )
+                            .clicked()
                         {
                             action = Some(StepAction::Tooth(index, row.tooth));
                         }
                     }
                 }
                 if let Some(Err(error)) = &row.result {
-                    ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+                    wrapped_label(ui, error, FontId::proportional(SIZE_SMALL), p.danger);
                 }
             }
             ui.add_space(2.0);
             more_section(ui, "export_more", ctx.guided, p, |ui| {
                 let mut simplify = card.simplify;
-                if ui
-                    .add_enabled(
+                if hover_tooltip(
+                    ui.add_enabled(
                         !busy,
                         egui::Checkbox::new(&mut simplify, tr!("export-simplify")),
-                    )
-                    .on_hover_text("Fewer triangles; the margin stays exactly where it is")
-                    .changed()
+                    ),
+                    &tr_logical!("export-simplify-tip"),
+                )
+                .changed()
                 {
                     action = Some(StepAction::SetSimplify(simplify));
                 }
                 let mut axis_z = card.axis_z;
-                if ui
-                    .add_enabled(
+                if hover_tooltip(
+                    ui.add_enabled(
                         !busy,
-                        egui::Checkbox::new(&mut axis_z, "Align insertion axis to +Z (CAM)"),
-                    )
-                    .on_hover_text(
-                        "Rotate exported meshes so the insertion axis is +Z (0, 0, 1) for CAM",
-                    )
-                    .changed()
+                        egui::Checkbox::new(&mut axis_z, tr!("export-axis-z")),
+                    ),
+                    &tr_logical!("export-axis-z-tip"),
+                )
+                .changed()
                 {
                     action = Some(StepAction::SetAxisZ(axis_z));
                 }
@@ -2647,28 +2781,29 @@ fn export_section(ui: &mut Ui, card: &ExportCard, ctx: &mut RenderCtx<'_>) -> Op
             let export_primary = ctx.is_primary(GuidedPrimary::ExportStl, false);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                if ctx
-                    .button(ui, "Export ZIP\u{2026}", ready && !busy, zip_primary)
-                    .on_hover_text("Save per-unit STLs and open JSON metadata into one ZIP archive")
-                    .on_disabled_hover_text("No crown is built yet")
-                    .clicked()
+                if hover_tooltip(
+                    ctx.button(ui, &tr!("export-zip"), ready && !busy, zip_primary),
+                    &tr_logical!("export-zip-tip"),
+                )
+                .on_disabled_hover_text(tr!("export-stl-disabled"))
+                .clicked()
                 {
                     action = Some(StepAction::ExportZip);
                 }
-                if ctx
-                    .button(ui, &tr!("export-stl"), ready && !busy, export_primary)
-                    .on_hover_text("Choose a folder and write one STL per crown")
-                    .on_disabled_hover_text("No crown is built yet")
-                    .clicked()
+                if hover_tooltip(
+                    ctx.button(ui, &tr!("export-stl"), ready && !busy, export_primary),
+                    &tr_logical!("export-stl-tip"),
+                )
+                .on_disabled_hover_text(tr!("export-stl-disabled"))
+                .clicked()
                 {
                     action = Some(StepAction::ExportStl);
                 }
-                if ctx
-                    .button(ui, "Multi-case ZIP\u{2026}", !busy, false)
-                    .on_hover_text(
-                        "Bundle one or more ready .dentcraft cases into a single ZIP archive",
-                    )
-                    .clicked()
+                if hover_tooltip(
+                    ctx.button(ui, &tr!("export-multi-zip"), !busy, false),
+                    &tr_logical!("export-multi-zip-tip"),
+                )
+                .clicked()
                 {
                     action = Some(StepAction::ExportMultiZip);
                 }
@@ -2680,22 +2815,24 @@ fn export_section(ui: &mut Ui, card: &ExportCard, ctx: &mut RenderCtx<'_>) -> Op
                 });
             }
             if let Some(error) = &card.error {
-                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+                wrapped_label(ui, error, FontId::proportional(SIZE_SMALL), p.danger);
             }
             for warning in &card.warnings {
-                ui.label(
-                    RichText::new(format!("Warning: {warning}"))
-                        .size(SIZE_SMALL)
-                        .color(p.danger),
+                wrapped_label(
+                    ui,
+                    &tr_logical!("export-warning", warning = warning.as_str()),
+                    FontId::proportional(SIZE_SMALL),
+                    p.danger,
                 );
             }
             if let Some(summary) = &card.summary {
-                ui.label(RichText::new(summary).size(SIZE_SMALL).color(p.text));
+                wrapped_label(ui, summary, FontId::proportional(SIZE_SMALL), p.text);
                 if card.folder.is_some()
-                    && ctx
-                        .button(ui, &tr!("export-open-folder"), true, false)
-                        .on_hover_text("Show the files in the file browser")
-                        .clicked()
+                    && hover_tooltip(
+                        ctx.button(ui, &tr!("export-open-folder"), true, false),
+                        &tr_logical!("export-open-folder-tip"),
+                    )
+                    .clicked()
                 {
                     action = Some(StepAction::OpenExportFolder);
                 }
@@ -2708,12 +2845,12 @@ fn export_section(ui: &mut Ui, card: &ExportCard, ctx: &mut RenderCtx<'_>) -> Op
 fn undercut_legend(ui: &mut Ui, p: &Palette) {
     use crate::axis_step::MAX_UNDERCUT_MM;
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("Undercut 0 \u{2013} {MAX_UNDERCUT_MM} mm"))
+        let lbl = ui.label(
+            RichText::new(tr!("axis-undercut-legend", max = MAX_UNDERCUT_MM))
                 .size(SIZE_SMALL)
                 .color(p.text_dim),
-        )
-        .on_hover_text(TechnicalTerm::Undercut.tooltip());
+        );
+        let _ = hover_tooltip(lbl, &TechnicalTerm::Undercut.tooltip_logical());
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
         let steps = 24;
         for i in 0..steps {
@@ -2738,10 +2875,10 @@ fn undercut_legend(ui: &mut Ui, p: &Palette) {
 fn distance_legend(ui: &mut Ui, p: &Palette) {
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(format!(
-                "Distance {} \u{2013} {} mm",
-                widgets::fmt_signed(MAP_MIN_MM, 1),
-                widgets::fmt_signed(MAP_MAX_MM, 1)
+            RichText::new(tr!(
+                "contact-distance-legend",
+                min = widgets::fmt_signed(MAP_MIN_MM, 1),
+                max = widgets::fmt_signed(MAP_MAX_MM, 1)
             ))
             .size(SIZE_SMALL)
             .color(p.text_dim),
@@ -2777,39 +2914,41 @@ fn orient_section(ui: &mut Ui, card: &OrientCard, ctx: &mut RenderCtx<'_>) -> Op
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
-            if let Some(busy) = card.busy {
+            if let Some(busy) = &card.busy {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(12.0).color(p.accent));
                     ui.label(RichText::new(busy).size(SIZE_SMALL).color(p.text_dim));
                 });
             } else {
                 let hint = if card.has_frame {
-                    "Blue arrow: biting direction. Red arrow: towards the front teeth."
+                    tr_logical!("orient-hint-framed")
                 } else {
-                    "Find the occlusal plane and midline of the jaw so every view lines up."
+                    tr_logical!("orient-hint-unframed")
                 };
-                ui.label(RichText::new(hint).size(SIZE_SMALL).color(p.text_dim));
+                wrapped_label(ui, &hint, FontId::proportional(SIZE_SMALL), p.text_dim);
             }
             if let Some(error) = &card.error {
-                ui.label(RichText::new(error).size(SIZE_SMALL).color(p.danger));
+                wrapped_label(ui, error, FontId::proportional(SIZE_SMALL), p.danger);
             }
             if let Some(note) = &card.note {
-                ui.label(RichText::new(note).size(SIZE_SMALL).color(p.text_dim));
+                wrapped_label(ui, note, FontId::proportional(SIZE_SMALL), p.text_dim);
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let auto_primary = ctx.is_primary(GuidedPrimary::AutoOrient, true);
-                if ctx
-                    .button(ui, &tr!("orient-auto"), card.busy.is_none(), auto_primary)
-                    .on_hover_text("Find the occlusal plane and midline from the jaw scan")
-                    .clicked()
+                if hover_tooltip(
+                    ctx.button(ui, &tr!("orient-auto"), card.busy.is_none(), auto_primary),
+                    &tr_logical!("orient-auto-tip"),
+                )
+                .clicked()
                 {
                     action = Some(StepAction::AutoOrient);
                 }
-                if ctx
-                    .button(ui, &tr!("orient-reset"), card.has_frame, false)
-                    .on_hover_text("Remove the orientation")
-                    .clicked()
+                if hover_tooltip(
+                    ctx.button(ui, &tr!("orient-reset"), card.has_frame, false),
+                    &tr_logical!("orient-reset-tip"),
+                )
+                .clicked()
                 {
                     action = Some(StepAction::ResetOrient);
                 }
@@ -2818,14 +2957,19 @@ fn orient_section(ui: &mut Ui, card: &OrientCard, ctx: &mut RenderCtx<'_>) -> Op
     action
 }
 
-fn note_box(ui: &mut Ui, text: &str, p: &Palette) {
+fn note_box(ui: &mut Ui, logical_text: &str, p: &Palette) {
     egui::Frame::new()
         .fill(p.panel)
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(text).size(SIZE_SMALL).color(p.text_dim));
+            wrapped_label(
+                ui,
+                logical_text,
+                FontId::proportional(SIZE_SMALL),
+                p.text_dim,
+            );
         });
 }
 
@@ -2846,11 +2990,11 @@ fn finished_card(ui: &mut Ui, total: usize, guided: bool, p: &Palette) {
         );
     });
     let body = if guided {
-        tr!("workflow-complete-body-guided", total = total)
+        tr_logical!("workflow-complete-body-guided", total = total)
     } else {
-        tr!("workflow-complete-body", total = total)
+        tr_logical!("workflow-complete-body", total = total)
     };
-    ui.label(RichText::new(body).color(p.text_dim));
+    wrapped_label(ui, &body, FontId::proportional(SIZE_BODY), p.text_dim);
 }
 
 #[cfg(test)]
@@ -3147,7 +3291,7 @@ mod tests {
         card.undercut_mm2 = Some(0.05);
         assert!(!card.is_clear());
         card.undercut_mm2 = Some(0.0);
-        card.busy = Some("Mapping undercuts…");
+        card.busy = Some("Mapping undercuts…".to_owned());
         assert!(!card.is_clear());
         card.busy = None;
         card.error = Some("failed".to_owned());
@@ -4093,6 +4237,7 @@ mod tests {
         let render_texts = |view: &WorkflowView<'_>| -> Vec<(String, Rect, Rect)> {
             let ctx = egui::Context::default();
             crate::theme::install(&ctx, crate::theme::ThemeKind::Dark);
+            let _ = crate::bidi::install_arabic_font(&ctx);
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(viewport),
@@ -4122,6 +4267,7 @@ mod tests {
         let s_margin = make_session(StepId::Margin);
         let s_axis = make_session(StepId::InsertionAxis);
         let s_inner = make_session(StepId::InnerSurface);
+        let s_anatomy = make_session(StepId::Anatomy);
         let s_contacts = make_session(StepId::Occlusion);
         let s_export = make_session(StepId::Finish);
 
@@ -4174,6 +4320,22 @@ mod tests {
             overridden: true,
             section: false,
             busy: None,
+            error: None,
+        };
+        let anatomy_card = AnatomyCard {
+            tooth,
+            pontic: false,
+            has_margin: true,
+            has_axis: true,
+            inner_failed: false,
+            values: [100.0, 100.0, 100.0, 100.0, 0.0, 0.0],
+            offset: [0.1, -0.2, 0.0],
+            adjusted: true,
+            report: Some((0.82, 12.4)),
+            busy: None,
+            library: crate::anatomy_step::PARAMETRIC_LIBRARY_LABEL.to_owned(),
+            library_error: None,
+            library_note: None,
             error: None,
         };
         let contacts_card = ContactsCard {
@@ -4296,6 +4458,20 @@ mod tests {
                     });
                     assert_no_clip(&format!("{lang:?} guided={guided} InnerSurface"), &texts);
 
+                    // Anatomy.
+                    let texts = render_texts(&WorkflowView {
+                        anatomy: Some(anatomy_card.clone()),
+                        can_auto_design: true,
+                        ..make_view(&s_anatomy, &case, guided, tooth)
+                    });
+                    assert_no_clip(&format!("{lang:?} guided={guided} Anatomy"), &texts);
+                    assert!(
+                        texts
+                            .iter()
+                            .any(|(t, _, _)| t == &tr!("anatomy-min-thickness")),
+                        "{lang:?} guided={guided}: expected min thickness in Anatomy step"
+                    );
+
                     // Contacts (Occlusion).
                     let texts = render_texts(&WorkflowView {
                         contacts: Some(contacts_card.clone()),
@@ -4321,8 +4497,10 @@ mod tests {
                     }
 
                     // Export (Finish).
+                    let mut localized_export = export_card.clone();
+                    localized_export.warnings = vec![tr_logical!("export-open-case-left-out")];
                     let texts = render_texts(&WorkflowView {
-                        export: Some(export_card.clone()),
+                        export: Some(localized_export),
                         ..make_view(&s_export, &case, guided, tooth)
                     });
                     assert_no_clip(&format!("{lang:?} guided={guided} Export"), &texts);
@@ -4345,7 +4523,10 @@ mod tests {
     #[test]
     fn every_technical_term_has_a_plain_sentence_tooltip_in_english_and_spanish() {
         for term in TechnicalTerm::ALL {
-            for lang in crate::i18n::Language::ALL {
+            for lang in [
+                crate::i18n::Language::English,
+                crate::i18n::Language::Spanish,
+            ] {
                 let text = crate::i18n::translate(lang, term.tooltip_id(), None);
                 assert!(
                     !text.trim().is_empty() && text != term.tooltip_id(),
@@ -4356,6 +4537,20 @@ mod tests {
                     "{lang:?}: tooltip for {term:?} should be a sentence: `{text}`"
                 );
             }
+            let ar = crate::i18n::translate_logical(
+                crate::i18n::Language::Arabic,
+                term.tooltip_id(),
+                None,
+            );
+            assert!(
+                !ar.trim().is_empty() && ar != term.tooltip_id() && crate::bidi::has_rtl(&ar),
+                "Arabic: missing tooltip for {term:?}: `{ar}`"
+            );
+            let suffix = format!("({})", term.english_name());
+            assert!(
+                ar.ends_with(&suffix),
+                "Arabic tooltip for {term:?} must end with `{suffix}`: `{ar}`"
+            );
         }
     }
 }

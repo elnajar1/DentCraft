@@ -29,6 +29,7 @@ use eframe::egui::{
 use glam::DVec3;
 
 use crate::contacts_step::{MAP_MAX_MM, MAP_MIN_MM, antagonist_near, distance_color, neighbours};
+use crate::i18n::{tr, tr_logical};
 use crate::objects::SceneObject;
 use crate::theme::{RADIUS_LG, SIZE_BODY, SIZE_SMALL};
 use crate::toolbar;
@@ -54,22 +55,20 @@ pub enum ColorMapKind {
 impl ColorMapKind {
     pub const ALL: [Self; 3] = [Self::Thickness, Self::Contacts, Self::Occlusion];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Thickness => "Wall thickness",
-            Self::Contacts => "Proximal contacts",
-            Self::Occlusion => "Occlusal clearance",
-        }
+    pub fn label(self) -> String {
+        crate::i18n::message(match self {
+            Self::Thickness => "map-thickness",
+            Self::Contacts => "map-contacts",
+            Self::Occlusion => "map-occlusion",
+        })
     }
 
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::Thickness => {
-                "Outer to inner crown wall thickness (below required minimum in red)"
-            }
-            Self::Contacts => "Signed distance from the crown to mesial and distal neighbours",
-            Self::Occlusion => "Signed occlusal clearance from the crown to the antagonist",
-        }
+    pub fn description_logical(self) -> String {
+        crate::i18n::message_logical(match self {
+            Self::Thickness => "map-thickness-tip",
+            Self::Contacts => "map-contacts-tip",
+            Self::Occlusion => "map-occlusion-tip",
+        })
     }
 
     pub fn icon(self) -> Icon {
@@ -323,33 +322,66 @@ impl HoverReadout {
 
     /// Short text for the floating pill next to the pointer.
     pub fn pill_text(&self, multi_tooth: bool) -> String {
-        let prefix = if multi_tooth {
-            format!("{} \u{b7} ", self.tooth)
-        } else {
-            String::new()
-        };
+        let tooth = self.tooth.to_string();
         match (self.kind, self.value_mm) {
             (ColorMapKind::Thickness, Some(v)) => {
+                let value = widgets::fmt_mm(v, 2);
                 let req = sanitized_min_wall(self.required_mm);
                 if self.below_min() {
-                    format!(
-                        "{prefix}Thickness {} mm (< {} mm min)",
-                        widgets::fmt_mm(v, 2),
-                        widgets::fmt_mm(req, 2)
-                    )
+                    let min = widgets::fmt_mm(req, 2);
+                    if multi_tooth {
+                        tr!(
+                            "map-readout-thickness-below-tooth",
+                            tooth = tooth,
+                            value = value,
+                            min = min
+                        )
+                    } else {
+                        tr!("map-readout-thickness-below", value = value, min = min)
+                    }
+                } else if multi_tooth {
+                    tr!("map-readout-thickness-tooth", tooth = tooth, value = value)
                 } else {
-                    format!("{prefix}Thickness {} mm", widgets::fmt_mm(v, 2))
+                    tr!("map-readout-thickness", value = value)
                 }
             }
-            (ColorMapKind::Thickness, None) => format!("{prefix}Thickness \u{2014}"),
+            (ColorMapKind::Thickness, None) => {
+                if multi_tooth {
+                    tr!("map-readout-thickness-none-tooth", tooth = tooth)
+                } else {
+                    tr!("map-readout-thickness-none")
+                }
+            }
             (ColorMapKind::Contacts, Some(v)) => {
-                format!("{prefix}Contact {} mm", widgets::fmt_signed(v, 2))
+                let value = widgets::fmt_signed(v, 2);
+                if multi_tooth {
+                    tr!("map-readout-contact-tooth", tooth = tooth, value = value)
+                } else {
+                    tr!("map-readout-contact", value = value)
+                }
             }
-            (ColorMapKind::Contacts, None) => format!("{prefix}No neighbour"),
+            (ColorMapKind::Contacts, None) => {
+                if multi_tooth {
+                    tr!("map-readout-no-neighbour-tooth", tooth = tooth)
+                } else {
+                    tr!("map-readout-no-neighbour")
+                }
+            }
             (ColorMapKind::Occlusion, Some(v)) => {
-                format!("{prefix}Occlusion {} mm", widgets::fmt_signed(v, 2))
+                let value = widgets::fmt_signed(v, 2);
+                if multi_tooth {
+                    tr!("map-readout-occlusion-tooth", tooth = tooth, value = value)
+                } else {
+                    tr!("map-readout-occlusion", value = value)
+                }
             }
-            (ColorMapKind::Occlusion, None) => format!("{prefix}No antagonist"),
+            (ColorMapKind::Occlusion, None) => {
+                if multi_tooth {
+                    tr!("map-readout-no-antagonist-tooth", tooth = tooth)
+                } else {
+                    tr!("map-readout-no-antagonist")
+                }
+            }
         }
     }
 
@@ -596,13 +628,13 @@ impl ColorMaps {
     }
 
     /// Short note shown under the legend when computing or when no reference surface exists.
-    pub fn status_note(&self) -> Option<&'static str> {
+    pub fn status_note(&self) -> Option<String> {
         let kind = self.active?;
         if self.busy() {
-            return Some("Computing colour map\u{2026}");
+            return Some(tr!("map-status-computing"));
         }
         if self.wanted.is_empty() {
-            return Some("No crown built yet");
+            return Some(tr!("map-status-no-crown"));
         }
         let any_available = self.wanted.iter().any(|(&tooth, key)| {
             self.cached
@@ -612,11 +644,11 @@ impl ColorMaps {
         if any_available {
             return None;
         }
-        Some(match kind {
-            ColorMapKind::Thickness => "Inner surface unavailable",
-            ColorMapKind::Contacts => "No neighbour surface near crown",
-            ColorMapKind::Occlusion => "No opposing-jaw scan",
-        })
+        Some(tr!(match kind {
+            ColorMapKind::Thickness => "map-status-no-inner",
+            ColorMapKind::Contacts => "map-status-no-neighbour",
+            ColorMapKind::Occlusion => "map-status-no-antagonist",
+        }))
     }
 
     fn scan_mesh(&mut self, id: MeshId, objects: &[SceneObject]) -> Option<Arc<TriMesh>> {
@@ -875,27 +907,29 @@ pub fn show_legend(
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::icon_button(ui, Icon::Close, 18.0)
-                    .on_hover_text("Hide colour map")
+                    .on_hover_text(tr!("map-hide"))
                     .clicked()
                 {
                     close = true;
                 }
                 if kind == ColorMapKind::Thickness {
                     let label = if has_occlusal_band {
-                        format!(
-                            "Min {}\u{2013}{} mm",
-                            widgets::fmt_mm(wall.min(occlusal), 1),
-                            widgets::fmt_mm(wall.max(occlusal), 1)
+                        tr!(
+                            "map-min-range",
+                            min = widgets::fmt_mm(wall.min(occlusal), 1),
+                            max = widgets::fmt_mm(wall.max(occlusal), 1)
                         )
                     } else {
-                        format!("Min {} mm", widgets::fmt_mm(wall, 2))
+                        tr!("map-min-single", val = widgets::fmt_mm(wall, 2))
                     };
-                    ui.label(RichText::new(label).size(SIZE_SMALL - 0.5).color(p.danger))
-                        .on_hover_text(format!(
-                            "Red marks areas below required thickness (0.08 mm cervical ramp, {} mm wall, {} mm occlusal)",
-                            widgets::fmt_mm(wall, 2),
-                            widgets::fmt_mm(occlusal, 2)
-                        ));
+                    let tip = tr_logical!(
+                        "map-min-tip",
+                        wall = widgets::fmt_mm(wall, 2),
+                        occlusal = widgets::fmt_mm(occlusal, 2)
+                    );
+                    let resp =
+                        ui.label(RichText::new(label).size(SIZE_SMALL - 0.5).color(p.danger));
+                    let _ = widgets::hover_tooltip(resp, &tip);
                 }
             });
         });

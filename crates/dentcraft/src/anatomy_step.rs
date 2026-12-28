@@ -829,9 +829,9 @@ impl AnatomyStep {
         let current = self.wanted.as_ref().is_some_and(|k| k.tooth == tooth);
         let shown = self.shown.as_ref().is_some_and(|k| k.tooth == tooth);
         let busy = if inner_busy {
-            Some("Computing inner surface…")
+            Some(crate::i18n::tr!("inner-busy"))
         } else if current && self.busy() {
-            Some("Building crown…")
+            Some(crate::i18n::tr!("anatomy-busy"))
         } else {
             None
         };

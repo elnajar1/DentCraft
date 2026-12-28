@@ -23,6 +23,17 @@ pub fn label(step: StepId) -> Option<&'static str> {
     }
 }
 
+/// Logical (un-reordered) localized description of `step`'s copyable settings.
+pub fn label_logical(step: StepId) -> String {
+    crate::i18n::message_logical(match step {
+        StepId::InnerSurface => "step-params-inner",
+        StepId::Anatomy => "step-params-anatomy",
+        StepId::PonticBase => "step-params-pontic",
+        StepId::Occlusion => "step-params-contacts",
+        _ => "step-params-default",
+    })
+}
+
 /// Restrict the operation to other restorations of the current step, never arbitrary teeth.
 pub fn targets(
     case: &Case,

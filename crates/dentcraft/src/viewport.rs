@@ -440,7 +440,7 @@ impl Viewport {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "3D view unavailable: no compatible GPU was found",
+                crate::i18n::tr!("viewport-no-gpu"),
                 egui::FontId::proportional(14.0),
                 p.text_dim,
             );
