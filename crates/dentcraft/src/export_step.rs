@@ -1385,6 +1385,7 @@ mod tests {
         let crown = Arc::new(Crown {
             mesh: dentcraft_mesh::TriMesh::default(),
             margin_vertices: vec![],
+            radial_pole: glam::DVec3::ZERO,
             report: dentcraft_design::CrownReport {
                 min_thickness: 0.6,
                 thickened_area: 0.0,
@@ -1443,6 +1444,7 @@ mod tests {
         Crown {
             mesh,
             margin_vertices: vec![],
+            radial_pole: DVec3::ZERO,
             report: dentcraft_design::CrownReport {
                 min_thickness: 0.8,
                 thickened_area: 0.0,
@@ -1455,6 +1457,8 @@ mod tests {
         Crown {
             mesh,
             margin_vertices: Vec::new(),
+            // A pontic is not a `build_crown` cap: nothing was certified.
+            radial_pole: DVec3::NAN,
             report: dentcraft_design::CrownReport {
                 min_thickness: 0.0,
                 thickened_area: 0.0,

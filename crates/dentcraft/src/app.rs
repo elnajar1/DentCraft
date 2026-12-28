@@ -4225,11 +4225,13 @@ mod tests {
         let crown_14 = Arc::new(Crown {
             mesh: box_mesh(DVec3::new(-9.0, -3.0, -3.0), DVec3::new(-3.0, 3.0, 3.0)),
             margin_vertices: Vec::new(),
+            radial_pole: DVec3::ZERO,
             report,
         });
         let pontic_15 = Arc::new(Crown {
             mesh: box_mesh(DVec3::new(-4.0, -3.0, -3.0), DVec3::new(4.0, 3.0, 3.0)),
             margin_vertices: Vec::new(),
+            radial_pole: DVec3::ZERO,
             report: CrownReport {
                 min_thickness: 0.0,
                 thickened_area: 0.0,
@@ -4239,6 +4241,7 @@ mod tests {
         let crown_16 = Arc::new(Crown {
             mesh: box_mesh(DVec3::new(3.0, -3.0, -3.0), DVec3::new(9.0, 3.0, 3.0)),
             margin_vertices: Vec::new(),
+            radial_pole: DVec3::ZERO,
             report,
         });
 
