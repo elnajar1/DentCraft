@@ -7,8 +7,8 @@ use dentcraft_mesh::{Bvh, TriMesh};
 use glam::{DQuat, DVec3};
 
 use super::{
-    Crown, CrownParams, CrownPlacement, Polar, centroid, check_crossings, check_faces, frame,
-    star_origin, thicken, validate_surface,
+    BuildBudget, Crown, CrownParams, CrownPlacement, Polar, centroid, check_crossings, check_faces,
+    frame, star_origin, thicken_with_budget, validate_surface,
 };
 use crate::{DesignError, InnerSurface, geometry::unit_axis};
 
@@ -609,7 +609,7 @@ pub fn enforce_minimum_thickness(
         .map(|&v| inner.mesh.positions[v as usize])
         .collect();
     let before = outer.clone();
-    let mut report = thicken(
+    let mut report = thicken_with_budget(
         &mut outer,
         &locked,
         inner,
@@ -617,6 +617,7 @@ pub fn enforce_minimum_thickness(
         &margin,
         (polar, &reference),
         params,
+        &BuildBudget::default_now(),
     )?;
     check_faces(&outer, &reference, polar)?;
     check_crossings(&outer, &inner.mesh, &bvh, &outer_edges, &inner_edges)?;
@@ -645,6 +646,7 @@ pub fn enforce_minimum_thickness(
     Ok(Crown {
         mesh,
         margin_vertices: crown.margin_vertices.clone(),
+        radial_pole: polar.origin,
         report,
     })
 }
@@ -1090,6 +1092,7 @@ mod tests {
         let empty = Crown {
             mesh: TriMesh::default(),
             margin_vertices: vec![],
+            radial_pole: DVec3::ZERO,
             report: crown.report,
         };
         assert!(enforce_minimum_thickness(&empty, &inner, &params).is_err());
