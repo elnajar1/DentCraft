@@ -326,7 +326,10 @@ pub fn tooth_chart(ui: &mut Ui, case: &Case) -> Option<ChartEdit> {
             ink,
         );
         if !selected {
-            let label = kind.map_or_else(|| tr!("restoration-none"), i18n::restoration);
+            let label = kind.map_or_else(
+                || i18n::message_logical("restoration-none"),
+                i18n::restoration_logical,
+            );
             response.on_hover_text(tr!(
                 "chart-tooth-hover",
                 tooth = tooth.to_string(),

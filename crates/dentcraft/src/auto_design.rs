@@ -38,9 +38,9 @@ impl Stage {
         }
     }
 
-    /// Live status line in the current interface language.
+    /// Live status line in logical order (interpolated into `auto-design-running-*`).
     pub fn label(self) -> String {
-        crate::i18n::message(self.message_id())
+        crate::i18n::message_logical(self.message_id())
     }
 }
 

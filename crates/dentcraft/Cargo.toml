@@ -29,6 +29,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.17"
 # Language tags for the Fluent bundles (MIT OR Apache-2.0).
 unic-langid = "0.9.6"
+# Unicode Bidirectional Algorithm (UAX #9) for Arabic text ordering (MIT OR Apache-2.0).
+unicode-bidi = "0.3.18"
 
 [lints]
 workspace = true

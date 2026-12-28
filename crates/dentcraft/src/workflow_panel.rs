@@ -63,6 +63,11 @@ impl GuidedStage {
     pub fn title(self) -> String {
         crate::i18n::message(self.title_id())
     }
+
+    /// Logical (un-reordered) stage title, for interpolation into another translated message.
+    fn raw_title(self) -> String {
+        crate::i18n::message_logical(self.title_id())
+    }
 }
 
 /// Maps every workflow step to one of the four Guided mode stages.
@@ -942,7 +947,7 @@ fn guided_stage_header(ui: &mut Ui, stage: Option<GuidedStage>, p: &Palette) {
             "guided-stage-progress",
             current = s.index() + 1,
             total = total,
-            stage = s.title()
+            stage = s.raw_title()
         ),
         None => tr!("guided-stages-complete", total = total),
     };

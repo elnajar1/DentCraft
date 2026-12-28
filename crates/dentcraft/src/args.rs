@@ -163,6 +163,7 @@ pub enum ThemeArg {
 pub enum LangArg {
     En,
     Es,
+    Ar,
 }
 
 impl From<LangArg> for Language {
@@ -170,6 +171,7 @@ impl From<LangArg> for Language {
         match arg {
             LangArg::En => Language::English,
             LangArg::Es => Language::Spanish,
+            LangArg::Ar => Language::Arabic,
         }
     }
 }
@@ -332,6 +334,8 @@ mod tests {
         assert_eq!(none.lang, None);
         let es = Args::try_parse_from(["dentcraft", "--lang", "es"]).unwrap();
         assert_eq!(es.lang.map(Language::from), Some(Language::Spanish));
+        let ar = Args::try_parse_from(["dentcraft", "--lang", "ar"]).unwrap();
+        assert_eq!(ar.lang.map(Language::from), Some(Language::Arabic));
         assert!(Args::try_parse_from(["dentcraft", "--lang", "fr"]).is_err());
     }
 
