@@ -7,6 +7,7 @@ mod auto_design;
 mod axis_step;
 mod brand;
 mod browser;
+mod case_setup;
 mod chart;
 mod color_maps;
 mod connectors_step;

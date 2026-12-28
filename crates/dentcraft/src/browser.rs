@@ -1,9 +1,11 @@
 //! Browser panels: collapsible sections with a title row, as in the side panels of a CAD app.
 
 use eframe::egui::{
-    self, Align, CursorIcon, FontId, Layout, Margin, Rect, Sense, TextStyle, Ui, UiBuilder, vec2,
+    self, Align, Align2, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect, Sense, TextStyle,
+    Ui, UiBuilder, vec2,
 };
 
+use crate::theme::{RADIUS_SM, SIZE_SMALL};
 use crate::widgets::{self, Icon, paint_icon};
 
 /// Storage key of the collapsed sections.
@@ -109,12 +111,18 @@ impl Sections {
     }
 }
 
-/// Title row of a section, spanning the full width of `ui`: a chevron and the title on the
-/// header fill, `extra` laid out right to left at its end, then a hairline. A click on the
-/// row outside `extra`'s widgets opens or closes the section.
+/// Title row of a numbered section, spanning the full width of `ui`: a chevron, a step badge,
+/// and the title on the header fill, `extra` laid out right to left at its end, then a hairline.
+/// A click on the row outside `extra`'s widgets opens or closes the section.
 ///
 /// Expects `ui` to have no vertical item spacing, so rows and hairlines butt together.
-pub fn header(ui: &mut Ui, section: Section, open: &mut bool, extra: impl FnOnce(&mut Ui)) {
+pub fn header(
+    ui: &mut Ui,
+    step: u8,
+    section: Section,
+    open: &mut bool,
+    extra: impl FnOnce(&mut Ui),
+) {
     let p = widgets::palette(ui);
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, HEADER_HEIGHT), Sense::click());
@@ -130,12 +138,22 @@ pub fn header(ui: &mut Ui, section: Section, open: &mut bool, extra: impl FnOnce
         } else {
             Icon::ChevronRight
         };
-        let icon = Rect::from_center_size(rect.left_center() + vec2(14.0, 0.0), vec2(10.0, 10.0));
+        let icon = Rect::from_center_size(rect.left_center() + vec2(12.0, 0.0), vec2(10.0, 10.0));
         paint_icon(ui.painter(), chevron, icon, p.text_dim);
+        let badge = Rect::from_center_size(rect.left_center() + vec2(30.0, 0.0), vec2(16.0, 16.0));
+        ui.painter()
+            .rect_filled(badge, CornerRadius::same(RADIUS_SM), p.accent_soft);
+        ui.painter().text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            step.to_string(),
+            FontId::proportional(SIZE_SMALL),
+            p.selected_ink,
+        );
         let font: FontId = TextStyle::Body.resolve(ui.style());
         ui.painter().text(
-            rect.left_center() + vec2(26.0, 0.0),
-            egui::Align2::LEFT_CENTER,
+            rect.left_center() + vec2(44.0, 0.0),
+            Align2::LEFT_CENTER,
             section.title(),
             font,
             p.text,

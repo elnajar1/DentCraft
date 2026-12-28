@@ -20,6 +20,7 @@ use crate::anatomy_step::{self, ANATOMY, AnatomyStep, LibrarySource};
 use crate::axis_step::{self, AXIS, AxisStep};
 use crate::brand::{self, BrandAsset};
 use crate::browser::{self, SECTIONS_KEY, Section, Sections};
+use crate::case_setup;
 use crate::chart::{self, ChartEdit};
 use crate::color_maps::{self, ColorMaps, HoverReadout, ToothInput};
 use crate::connectors_step::ConnectorsStep;
@@ -47,7 +48,7 @@ use crate::toolbar::{self, Command, ToolbarView, WorkspaceMenu};
 use crate::tools::{self, MEASURE, Measure, Tools};
 use crate::tooth_view::{self, FrameTrigger};
 use crate::viewport::Viewport;
-use crate::widgets::{Icon, icon_button, paint_icon, small_button};
+use crate::widgets::{Icon, icon_button, paint_icon, small_button, small_icon_button};
 use crate::workflow_panel::{self, StepAction, ToothResults, WorkflowView};
 
 const THEME_KEY: &str = "theme";
@@ -2437,8 +2438,8 @@ impl DentCraftApp {
         }
     }
 
-    /// The case setup screen, centred over the window: the case name and tooth chart at the
-    /// left, material and scans at the right, and "Start design" to go to the design.
+    /// The case setup screen, centred over the window: case name, three numbered sections
+    /// (1 Teeth, 2 Scans, 3 Material), and "Start design" with a secondary "Close".
     fn case_setup_modal(&mut self, ctx: &egui::Context) {
         if !self.case_setup || self.recovery_prompt.is_some() {
             return;
@@ -2446,8 +2447,12 @@ impl DentCraftApp {
         let p = self.palette();
         let screen = ctx.content_rect();
         let width = (screen.width() - 80.0).clamp(480.0, 920.0);
-        let height = (screen.height() - 220.0).clamp(240.0, 720.0);
+        let height = (screen.height() - 250.0).clamp(200.0, 720.0);
+        let scan_states = case_setup::scan_states(&self.objects);
+        let blocker = case_setup::setup_blocker(&self.case, &scan_states);
+        let can_start = blocker.is_none();
         let mut close = false;
+        let mut start_design = false;
         let modal_id = egui::Id::unique("case_setup");
         let modal = egui::Modal::new(modal_id)
             .area(egui::Modal::default_area(modal_id).fade_in(false))
@@ -2470,7 +2475,21 @@ impl DentCraftApp {
                         .size(SIZE_SMALL)
                         .color(p.text_dim),
                 );
-                ui.add_space(10.0);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr!("section-case"))
+                            .size(SIZE_SMALL)
+                            .color(p.text_dim),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.case.name)
+                            .hint_text(tr!("case-name-hint"))
+                            .desired_width(280.0)
+                            .margin(Margin::symmetric(8, 4)),
+                    );
+                });
+                ui.add_space(8.0);
                 let column = (width - 16.0) * 0.5;
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
@@ -2524,31 +2543,75 @@ impl DentCraftApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let start = !self.case.units.is_empty();
-                        let label = tr!(if start {
-                            "case-setup-start"
+                        let start_button = egui::Button::new(
+                            RichText::new(tr!("case-setup-start")).color(if can_start {
+                                p.on_primary
+                            } else {
+                                p.text_dim
+                            }),
+                        )
+                        .min_size(vec2(116.0, 30.0));
+                        let start_button = if can_start {
+                            start_button.fill(p.primary)
                         } else {
-                            "case-setup-close"
-                        });
-                        let button = egui::Button::new(RichText::new(label).color(if start {
-                            egui::Color32::WHITE
+                            start_button
+                        };
+                        let start_resp = ui.add_enabled(can_start, start_button);
+                        let start_resp = if let Some(why) = blocker {
+                            start_resp.on_disabled_hover_text(why.message())
                         } else {
-                            p.text
-                        }))
-                        .min_size(vec2(120.0, 30.0));
-                        let button = if start { button.fill(p.accent) } else { button };
-                        let tip = tr!(if start {
-                            "case-setup-start-tip"
-                        } else {
-                            "case-setup-close-tip"
-                        });
-                        if ui.add(button).on_hover_text(tip).clicked() {
+                            start_resp.on_hover_text(tr!("case-setup-start-tip"))
+                        };
+                        if start_resp.clicked() {
+                            start_design = true;
+                        }
+
+                        let close_button =
+                            egui::Button::new(RichText::new(tr!("case-setup-close")).color(p.text))
+                                .min_size(vec2(84.0, 30.0));
+                        if ui
+                            .add(close_button)
+                            .on_hover_text(tr!("case-setup-close-tip"))
+                            .clicked()
+                        {
                             close = true;
+                        }
+
+                        if let Some(why) = blocker {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(why.message())
+                                    .size(SIZE_SMALL)
+                                    .color(p.text_dim),
+                            );
                         }
                     });
                 });
+                if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+                    let drop_rect = ui.max_rect().expand(12.0);
+                    let painter = ui.painter();
+                    painter.rect(
+                        drop_rect,
+                        CornerRadius::same(RADIUS_LG),
+                        p.accent.gamma_multiply(0.08),
+                        Stroke::new(2.0, p.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        drop_rect.center_top() + vec2(0.0, 20.0),
+                        Align2::CENTER_CENTER,
+                        tr!("scans-drop-release"),
+                        egui::FontId::proportional(14.0),
+                        p.text,
+                    );
+                }
             });
-        if close || modal.should_close() {
+        if start_design {
+            self.case_setup = false;
+            self.workflow_error = None;
+            case_setup::advance_to_first_unfinished(&mut self.session);
+            self.enter_step(self.tooth);
+        } else if close || modal.should_close() {
             self.case_setup = false;
         }
     }
@@ -2692,33 +2755,17 @@ impl DentCraftApp {
         }
     }
 
-    /// The left column of the case setup screen: the case name and the tooth chart.
+    /// The left column of the case setup screen: section 1, Teeth.
     fn case_panel(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
         let small = |text: String| RichText::new(text).size(SIZE_SMALL).color(p.text_dim);
         ui.spacing_mut().item_spacing.y = 0.0;
 
-        browser::header(
-            ui,
-            Section::Case,
-            self.sections.open_mut(Section::Case),
-            |_| {},
-        );
-        if self.sections.is_open(Section::Case) {
-            browser::body(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.case.name)
-                        .hint_text(tr!("case-name-hint"))
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(10, 6)),
-                );
-            });
-        }
-
         let n = self.case.units.len();
         let header_top = ui.cursor().top();
         browser::header(
             ui,
+            1,
             Section::Teeth,
             self.sections.open_mut(Section::Teeth),
             |ui| {
@@ -2761,13 +2808,50 @@ impl DentCraftApp {
         }
     }
 
-    /// The right column of the case setup screen: material and scans with their roles.
+    /// The right column of the case setup screen: section 2 Scans, then section 3 Material.
     fn setup_material_scans(&mut self, ui: &mut egui::Ui) {
         let p = self.palette();
         let small = |text: String| RichText::new(text).size(SIZE_SMALL).color(p.text_dim);
         ui.spacing_mut().item_spacing.y = 0.0;
+
+        let count = self.objects.len();
         browser::header(
             ui,
+            2,
+            Section::Scans,
+            self.sections.open_mut(Section::Scans),
+            |ui| {
+                if count > 0 {
+                    ui.label(small(count.to_string()));
+                }
+            },
+        );
+        if self.sections.is_open(Section::Scans) {
+            let mut import = false;
+            browser::body(ui, |ui| {
+                let needs_scan = !case_setup::has_needed_jaw_scan(&self.case, &self.objects);
+                ui.horizontal_wrapped(|ui| {
+                    if small_icon_button(ui, Icon::Plus, &tr!("scans-add"), true, needs_scan)
+                        .on_hover_text(tr!("scans-import-tip"))
+                        .clicked()
+                    {
+                        import = true;
+                    }
+                    ui.label(small(tr!("scans-drop-hint")));
+                });
+                if !self.objects.is_empty() {
+                    ui.add_space(6.0);
+                    self.scan_list(ui, &p);
+                }
+            });
+            if import {
+                self.pick_files();
+            }
+        }
+
+        browser::header(
+            ui,
+            3,
             Section::Material,
             self.sections.open_mut(Section::Material),
             |_| {},
@@ -2775,37 +2859,10 @@ impl DentCraftApp {
         if self.sections.is_open(Section::Material) {
             browser::body(ui, |ui| self.material_picker(ui, &p));
         }
-
-        let count = self.objects.len();
-        let mut import = false;
-        browser::header(
-            ui,
-            Section::Scans,
-            self.sections.open_mut(Section::Scans),
-            |ui| {
-                import = icon_button(ui, Icon::Plus, 20.0)
-                    .on_hover_text(tr!("scans-import-tip"))
-                    .clicked();
-                if count > 0 {
-                    ui.label(small(count.to_string()));
-                }
-            },
-        );
-        if import {
-            self.pick_files();
-        }
-        if self.sections.is_open(Section::Scans) {
-            browser::body(ui, |ui| self.scan_list(ui, &p));
-        }
     }
 
     fn scan_list(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        if self.objects.is_empty() && !self.case_setup && !self.about_open {
-            ui.label(
-                RichText::new(tr!("scans-empty"))
-                    .size(SIZE_SMALL)
-                    .color(p.text_dim),
-            );
+        if self.objects.is_empty() {
             return;
         }
 
@@ -2983,31 +3040,40 @@ impl DentCraftApp {
             ),
         ];
         ui.add_space(4.0);
-        let width = (ui.available_width() - 6.0) * 0.5;
-        for row in values.chunks(2) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for (label, value) in row {
-                    egui::Frame::new()
-                        .fill(p.panel_header)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(width - 20.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(
-                                    RichText::new(label.as_str())
-                                        .size(SIZE_SMALL - 1.0)
-                                        .color(p.text_dim),
-                                );
-                                ui.label(RichText::new(value).color(p.text).strong());
+        egui::CollapsingHeader::new(
+            RichText::new(tr!("material-more"))
+                .size(SIZE_SMALL)
+                .color(p.text_dim),
+        )
+        .id_salt("case_setup_material_more")
+        .default_open(false)
+        .show(ui, |ui| {
+            let width = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+            for row in values.chunks(2) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (label, value) in row {
+                        egui::Frame::new()
+                            .fill(p.panel_header)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width((width - 20.0).max(40.0));
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label(
+                                        RichText::new(label.as_str())
+                                            .size(SIZE_SMALL - 1.0)
+                                            .color(p.text_dim),
+                                    );
+                                    ui.label(RichText::new(value).color(p.text).strong());
+                                });
                             });
-                        });
-                }
-            });
-            ui.add_space(-2.0);
-        }
+                    }
+                });
+                ui.add_space(-2.0);
+            }
+        });
     }
 
     fn status_bar(&self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -3446,7 +3512,7 @@ impl DentCraftApp {
             painter.text(
                 rect.center_top() + vec2(0.0, 48.0),
                 Align2::CENTER_CENTER,
-                "Release to import",
+                tr!("scans-drop-release"),
                 egui::FontId::proportional(16.0),
                 p.text,
             );
