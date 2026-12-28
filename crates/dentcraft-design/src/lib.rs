@@ -47,8 +47,9 @@ pub use crown::{
 pub use error::DesignError;
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
 pub use pontic::{
-    PONTIC_CLEARANCE_MAX_MM, PONTIC_CLEARANCE_MIN_MM, PonticBase, PonticBaseParams,
-    PonticBaseReport, PonticBaseType, SANITARY_GAP_MM, pontic_base, pontic_base_profile_relief,
+    GINGIVA_LATERAL_PAD_MM, PONTIC_CLEARANCE_MAX_MM, PONTIC_CLEARANCE_MIN_MM, PonticBase,
+    PonticBaseParams, PonticBaseReport, PonticBaseType, PonticGap, SANITARY_GAP_MM,
+    crop_gingiva_patch, place_pontic_template, pontic_base, pontic_base_profile_relief,
 };
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
 pub use thickness::{
