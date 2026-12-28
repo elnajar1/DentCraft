@@ -64,8 +64,14 @@ struct Element {
     props: Vec<Property>,
 }
 
-/// Parses a PLY file into a triangle mesh; polygons are fan-triangulated.
+/// Parses a PLY file into a triangle mesh; polygons are fan-triangulated and triangles that
+/// repeat a vertex index are dropped.
 pub fn read_ply(bytes: &[u8]) -> Result<TriMesh, String> {
+    parse(bytes).map(|mesh| crate::drop_collapsed(mesh).mesh)
+}
+
+/// Parses the file, keeping triangles that repeat a vertex index.
+pub(crate) fn parse(bytes: &[u8]) -> Result<TriMesh, String> {
     let marker = b"\nend_header";
     let end = bytes
         .windows(marker.len())
