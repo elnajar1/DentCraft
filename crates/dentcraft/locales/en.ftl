@@ -165,3 +165,175 @@ error-no-jaw-orient = There is no jaw scan to orient. Import an upper or lower j
 error-no-preparation = The preparation could not be found inside the margin. Check that the margin encloses the prepared tooth, or redraw it.
 error-no-jaw-tooth = No jaw scan covers this tooth. Import the matching jaw scan, or set its role in Case setup.
 error-scan-unusable = This scan could not be used ({ $reason }). Re-import it or try another scan.
+
+## Guided & Expert mode
+
+mode-guided = Guided
+mode-expert = Expert
+mode-switch-tip = Switch between Guided and Expert mode. Guided shows four stages with one main action at a time; Expert shows every step, all parameters, and object selection in the viewport.
+
+## Workflow panel
+
+guided-stage-scans = Scans
+guided-stage-margin = Margin
+guided-stage-auto = Automatic design
+guided-stage-check = Check and export
+guided-stage-progress = Stage { $current } of { $total } · { $stage }
+guided-stages-complete = All { $total } stages complete
+workflow-step-progress = Step { $current } of { $total }
+workflow-steps-complete = { $total } of { $total } steps complete
+workflow-more = More
+workflow-optional = Optional
+workflow-teeth = Teeth
+workflow-back = Back
+workflow-skip = Skip
+workflow-start = Start
+workflow-next = Next
+workflow-finish = Finish
+workflow-all-done = Every step is done
+workflow-complete-title = Design complete
+workflow-complete-body = All { $total } steps are done or skipped. Switch to Expert mode to revisit a step.
+workflow-complete-body-guided = All { $total } stages are complete. Switch to Expert mode to revisit any step.
+workflow-scans-ready = Jaw scan loaded. Check each scan's role in Case setup (toolbar).
+workflow-needs-jaw-scan = Import an upper or lower jaw scan to continue.
+workflow-needs-restoration = Add a restoration in the tooth chart to continue.
+workflow-add-restoration = Add a restoration in Case setup from the toolbar.
+
+## Automatic design
+
+auto-design-start-guided = Design automatically
+auto-design-start-expert = Design with defaults
+auto-design-tip = Run insertion axis, inner surface, anatomy and contacts using the active material's defaults
+auto-design-running-guided = Designing automatically: { $stage }
+auto-design-running-expert = Design with defaults: { $stage }
+auto-design-cancel = Cancel
+auto-design-cancel-tip = Stop automatic design and keep work completed so far
+auto-stage-axis = Finding insertion axis…
+auto-stage-inner = Building inner surface…
+auto-stage-anatomy = Placing crown anatomy…
+auto-stage-contacts = Adapting contacts & occlusion…
+
+## Workflow step titles & summaries
+
+step-title-scans = Scans
+step-title-orient = Orientation
+step-title-margin = Margin line
+step-title-axis = Insertion axis
+step-title-inner = Inner surface
+step-title-anatomy = Anatomy
+step-title-pontic = Pontic base
+step-title-occlusion = Occlusion & contacts
+step-title-connectors = Connectors
+step-title-finish = Finish & export
+
+step-summary-scans = Load the jaw, antagonist and bite scans and give each its role.
+step-summary-orient = Set the occlusal plane and midline so every view lines up.
+step-summary-margin = Trace the preparation margin on each die.
+step-summary-axis = Pick the path of insertion and check for undercuts.
+step-summary-inner = Build the fitting surface with the cement gap and margin seal.
+step-summary-anatomy = Place a tooth shape and fit it to the gap and neighbours.
+step-summary-pontic = Shape the pontic where it meets the gingiva.
+step-summary-occlusion = Adjust contacts against the antagonist and neighbours.
+step-summary-connectors = Size and place the connectors between bridge units.
+step-summary-finish = Merge, check the result is watertight and export it.
+
+## Step controls
+
+orient-auto = Auto orient
+orient-reset = Reset
+axis-tilt = Tilt from occlusal
+axis-undercut-area = Undercut area
+axis-min-draft = Min draft
+axis-clear-note = No undercuts inside the margin — ready to continue.
+axis-drag-hint = Drag the arrow tip to tilt the axis.
+axis-best = Best axis
+axis-from-view = From view
+axis-margin-step = Margin step
+inner-cement-gap = Cement gap
+inner-seal-gap = Seal gap
+inner-seal-width = Seal width
+inner-transition-width = Transition width
+inner-reset = Reset to material
+inner-section = Section
+inner-axis-step = Insertion axis step
+anatomy-width = Width (MD)
+anatomy-depth = Depth (BL)
+anatomy-height = Height
+anatomy-cusp-height = Cusp height
+anatomy-wear = Wear
+anatomy-rotation = Rotation
+anatomy-offset-mesial = Mesial offset
+anatomy-offset-facial = Facial offset
+anatomy-offset-occlusal = Occlusal offset
+anatomy-min-thickness = Min thickness
+anatomy-thickened = Thickened
+anatomy-reset = Reset
+anatomy-inner-step = Inner surface step
+pontic-base-type = Base type
+pontic-gingiva-clearance = Gingiva clearance
+pontic-target-gap = Target gap
+pontic-reset = Reset
+contact-proximal = Proximal contact
+contact-occlusal = Occlusal clearance
+contact-adapt = Adapt
+contact-adapt-tip = Adapt the crown to its neighbours and the antagonist
+contact-outdated = Outdated — press Adapt
+contact-mesial = Mesial contact
+contact-distal = Distal contact
+contact-min-occlusal = Min occlusal distance
+contact-moved-area = Moved area
+contact-no-neighbour = no neighbour
+contact-no-antagonist = no antagonist
+contact-no-antagonist-note = No opposing-jaw scan: occlusion is skipped
+contact-review = Review
+contact-map-ref = Map reference
+contact-ref-all = All surfaces
+contact-ref-antagonist = Antagonist
+contact-ref-mesial = Mesial
+contact-ref-distal = Distal
+contact-anatomy-step = Anatomy step
+export-stl = Export STL…
+export-open-folder = Open folder
+export-simplify = Simplify (max error 0.002 mm)
+export-no-restorations = The case has no restorations.
+export-status-written = Written
+export-status-failed = Failed
+export-status-ready = Ready
+export-status-missing-crown = Missing crown
+margin-hint = Click the top of the preparation
+margin-manual-hint = Click 4–8 points along the finish line around the tooth. The line follows the edge between them.
+margin-magnetic-hint = Click along the finish line: each segment snaps to the sharpest ridge. Hold Ctrl to suspend snapping.
+margin-drag-guide-hint = Drag a point along the surface. Click the scan to add a guide point, or click the line to add a handle.
+margin-drag-hint = Drag a point along the surface. Click the line to add a point; Delete removes one.
+margin-length = Length
+margin-waypoints =
+    { $count ->
+        [one] { $count } waypoint
+       *[other] { $count } waypoints
+    }
+margin-guides =
+    { $count ->
+        [one] { $count } guide point
+       *[other] { $count } guide points
+    }
+margin-magnetic-snap = Magnetic snap
+margin-shift-line = Shift line
+margin-magnetic-trace = Magnetic trace
+margin-trace-hand = Trace by hand
+margin-detect-again = Detect again
+margin-clear = Clear
+axis-needs-margin = Trace the margin first
+inner-needs-axis = Set the insertion axis first
+contact-no-crown = This tooth has no crown yet.
+
+## Technical term tooltips (one plain sentence each)
+
+term-margin-line-tip = The edge on the prepared tooth where the crown meets the tooth.
+term-insertion-axis-tip = The straight direction the crown slides onto the prepared tooth.
+term-undercut-tip = A recessed area of the preparation that would block the crown from seating along this axis.
+term-draft-tip = The outward taper angle of the preparation walls along the insertion axis.
+term-cement-gap-tip = The space left inside the crown for the dental cement.
+term-seal-tip = The narrow band right at the margin that fits tightly to seal out fluids.
+term-antagonist-tip = The opposing tooth that bites against this crown.
+term-proximal-contact-tip = How tightly the crown touches the neighbouring teeth on each side.
+term-occlusal-clearance-tip = The space between the biting surface of the crown and the opposing tooth.

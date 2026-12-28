@@ -71,12 +71,35 @@ type Bundle = FluentBundle<FluentResource>;
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 static BUNDLES: [OnceLock<Bundle>; 2] = [OnceLock::new(), OnceLock::new()];
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LANGUAGE: std::cell::Cell<Option<Language>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with a thread-local interface language override (safe under parallel tests).
+#[cfg(test)]
+pub fn with_language<R>(language: Language, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Language>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LANGUAGE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = TEST_LANGUAGE.with(|slot| slot.replace(Some(language)));
+    let _guard = Reset(prev);
+    f()
+}
+
 /// Sets the language the interface is drawn in from the next frame on.
 pub fn set_language(language: Language) {
     CURRENT.store(language as u8, Ordering::Relaxed);
 }
 
 pub fn language() -> Language {
+    #[cfg(test)]
+    if let Some(override_lang) = TEST_LANGUAGE.with(std::cell::Cell::get) {
+        return override_lang;
+    }
     match CURRENT.load(Ordering::Relaxed) {
         1 => Language::Spanish,
         _ => Language::English,
@@ -325,6 +348,10 @@ mod tests {
         // Variables some messages need; a missing one is a formatting error.
         let a = args(&[
             ("count", 3.into()),
+            ("current", 2.into()),
+            ("total", 4.into()),
+            ("stage", "Margin".into()),
+            ("reason", "empty mesh".into()),
             ("tooth", "16".into()),
             ("a", "14".into()),
             ("b", "15".into()),
@@ -448,5 +475,37 @@ mod tests {
         }
         assert_eq!(Language::from_key("xx"), None);
         assert_eq!(Language::default(), Language::English);
+    }
+
+    #[test]
+    fn guided_mode_and_term_messages_exist_in_spanish() {
+        let spanish = ids(Language::Spanish.source());
+        for required in [
+            "mode-guided",
+            "mode-expert",
+            "mode-switch-tip",
+            "guided-stage-scans",
+            "guided-stage-margin",
+            "guided-stage-auto",
+            "guided-stage-check",
+            "auto-design-start-guided",
+            "workflow-more",
+            "contact-proximal",
+            "contact-occlusal",
+            "term-margin-line-tip",
+            "term-insertion-axis-tip",
+            "term-undercut-tip",
+            "term-draft-tip",
+            "term-cement-gap-tip",
+            "term-seal-tip",
+            "term-antagonist-tip",
+            "term-proximal-contact-tip",
+            "term-occlusal-clearance-tip",
+        ] {
+            assert!(
+                spanish.iter().any(|id| id == required),
+                "es.ftl is missing `{required}`"
+            );
+        }
     }
 }

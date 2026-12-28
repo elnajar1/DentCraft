@@ -28,14 +28,19 @@ impl Stage {
         }
     }
 
-    /// Short live status line shown in the wizard while this stage runs.
-    pub fn label(self) -> &'static str {
+    /// Fluent message id for this stage's live status line.
+    pub fn message_id(self) -> &'static str {
         match self {
-            Self::Axis => "Finding insertion axis\u{2026}",
-            Self::Inner => "Building inner surface\u{2026}",
-            Self::Anatomy => "Placing crown anatomy\u{2026}",
-            Self::Contacts => "Adapting contacts & occlusion\u{2026}",
+            Self::Axis => "auto-stage-axis",
+            Self::Inner => "auto-stage-inner",
+            Self::Anatomy => "auto-stage-anatomy",
+            Self::Contacts => "auto-stage-contacts",
         }
+    }
+
+    /// Live status line in the current interface language.
+    pub fn label(self) -> String {
+        crate::i18n::message(self.message_id())
     }
 }
 
@@ -46,6 +51,7 @@ pub struct Snapshot {
     pub busy: bool,
     pub ready: bool,
     pub failed: bool,
+    pub has_anatomy_step: bool,
     pub has_contacts_step: bool,
 }
 
@@ -90,13 +96,18 @@ impl AutoDesign {
         }
     }
 
-    /// Live status label for the wizard banner.
-    pub fn label(&self) -> &'static str {
+    /// Live status label in the current interface language.
+    pub fn label(&self) -> String {
         self.stage.label()
     }
 
     /// Advances the state machine from the current frame's step snapshot.
     pub fn poll(&mut self, snap: Snapshot) -> Decision {
+        if (self.stage == Stage::Anatomy && !snap.has_anatomy_step)
+            || (self.stage == Stage::Contacts && !snap.has_contacts_step)
+        {
+            return Decision::Finish;
+        }
         if snap.current_step != Some(self.stage.step()) {
             self.saw_busy = false;
             return Decision::GoTo(self.stage.step());
@@ -120,9 +131,13 @@ impl AutoDesign {
             }
             Stage::Inner => {
                 if snap.ready {
-                    self.stage = Stage::Anatomy;
-                    self.saw_busy = false;
-                    Decision::GoTo(self.stage.step())
+                    if snap.has_anatomy_step {
+                        self.stage = Stage::Anatomy;
+                        self.saw_busy = false;
+                        Decision::GoTo(self.stage.step())
+                    } else {
+                        Decision::Finish
+                    }
                 } else {
                     Decision::Wait
                 }
@@ -170,6 +185,7 @@ mod tests {
                 busy: false,
                 ready: false,
                 failed: false,
+                has_anatomy_step: true,
                 has_contacts_step: true,
             }),
             Decision::GoTo(StepId::InsertionAxis)
@@ -181,6 +197,7 @@ mod tests {
                 busy: true,
                 ready: false,
                 failed: false,
+                has_anatomy_step: true,
                 has_contacts_step: true,
             }),
             Decision::Wait
@@ -192,6 +209,7 @@ mod tests {
                 busy: false,
                 ready: true,
                 failed: false,
+                has_anatomy_step: true,
                 has_contacts_step: true,
             }),
             Decision::GoTo(StepId::InnerSurface)
@@ -204,6 +222,7 @@ mod tests {
                 busy: false,
                 ready: true,
                 failed: false,
+                has_anatomy_step: true,
                 has_contacts_step: true,
             }),
             Decision::GoTo(StepId::Anatomy)
@@ -215,6 +234,7 @@ mod tests {
                 busy: false,
                 ready: true,
                 failed: false,
+                has_anatomy_step: true,
                 has_contacts_step: true,
             }),
             Decision::GoTo(StepId::Occlusion)
@@ -226,6 +246,7 @@ mod tests {
                 busy: false,
                 ready: false,
                 failed: false,
+                has_anatomy_step: true,
                 has_contacts_step: true,
             }),
             Decision::Wait
@@ -237,6 +258,7 @@ mod tests {
                 busy: true,
                 ready: false,
                 failed: false,
+                has_anatomy_step: true,
                 has_contacts_step: true,
             }),
             Decision::Wait
@@ -247,6 +269,7 @@ mod tests {
                 busy: false,
                 ready: false,
                 failed: false,
+                has_anatomy_step: true,
                 has_contacts_step: true,
             }),
             Decision::Finish
@@ -263,6 +286,7 @@ mod tests {
                 busy: false,
                 ready: false,
                 failed: true,
+                has_anatomy_step: true,
                 has_contacts_step: true,
             }),
             Decision::Abort
@@ -278,6 +302,62 @@ mod tests {
                 busy: false,
                 ready: true,
                 failed: false,
+                has_anatomy_step: true,
+                has_contacts_step: false,
+            }),
+            Decision::Finish
+        );
+    }
+
+    #[test]
+    fn finishes_after_inner_surface_when_tooth_has_no_anatomy_step() {
+        // A Coping has InsertionAxis and InnerSurface, but no Anatomy or Occlusion step.
+        let mut run = AutoDesign::start(fdi(16), false, false, false);
+        assert_eq!(
+            run.poll(Snapshot {
+                current_step: Some(StepId::Margin),
+                busy: false,
+                ready: false,
+                failed: false,
+                has_anatomy_step: false,
+                has_contacts_step: false,
+            }),
+            Decision::GoTo(StepId::InsertionAxis)
+        );
+        assert_eq!(
+            run.poll(Snapshot {
+                current_step: Some(StepId::InsertionAxis),
+                busy: false,
+                ready: true,
+                failed: false,
+                has_anatomy_step: false,
+                has_contacts_step: false,
+            }),
+            Decision::GoTo(StepId::InnerSurface)
+        );
+        assert_eq!(run.stage, Stage::Inner);
+        assert_eq!(
+            run.poll(Snapshot {
+                current_step: Some(StepId::InnerSurface),
+                busy: false,
+                ready: true,
+                failed: false,
+                has_anatomy_step: false,
+                has_contacts_step: false,
+            }),
+            Decision::Finish
+        );
+
+        // If axis and inner surface are already built on a coping, auto-design finishes at once
+        // instead of trying to enter a non-existent Anatomy step.
+        let mut already_built = AutoDesign::start(fdi(16), true, true, false);
+        assert_eq!(
+            already_built.poll(Snapshot {
+                current_step: Some(StepId::InnerSurface),
+                busy: false,
+                ready: true,
+                failed: false,
+                has_anatomy_step: false,
                 has_contacts_step: false,
             }),
             Decision::Finish

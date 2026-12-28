@@ -64,6 +64,15 @@ impl InnerParam {
         }
     }
 
+    pub fn label(self) -> String {
+        crate::i18n::message(match self {
+            Self::CementGap => "inner-cement-gap",
+            Self::SealGap => "inner-seal-gap",
+            Self::SealWidth => "inner-seal-width",
+            Self::TransitionWidth => "inner-transition-width",
+        })
+    }
+
     /// Decimals shown and kept: micrometres for gaps, hundredths for widths.
     pub fn decimals(self) -> usize {
         match self {

@@ -88,6 +88,13 @@ impl StepId {
         )
     }
 
+    /// Whether this step has interactive tools in DentCraft today. Steps without tools yet
+    /// (such as Sculpt and Minimum thickness) are left out of the panel, its step count, and
+    /// Next/Back navigation.
+    pub fn has_tools(self) -> bool {
+        !matches!(self, Self::Sculpt | Self::Thickness)
+    }
+
     /// The tooth-level steps for one restoration type, in plan order.
     pub fn for_restoration(kind: RestorationKind) -> &'static [StepId] {
         use StepId::*;
@@ -293,6 +300,82 @@ impl Session {
         }
     }
 
+    /// Advances past any active step that has no tools yet so the session lands on the next
+    /// step that works (or finishes if none remain). Used when opening a saved session and after
+    /// moving forward.
+    pub fn advance_to_working_step(&mut self) {
+        while self.current().is_some_and(|s| !s.id.has_tools()) {
+            if self.complete().is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Marks the active step done and moves to the next unfinished step that has tools.
+    pub fn complete_working(&mut self) -> Result<(), WorkflowError> {
+        self.complete()?;
+        self.advance_to_working_step();
+        Ok(())
+    }
+
+    /// Skips the active optional step and moves to the next unfinished step that has tools.
+    pub fn skip_working(&mut self) -> Result<(), WorkflowError> {
+        self.skip()?;
+        self.advance_to_working_step();
+        Ok(())
+    }
+
+    /// Index of the previous step with tools before the current position, if any.
+    pub fn previous_working_index(&self) -> Option<usize> {
+        (0..self.current)
+            .rev()
+            .find(|&i| self.steps[i].id.has_tools())
+    }
+
+    /// Re-opens the previous step that has tools, skipping over steps without tools yet.
+    pub fn back_working(&mut self) -> Result<(), WorkflowError> {
+        match self.previous_working_index() {
+            Some(previous) => self.go_to(previous),
+            None => Err(WorkflowError::NotReachable(0)),
+        }
+    }
+
+    /// Moves to `index` (if reachable) and advances past any steps without tools yet.
+    pub fn go_to_working(&mut self, index: usize) -> Result<(), WorkflowError> {
+        self.go_to(index)?;
+        self.advance_to_working_step();
+        Ok(())
+    }
+
+    /// `(working steps done or skipped, total working steps)`.
+    pub fn working_progress(&self) -> (usize, usize) {
+        let mut done = 0;
+        let mut total = 0;
+        for (i, step) in self.steps.iter().enumerate() {
+            if step.id.has_tools() {
+                total += 1;
+                if matches!(self.status[i], StepStatus::Done | StepStatus::Skipped) {
+                    done += 1;
+                }
+            }
+        }
+        (done, total)
+    }
+
+    /// 0-based position of the active step among steps that have tools, if active and working.
+    pub fn working_index(&self) -> Option<usize> {
+        let current = self.current()?;
+        if !current.id.has_tools() {
+            return None;
+        }
+        Some(
+            self.steps[..self.current]
+                .iter()
+                .filter(|s| s.id.has_tools())
+                .count(),
+        )
+    }
+
     fn first_open(&self) -> Option<usize> {
         self.status
             .iter()
@@ -439,5 +522,78 @@ mod tests {
         assert_eq!(session.status(1), StepStatus::Done);
         session.complete().unwrap();
         assert_eq!(session.current().unwrap().id, StepId::Finish);
+    }
+
+    #[test]
+    fn steps_without_tools_are_skipped_by_working_navigation_and_count() {
+        let mut case = Case::new("crown");
+        case.set_unit(t(36), RestorationKind::Crown);
+        let mut session = Session::for_case(&case);
+        assert_eq!(session.working_progress(), (0, 8));
+        assert_eq!(session.working_index(), Some(0));
+
+        // Walk forward using complete_working: Sculpt and Thickness are never visited.
+        let mut visited = vec![session.current().unwrap().id];
+        while session.complete_working().is_ok() {
+            if let Some(step) = session.current() {
+                assert!(step.id.has_tools(), "{:?} has no tools", step.id);
+                visited.push(step.id);
+            }
+        }
+        assert_eq!(
+            visited,
+            vec![
+                StepId::Scans,
+                StepId::Orient,
+                StepId::Margin,
+                StepId::InsertionAxis,
+                StepId::InnerSurface,
+                StepId::Anatomy,
+                StepId::Occlusion,
+                StepId::Finish,
+            ]
+        );
+        assert_eq!(session.working_progress(), (8, 8));
+
+        // Re-open Finish, then step Back: jumps straight over Thickness and Sculpt to Occlusion.
+        let finish_idx = session
+            .steps()
+            .iter()
+            .position(|s| s.id == StepId::Finish)
+            .unwrap();
+        session.go_to_working(finish_idx).unwrap();
+        assert_eq!(session.working_index(), Some(7));
+        session.back_working().unwrap();
+        assert_eq!(session.current().unwrap().id, StepId::Occlusion);
+        assert_eq!(session.working_index(), Some(6));
+        session.complete_working().unwrap();
+        assert_eq!(session.current().unwrap().id, StepId::Finish);
+    }
+
+    #[test]
+    fn saved_session_on_unimplemented_step_opens_on_next_working_step() {
+        // Single crown saved while on Minimum thickness -> opens on Finish.
+        let mut crown = Case::new("crown");
+        crown.set_unit(t(36), RestorationKind::Crown);
+        let mut session = Session::for_case(&crown);
+        while session.current().unwrap().id != StepId::Thickness {
+            session.complete().unwrap();
+        }
+        assert_eq!(session.current().unwrap().id, StepId::Thickness);
+        session.advance_to_working_step();
+        assert_eq!(session.current().unwrap().id, StepId::Finish);
+
+        // Bridge saved while on Sculpt -> opens on Connectors.
+        let mut bridge = Case::new("bridge");
+        bridge.set_unit(t(14), RestorationKind::Crown);
+        bridge.set_unit(t(15), RestorationKind::Pontic);
+        bridge.set_unit(t(16), RestorationKind::Crown);
+        let mut bridge_session = Session::for_case(&bridge);
+        while bridge_session.current().unwrap().id != StepId::Sculpt {
+            bridge_session.complete().unwrap();
+        }
+        assert_eq!(bridge_session.current().unwrap().id, StepId::Sculpt);
+        bridge_session.advance_to_working_step();
+        assert_eq!(bridge_session.current().unwrap().id, StepId::Connectors);
     }
 }

@@ -91,8 +91,6 @@ pub const MAP_MIN_MM: f64 = -0.1;
 pub const MAP_MAX_MM: f64 = 0.3;
 /// Shown when the adaptation stopped at the material's minimum thickness.
 pub const THIN_WARNING: &str = "Occlusion needs a thinner crown than the material allows \u{2014} reduce the antagonist contact or adjust the prep";
-/// Shown when there is no opposing-jaw scan.
-pub const NO_ANTAGONIST: &str = "No opposing-jaw scan: occlusion is skipped";
 /// Shown when contact adaptation would fold or intersect the crown and the original crown is kept.
 pub const FOLD_FALLBACK_NOTE: &str = "Contact adaptation would fold the crown \u{2014} keeping the original crown; inspect the distance map.";
 /// Renderer id of the crown mesh, clear of the other steps' ids.
@@ -113,13 +111,13 @@ pub enum MapReference {
 impl MapReference {
     pub const OPTIONS: [Self; 4] = [Self::All, Self::Antagonist, Self::Mesial, Self::Distal];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "All surfaces",
-            Self::Antagonist => "Antagonist",
-            Self::Mesial => "Mesial",
-            Self::Distal => "Distal",
-        }
+    pub fn label(self) -> String {
+        crate::i18n::message(match self {
+            Self::All => "contact-ref-all",
+            Self::Antagonist => "contact-ref-antagonist",
+            Self::Mesial => "contact-ref-mesial",
+            Self::Distal => "contact-ref-distal",
+        })
     }
 }
 
@@ -145,6 +143,13 @@ impl ContactParam {
             Self::Proximal => "Proximal contact",
             Self::Occlusal => "Occlusal clearance",
         }
+    }
+
+    pub fn label(self) -> String {
+        crate::i18n::message(match self {
+            Self::Proximal => "contact-proximal",
+            Self::Occlusal => "contact-occlusal",
+        })
     }
 
     pub fn range(self) -> std::ops::RangeInclusive<f64> {

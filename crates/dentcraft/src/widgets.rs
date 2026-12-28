@@ -62,6 +62,92 @@ pub fn small_button(ui: &mut Ui, text: &str, enabled: bool, primary: bool) -> Re
     }
 }
 
+/// Filled primary action button (`primary == true`) or flat secondary button (`primary == false`).
+/// Used in Guided mode so the single primary action stands out with the filled primary token
+/// (`Palette::primary` / `Palette::on_primary`), while all other buttons stay secondary.
+pub fn filled_button(ui: &mut Ui, text: &str, enabled: bool, primary: bool) -> Response {
+    if !primary {
+        return small_button(ui, text, enabled, false);
+    }
+    let p = palette(ui);
+    let galley = WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
+    );
+    let size = vec2((galley.size().x + 20.0).max(56.0), 24.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    if ui.is_rect_visible(rect) {
+        let (fill, ink, border) = if !enabled {
+            (p.panel_header, p.text_dim.gamma_multiply(0.55), p.border)
+        } else if response.is_pointer_button_down_on() {
+            (p.primary, p.on_primary, p.accent)
+        } else if response.hovered() {
+            (p.primary_hover, p.on_primary, p.accent)
+        } else {
+            (p.primary, p.on_primary, p.primary)
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(RADIUS_SM),
+            fill,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
+    }
+    if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Compact square/narrow flat button for single-character controls (`−`, `+`, `↺`).
+pub fn compact_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
+    let p = palette(ui);
+    let galley = WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
+    );
+    let size = vec2((galley.size().x + 12.0).max(24.0), 24.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    if ui.is_rect_visible(rect) {
+        let (mut fill, ink) = button_colors(&p, &response, enabled, false);
+        if fill == Color32::TRANSPARENT {
+            fill = p.panel_header;
+        }
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(RADIUS_SM),
+            fill,
+            Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
+    }
+    if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 /// Like [`small_button`], with a leading icon.
 pub fn small_icon_button(
     ui: &mut Ui,

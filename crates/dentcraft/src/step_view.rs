@@ -210,6 +210,35 @@ mod tests {
     }
 
     #[test]
+    fn tooth_46_in_two_arch_case_hides_upper_jaw_on_margin_axis_and_inner_surface() {
+        use dentcraft_case::{Case, RestorationKind};
+
+        let t16 = Fdi::new(16).unwrap();
+        let t46 = Fdi::new(46).unwrap();
+        let mut case = Case::new("upper-and-lower");
+        case.set_unit(t16, RestorationKind::Crown);
+        case.set_unit(t46, RestorationKind::Crown);
+        assert_eq!(case.units.len(), 2);
+
+        let mut v = StepView::default();
+        let mut o = jaws();
+        for step in [StepId::Margin, StepId::InsertionAxis, StepId::InnerSurface] {
+            v.update(Some(step), Some(t46), &mut o);
+            assert!(
+                !o[0].shown() && o[1].shown(),
+                "{step:?}: upper jaw must not be drawn when tooth 46 is active"
+            );
+        }
+        // Switching to upper tooth 16 hides the lower jaw and shows the upper jaw.
+        v.update(Some(StepId::Margin), Some(t16), &mut o);
+        assert!(o[0].shown() && !o[1].shown());
+        // On Occlusion & contacts, tooth 46 fades the upper jaw instead of hiding it.
+        v.update(Some(StepId::Occlusion), Some(t46), &mut o);
+        assert!(o[0].shown() && o[0].opacity == FADED_OPACITY);
+        assert!(o[1].shown() && o[1].opacity == 1.0);
+    }
+
+    #[test]
     fn a_user_change_in_the_step_is_kept_and_not_undone_on_leaving() {
         let mut v = StepView::default();
         let mut o = jaws();
