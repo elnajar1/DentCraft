@@ -30,6 +30,7 @@ mod recovery;
 mod report;
 mod selection;
 mod step_parameters;
+mod step_view;
 mod theme;
 mod toolbar;
 mod tools;
