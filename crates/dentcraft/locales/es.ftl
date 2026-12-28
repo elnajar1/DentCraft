@@ -127,6 +127,7 @@ scan-show = Mostrar
 scan-loading = Cargando…
 scan-opacity = Opacidad
 scan-triangles = { $count } triángulos
+scan-collapsed-dropped = Caras degeneradas descartadas al importar: { $count }
 role-upper = Arcada superior
 role-lower = Arcada inferior
 role-upper-pre-op = Arcada superior (preoperatoria)
