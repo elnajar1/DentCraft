@@ -7,7 +7,8 @@ mod report;
 mod tooth;
 
 pub use case::{
-    Case, CaseFileError, CaseIssue, CaseRepair, Connector, RestorationKind, Scan, ScanRole, Unit,
+    Case, CaseFileError, CaseIssue, CaseRepair, Connector, QualityOverride, RestorationKind, Scan,
+    ScanRole, Unit,
 };
 pub use design::{
     AnatomyDesign, ContactDesign, Design, InnerSurfaceOverrides, JawFrame, MarginControl,

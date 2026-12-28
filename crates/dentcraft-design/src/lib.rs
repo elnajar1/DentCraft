@@ -8,6 +8,7 @@ pub mod crown;
 pub mod error;
 pub mod inner;
 pub mod pontic;
+pub mod quality;
 pub mod synthetic;
 pub mod thickness;
 
@@ -50,6 +51,12 @@ pub use pontic::{
     GINGIVA_LATERAL_PAD_MM, PONTIC_CLEARANCE_MAX_MM, PONTIC_CLEARANCE_MIN_MM, PonticBase,
     PonticBaseParams, PonticBaseReport, PonticBaseType, PonticGap, SANITARY_GAP_MM,
     crop_gingiva_patch, place_pontic_template, pontic_base, pontic_base_profile_relief,
+};
+pub use quality::{
+    CERVICAL_RAMP_MM, CheckKind, CheckStatus, DEFAULT_MIN_CONNECTOR_AREA_MM2,
+    DEFAULT_MIN_THICKNESS_MM, MARGIN_FIT_FAIL_MM, MARGIN_FIT_PASS_MM, QualityCheck, QualityInput,
+    QualityReport, check_margin_fit, check_min_thickness, check_restoration,
+    check_self_intersections, check_single_component, check_watertight, crown_margin_points,
 };
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
 pub use thickness::{

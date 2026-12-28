@@ -693,6 +693,7 @@ dependencies = [
  "dentcraft-mesh",
  "glam 0.34.1",
  "rayon",
+ "serde",
  "spade",
  "thiserror 2.0.21",
 ]
