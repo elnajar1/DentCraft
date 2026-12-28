@@ -21,7 +21,7 @@ use rayon::prelude::*;
 use spade::{ConstrainedDelaunayTriangulation, HasPosition, Point2, Triangulation};
 
 use crate::{
-    DesignError,
+    CrownPlacement, DesignError,
     geometry::{Frame, unit_axis},
 };
 
@@ -48,6 +48,8 @@ const ADAPTIVE_ERROR_MM: f64 = 0.015;
 const MIN_TISSUE_NORMAL_DOT: f64 = 0.35;
 /// Safety cap on vertices during conformal refinement.
 const MAX_VERTICES: usize = 80_000;
+/// Lateral margin (mm) kept around the pontic's cervical footprint when cropping the gingiva patch.
+pub const GINGIVA_LATERAL_PAD_MM: f64 = 0.4;
 
 /// Style of the pontic's cervical / tissue-facing base.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -278,6 +280,204 @@ pub fn pontic_base(
         base_triangles,
         report,
     })
+}
+
+/// Crops the tissue-facing triangles of `jaw` lying beneath the cervical footprint of `pontic`
+/// along `occlusal`, excluding steep neighbouring tooth walls.
+pub fn crop_gingiva_patch(
+    jaw: &TriMesh,
+    pontic: &TriMesh,
+    occlusal: DVec3,
+    lateral_pad: f64,
+) -> Option<TriMesh> {
+    let w = occlusal.try_normalize()?;
+    if pontic.positions.is_empty() || jaw.triangles.is_empty() {
+        return None;
+    }
+    let helper = if w.x.abs() < 0.8 { DVec3::X } else { DVec3::Y };
+    let u = (helper - w * helper.dot(w)).normalize();
+    let v = w.cross(u);
+
+    let (mut w_lo, mut w_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &p in &pontic.positions {
+        w_lo = w_lo.min(p.dot(w));
+        w_hi = w_hi.max(p.dot(w));
+    }
+
+    // Use the cervical rim (open boundary loop or lower 25% band) so wider coronal proximal
+    // bulges do not pull neighbouring abutment teeth into the gingiva patch.
+    let loops = pontic.boundary_loops();
+    let cervical: Vec<DVec3> = if !loops.is_empty() {
+        loops
+            .into_iter()
+            .flatten()
+            .filter_map(|idx| pontic.positions.get(idx as usize).copied())
+            .collect()
+    } else {
+        let cutoff = w_lo + 0.25 * (w_hi - w_lo).max(1e-6);
+        pontic
+            .positions
+            .iter()
+            .copied()
+            .filter(|p| p.dot(w) <= cutoff)
+            .collect()
+    };
+    let footprint = if cervical.is_empty() {
+        &pontic.positions[..]
+    } else {
+        &cervical[..]
+    };
+
+    let (mut u_lo, mut u_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut v_lo, mut v_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &p in footprint {
+        u_lo = u_lo.min(p.dot(u));
+        u_hi = u_hi.max(p.dot(u));
+        v_lo = v_lo.min(p.dot(v));
+        v_hi = v_hi.max(p.dot(v));
+    }
+    u_lo -= lateral_pad;
+    u_hi += lateral_pad;
+    v_lo -= lateral_pad;
+    v_hi += lateral_pad;
+    let z_lo = w_lo - 10.0;
+    let z_hi = w_hi + 2.0;
+
+    let mut positions = Vec::new();
+    let mut triangles = Vec::new();
+    let mut remap = vec![u32::MAX; jaw.positions.len()];
+    for (i, tri) in jaw.triangles.iter().enumerate() {
+        let cross = jaw.triangle_cross(i);
+        let len2 = cross.length_squared();
+        if len2 < 1e-24 || (cross.dot(w) / len2.sqrt()).abs() < MIN_TISSUE_NORMAL_DOT {
+            continue;
+        }
+        let [a, b, c] = tri.map(|idx| jaw.positions[idx as usize]);
+        let tri_u_lo = a.dot(u).min(b.dot(u)).min(c.dot(u));
+        let tri_u_hi = a.dot(u).max(b.dot(u)).max(c.dot(u));
+        let tri_v_lo = a.dot(v).min(b.dot(v)).min(c.dot(v));
+        let tri_v_hi = a.dot(v).max(b.dot(v)).max(c.dot(v));
+        let tri_w_lo = a.dot(w).min(b.dot(w)).min(c.dot(w));
+        let tri_w_hi = a.dot(w).max(b.dot(w)).max(c.dot(w));
+        if tri_u_hi < u_lo
+            || tri_u_lo > u_hi
+            || tri_v_hi < v_lo
+            || tri_v_lo > v_hi
+            || tri_w_hi < z_lo
+            || tri_w_lo > z_hi
+        {
+            continue;
+        }
+        let mapped = tri.map(|idx| {
+            let slot = &mut remap[idx as usize];
+            if *slot == u32::MAX {
+                *slot = positions.len() as u32;
+                positions.push(jaw.positions[idx as usize]);
+            }
+            *slot
+        });
+        triangles.push(mapped);
+    }
+    (!triangles.is_empty()).then(|| TriMesh::new(positions, triangles))
+}
+
+/// Where a pontic goes along its arch, for [`place_pontic_template`].
+#[derive(Clone, Copy, Debug)]
+pub struct PonticGap<'a> {
+    /// The pontic tooth's index along its arch, increasing from the patient's right to left
+    /// (`Fdi::arch_index`).
+    pub arch_index: u8,
+    /// `true` in the lower arch, where the template's +X runs against increasing `arch_index`.
+    pub lower_arch: bool,
+    /// `(arch_index, centre)` of the bridge neighbours with a designed mesh or margin, ordered by
+    /// arch index.
+    pub neighbours: &'a [(u8, DVec3)],
+    /// The template's +X direction from the jaw frame, when one is known.
+    pub frame_x_hint: Option<DVec3>,
+}
+
+/// Places a crown `template` (cervical centroid at the origin, occlusal +Z, mesial +X) in the
+/// edentulous gap over `jaw`: centred between two neighbours (or offset 8 mm from a single one,
+/// or at the jaw's centre without any), its mesiodistal axis along the span between them, seated
+/// on the ridge crest under that point along `occlusal`. `adjust` applies the user's rotation and
+/// offset to the automatic placement. Returns `(placed_mesh, facial_direction)`.
+pub fn place_pontic_template(
+    template: &TriMesh,
+    jaw: &TriMesh,
+    occlusal: DVec3,
+    gap: &PonticGap<'_>,
+    adjust: impl FnOnce(CrownPlacement) -> CrownPlacement,
+) -> (TriMesh, DVec3) {
+    let w = occlusal.try_normalize().unwrap_or(DVec3::Z);
+    let neighbours = gap.neighbours;
+    let span_hint = if neighbours.len() >= 2 {
+        let (t0, p0) = neighbours[0];
+        let (t1, p1) = neighbours[1];
+        let mut d = p1 - p0;
+        if t1 < t0 {
+            d = -d;
+        }
+        // `d` runs in increasing arch index (patient right to left). In the upper arch that
+        // matches template +X (mesial in Q1, distal in Q2); in the lower arch (Q3 and Q4) the
+        // occlusal axis points the opposite way, so template +X is the reverse span.
+        let d = if gap.lower_arch { -d } else { d };
+        (d - w * d.dot(w)).try_normalize()
+    } else {
+        None
+    };
+    // The tooth numbers of two abutments say which way the span runs, so it beats the frame,
+    // whose front may be a guess.
+    let x = span_hint.or(gap.frame_x_hint).unwrap_or_else(|| {
+        let helper = if w.x.abs() < 0.8 { DVec3::X } else { DVec3::Y };
+        (helper - w * helper.dot(w)).normalize()
+    });
+    let anchor = if neighbours.len() >= 2 {
+        (neighbours[0].1 + neighbours[1].1) * 0.5
+    } else if let Some(&(neighbour, only)) = neighbours.first() {
+        // Direction along the span of increasing arch index (patient right to left): matches
+        // template +X in the upper arch and -X in the lower arch.
+        let arch_dir = if gap.lower_arch { -x } else { x };
+        let sign = if gap.arch_index < neighbour {
+            -1.0
+        } else {
+            1.0
+        };
+        only + arch_dir * (sign * 8.0)
+    } else {
+        jaw.bounds().map_or(DVec3::ZERO, |b| b.center())
+    };
+    // Seat the cervical origin near the ridge crest below `anchor`.
+    let jaw_max_w = jaw
+        .positions
+        .iter()
+        .map(|&p| p.dot(w))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let origin = if jaw_max_w.is_finite() {
+        let ray_origin = anchor + w * ((jaw_max_w - anchor.dot(w)).max(0.0) + 10.0);
+        match Bvh::build(jaw).raycast(jaw, ray_origin, -w) {
+            Some(hit) => hit.point,
+            None => anchor,
+        }
+    } else {
+        anchor
+    };
+    let placement = adjust(CrownPlacement {
+        origin,
+        occlusal: w,
+        mesial: x,
+        scale: DVec3::ONE,
+    });
+    let z = placement.occlusal.normalize_or_zero();
+    let x = (placement.mesial - z * placement.mesial.dot(z))
+        .try_normalize()
+        .unwrap_or(x);
+    let y = z.cross(x).normalize_or_zero();
+    let mut mesh = template.clone();
+    for p in &mut mesh.positions {
+        let s = *p * placement.scale;
+        *p = placement.origin + x * s.x + y * s.y + z * s.z;
+    }
+    (mesh, y)
 }
 
 fn smoothstep(t: f64) -> f64 {
@@ -1514,6 +1714,150 @@ mod tests {
             }
         }
         TriMesh::new(positions, triangles)
+    }
+
+    /// The gingiva patch under a pontic covers its footprint plus the pad, keeps only
+    /// tissue-facing triangles, and is `None` for degenerate input.
+    #[test]
+    fn crop_gingiva_patch_keeps_the_ridge_under_the_footprint_and_rejects_degenerate_input() {
+        let ridge = synthetic_ridge(15.0, 10.0, 60, 40, 1.2, 0.0);
+        let pontic = crown(Fdi::new(15).unwrap(), &AnatomyParams::default()).mesh;
+        let patch = crop_gingiva_patch(&ridge, &pontic, DVec3::Z, GINGIVA_LATERAL_PAD_MM).unwrap();
+        assert!(patch.triangle_count() > 0 && patch.triangle_count() < ridge.triangle_count());
+        let footprint = pontic.bounds().unwrap();
+        // Every kept triangle overlaps the padded footprint (plus one ridge cell).
+        let cell = 30.0 / 60.0;
+        for tri in &patch.triangles {
+            let c = tri
+                .map(|v| patch.positions[v as usize])
+                .iter()
+                .sum::<DVec3>()
+                / 3.0;
+            assert!(
+                c.x >= footprint.min.x - GINGIVA_LATERAL_PAD_MM - cell,
+                "{c}"
+            );
+            assert!(
+                c.x <= footprint.max.x + GINGIVA_LATERAL_PAD_MM + cell,
+                "{c}"
+            );
+        }
+
+        // A vertical wall is not tissue; empty meshes and a zero axis give no patch.
+        let wall = TriMesh::new(
+            vec![
+                DVec3::new(-5.0, 0.0, -5.0),
+                DVec3::new(5.0, 0.0, -5.0),
+                DVec3::new(5.0, 0.0, 5.0),
+            ],
+            vec![[0, 1, 2]],
+        );
+        assert!(crop_gingiva_patch(&wall, &pontic, DVec3::Z, 0.4).is_none());
+        assert!(crop_gingiva_patch(&TriMesh::default(), &pontic, DVec3::Z, 0.4).is_none());
+        assert!(crop_gingiva_patch(&ridge, &TriMesh::default(), DVec3::Z, 0.4).is_none());
+        assert!(crop_gingiva_patch(&ridge, &pontic, DVec3::ZERO, 0.4).is_none());
+    }
+
+    /// The template sits on the ridge crest midway between two neighbours with +X along their
+    /// span (reversed in the lower arch), 8 mm away from a single neighbour, and degenerate input
+    /// (empty jaw or template, zero axis, coincident neighbours) gives finite placements.
+    #[test]
+    fn place_pontic_template_seats_between_neighbours_and_handles_degenerate_input() {
+        let ridge = synthetic_ridge(15.0, 10.0, 60, 40, 1.2, 0.0);
+        let unit = TriMesh::new(vec![DVec3::ZERO, DVec3::X, DVec3::Y], vec![[0, 1, 2]]);
+        let neighbours = [
+            (10, DVec3::new(-8.0, 0.0, 5.0)),
+            (12, DVec3::new(8.0, 0.0, 5.0)),
+        ];
+        let gap = |lower_arch: bool, neighbours| PonticGap {
+            arch_index: 11,
+            lower_arch,
+            neighbours,
+            frame_x_hint: None,
+        };
+        let close = |a: DVec3, b: DVec3| (a - b).length() < 1e-9;
+
+        // Upper arch: origin on the crest under the midpoint (z = 0.6 + 0.25), +X along the span.
+        let (placed, facial) =
+            place_pontic_template(&unit, &ridge, DVec3::Z, &gap(false, &neighbours), |p| p);
+        let origin = placed.positions[0];
+        assert!(close(origin, DVec3::new(0.0, 0.0, 0.85)), "{origin}");
+        assert!(close(placed.positions[1] - origin, DVec3::X));
+        assert!(close(facial, DVec3::Y) && close(placed.positions[2] - origin, DVec3::Y));
+        // Lower arch: the same span maps to template -X; the axis is normalized.
+        let (placed, facial) = place_pontic_template(
+            &unit,
+            &ridge,
+            DVec3::Z * 3.0,
+            &gap(true, &neighbours),
+            |p| p,
+        );
+        assert!(close(placed.positions[1] - placed.positions[0], -DVec3::X));
+        assert!(close(facial, -DVec3::Y));
+        // `adjust` moves the automatic placement.
+        let (placed, _) =
+            place_pontic_template(&unit, &ridge, DVec3::Z, &gap(false, &neighbours), |p| {
+                CrownPlacement {
+                    origin: p.origin + DVec3::Z,
+                    ..p
+                }
+            });
+        assert!(close(placed.positions[0], DVec3::new(0.0, 0.0, 1.85)));
+
+        // One neighbour at a higher arch index: the pontic sits 8 mm towards lower indices.
+        let single = [(12, DVec3::new(8.0, 0.0, 5.0))];
+        let (placed, _) =
+            place_pontic_template(&unit, &ridge, DVec3::Z, &gap(false, &single), |p| p);
+        assert!(
+            (placed.positions[0].x - 0.0).abs() < 1e-9,
+            "{}",
+            placed.positions[0]
+        );
+        let below = [(10, DVec3::new(-8.0, 0.0, 5.0))];
+        let (placed, _) =
+            place_pontic_template(&unit, &ridge, DVec3::Z, &gap(false, &below), |p| p);
+        assert!(
+            (placed.positions[0].x - 0.0).abs() < 1e-9,
+            "{}",
+            placed.positions[0]
+        );
+
+        // Degenerate input.
+        let coincident = [
+            (10, DVec3::new(1.0, 2.0, 5.0)),
+            (12, DVec3::new(1.0, 2.0, 5.0)),
+        ];
+        let none: &[(u8, DVec3)] = &[];
+        let cases = [
+            (&TriMesh::default(), DVec3::Z, none),
+            (&ridge, DVec3::ZERO, &neighbours[..]),
+            (&ridge, DVec3::Z, &coincident[..]),
+            (&ridge, DVec3::new(f64::NAN, 0.0, 1.0), none),
+        ];
+        for (jaw, axis, neighbours) in cases {
+            let (placed, facial) =
+                place_pontic_template(&unit, jaw, axis, &gap(false, neighbours), |p| p);
+            assert_eq!(placed.positions.len(), 3);
+            assert!(placed.positions.iter().all(|p| p.is_finite()), "{axis}");
+            assert!((facial.length() - 1.0).abs() < 1e-9, "{axis}: {facial}");
+        }
+        // No jaw and no neighbours: the template stays at the origin.
+        let (placed, _) = place_pontic_template(
+            &unit,
+            &TriMesh::default(),
+            DVec3::Z,
+            &gap(false, &[]),
+            |p| p,
+        );
+        assert!(close(placed.positions[0], DVec3::ZERO));
+        let (empty, _) = place_pontic_template(
+            &TriMesh::default(),
+            &ridge,
+            DVec3::Z,
+            &gap(false, &[]),
+            |p| p,
+        );
+        assert!(empty.positions.is_empty());
     }
 
     /// Closed rectangular pontic block `[−hx, hx] × [−hy, hy] × [z_lo, z_hi]`, outward CCW.

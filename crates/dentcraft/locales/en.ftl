@@ -130,6 +130,8 @@ scan-loading = Loading…
 scan-opacity = Opacity
 # $count is already formatted with thousands separators.
 scan-triangles = { $count } triangles
+# $count is already formatted with thousands separators.
+scan-collapsed-dropped = Collapsed faces dropped on import: { $count }
 role-upper = Upper jaw
 role-lower = Lower jaw
 role-upper-pre-op = Upper jaw (pre-op)

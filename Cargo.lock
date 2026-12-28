@@ -672,6 +672,7 @@ dependencies = [
  "clap",
  "dentcraft-anatomy",
  "dentcraft-case",
+ "dentcraft-design",
  "dentcraft-io",
  "dentcraft-mcp",
  "dentcraft-mesh",
@@ -700,8 +701,13 @@ dependencies = [
 name = "dentcraft-io"
 version = "0.2.1"
 dependencies = [
+ "crc32fast",
+ "dentcraft-case",
  "dentcraft-mesh",
+ "flate2",
  "glam 0.34.1",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

@@ -536,6 +536,7 @@ pub(crate) mod tests {
         let loaded = crate::loader::Loaded {
             bvh: dentcraft_mesh::Bvh::build(&mesh),
             render: std::sync::Arc::new(dentcraft_render::MeshData::from_mesh(&mesh)),
+            collapsed_dropped: 0,
             mesh,
         };
         SceneObject {

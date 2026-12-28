@@ -16,6 +16,8 @@ pub struct Loaded {
     pub bvh: Bvh,
     /// Vertex data for the GPU, shared with the paint callback.
     pub render: Arc<MeshData>,
+    /// Faces the import dropped because they repeat a vertex index.
+    pub collapsed_dropped: usize,
 }
 
 /// Outcome of one load, sent back to the UI thread.
@@ -69,7 +71,8 @@ impl Loader {
 }
 
 fn load(path: &std::path::Path) -> Result<Loaded, String> {
-    let mesh = dentcraft_io::load_mesh(path).map_err(|e| e.to_string())?;
+    let imported = dentcraft_io::import_mesh(path).map_err(|e| e.to_string())?;
+    let mesh = imported.mesh;
     if mesh.triangle_count() == 0 {
         return Err(format!(
             "{}: the file contains no triangles",
@@ -78,7 +81,12 @@ fn load(path: &std::path::Path) -> Result<Loaded, String> {
     }
     let render = Arc::new(MeshData::from_mesh(&mesh));
     let bvh = Bvh::build(&mesh);
-    Ok(Loaded { mesh, bvh, render })
+    Ok(Loaded {
+        mesh,
+        bvh,
+        render,
+        collapsed_dropped: imported.collapsed_dropped,
+    })
 }
 
 #[cfg(test)]
@@ -122,6 +130,26 @@ mod tests {
                 )
                 .is_some()
         );
+    }
+
+    #[test]
+    fn collapsed_faces_are_counted_and_a_file_of_only_them_has_no_triangles() {
+        let dir =
+            std::env::temp_dir().join(format!("dentcraft-loader-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vertices = "v 0 0 0\nv 1 0 0\nv 0 1 0\n";
+        let some = dir.join("some.obj");
+        std::fs::write(&some, format!("{vertices}f 1 2 3\nf 1 1 2\nf 1 2 2 3\n")).unwrap();
+        let loaded = load(&some).expect("one real triangle loads");
+        assert_eq!(
+            (loaded.mesh.triangle_count(), loaded.collapsed_dropped),
+            (2, 2)
+        );
+        let only = dir.join("only.obj");
+        std::fs::write(&only, format!("{vertices}f 1 1 2\nf 3 2 3\nf 1 2 2 1\n")).unwrap();
+        let err = load(&only).err().expect("no triangles is an error");
+        assert!(err.ends_with("the file contains no triangles"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
