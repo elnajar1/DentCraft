@@ -158,3 +158,13 @@ error-no-jaw-orient = There is no jaw scan to orient. Import an upper or lower j
 error-no-preparation = The preparation could not be found inside the margin. Check that the margin encloses the prepared tooth, or redraw it.
 error-no-jaw-tooth = No jaw scan covers this tooth. Import the matching jaw scan, or set its role in Case setup.
 error-scan-unusable = This scan could not be used ({ $reason }). Re-import it or try another scan.
+
+## Tooth library (Anatomy step)
+
+library-crowns-from = Crowns from:
+library-parametric = Parametric (built-in)
+library-previous = Previous tooth library
+library-next = Next tooth library
+library-pick-tip = Tooth library the crowns are designed from: your chosen folder and the tooth libraries next to it
+library-choose-tip = Choose a tooth library folder (a folder with library.json). It is remembered for the next start.
+library-choose-title = Choose a tooth library folder

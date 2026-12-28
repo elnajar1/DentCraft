@@ -34,6 +34,7 @@ mod step_view;
 mod theme;
 mod toolbar;
 mod tools;
+mod tooth_library;
 mod tooth_view;
 mod viewport;
 mod widgets;
