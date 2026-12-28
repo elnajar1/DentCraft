@@ -864,7 +864,15 @@ fn process_case(
     if output_files.is_empty() {
         let _ = clear_batch_case_out_dir(&case_out_dir);
     }
-    let (status, reason) = rollup_case_status(&unit_reports, &case_info.validation_issues);
+    // What opening the case repaired (a dropped connector, a cleared margin) needs a look too:
+    // the repair keeps the case loadable but changes what the file asked for.
+    let issues: Vec<String> = case_info
+        .repairs
+        .iter()
+        .chain(&case_info.validation_issues)
+        .cloned()
+        .collect();
+    let (status, reason) = rollup_case_status(&unit_reports, &issues);
 
     CaseReport {
         id,
@@ -2218,6 +2226,8 @@ mod tests {
         let out = root.join("out");
         let case_dir = input.join("connector-issue");
         let mut case = write_good_saved_margin_case(&case_dir, "Invalid Connector", 36);
+        // Opening the case drops a connector between teeth that are not neighbours (#39), so the
+        // issue reaches the report as that repair.
         case.connectors
             .push(Connector::new(Fdi::new(36).unwrap(), Fdi::new(34).unwrap()));
         case.save(&case_dir.join("case.dentcraft")).unwrap();
@@ -2231,7 +2241,7 @@ mod tests {
                 .reason
                 .as_deref()
                 .unwrap_or("")
-                .contains("not neighbours"),
+                .contains("removed connector 34–36, which cannot join those teeth"),
             "{:?}",
             report.reason
         );
