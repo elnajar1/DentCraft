@@ -42,6 +42,11 @@ pub struct ToothDesign {
     /// Margin line on the preparation, as an ordered closed loop of surface points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margin: Option<Vec<DVec3>>,
+    /// Handles the margin was last edited through, in loop order. Empty when the margin was
+    /// detected or traced as a whole, and in older files. Whoever replaces `margin` replaces
+    /// or clears these too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub margin_controls: Vec<MarginControl>,
     /// Direction the restoration is seated along, pointing out of the preparation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub insertion_axis: Option<DVec3>,
@@ -54,6 +59,65 @@ pub struct ToothDesign {
     /// Contact targets against the neighbours and the antagonist.
     #[serde(default, skip_serializing_if = "ContactDesign::is_default")]
     pub contacts: ContactDesign,
+    /// Pontic base style and gingiva clearance, for pontic units.
+    #[serde(default, skip_serializing_if = "PonticBaseDesign::is_default")]
+    pub pontic_base: PonticBaseDesign,
+}
+
+/// Tissue-facing base style of a pontic restoration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PonticBaseKind {
+    Ovate,
+    #[default]
+    ModifiedRidgeLap,
+    Sanitary,
+}
+
+impl PonticBaseKind {
+    pub const ALL: [Self; 3] = [Self::Ovate, Self::ModifiedRidgeLap, Self::Sanitary];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ovate => "Ovate",
+            Self::ModifiedRidgeLap => "Modified ridge-lap",
+            Self::Sanitary => "Sanitary",
+        }
+    }
+}
+
+/// The user's pontic base settings: base style and gingiva clearance in millimetres
+/// (default 0.0 mm contact, range -0.3..=0.5; negative means slight pressure).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PonticBaseDesign {
+    pub kind: PonticBaseKind,
+    pub clearance: f64,
+}
+
+impl Default for PonticBaseDesign {
+    fn default() -> Self {
+        Self {
+            kind: PonticBaseKind::default(),
+            clearance: 0.0,
+        }
+    }
+}
+
+impl PonticBaseDesign {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One handle of an edited margin line.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MarginControl {
+    pub point: DVec3,
+    /// The user placed the handle here, so a later edit must not snap it to the ridge.
+    pub pinned: bool,
+    /// Whether the margin arriving at this handle follows the ridge.
+    pub snap_segment: bool,
 }
 
 /// The tooth's contact targets, in millimetres of signed distance (negative = into the other
@@ -159,6 +223,26 @@ mod tests {
     }
 
     #[test]
+    fn margin_controls_are_optional_and_round_trip() {
+        let old: ToothDesign =
+            serde_json::from_str(r#"{"margin":[[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]]}"#)
+                .unwrap();
+        assert!(old.margin_controls.is_empty());
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("margin_controls"), "{text}");
+        let edited = ToothDesign {
+            margin_controls: vec![MarginControl {
+                point: DVec3::new(1.0 / 3.0, 0.0, -0.3),
+                pinned: true,
+                snap_segment: false,
+            }],
+            ..old
+        };
+        let text = serde_json::to_string(&edited).unwrap();
+        assert_eq!(serde_json::from_str::<ToothDesign>(&text).unwrap(), edited);
+    }
+
+    #[test]
     fn contacts_are_left_out_at_their_defaults_and_round_trip() {
         let tooth = ToothDesign {
             insertion_axis: Some(DVec3::Z),
@@ -210,6 +294,37 @@ mod tests {
             AnatomyDesign {
                 height: 1.2,
                 ..AnatomyDesign::default()
+            }
+        );
+    }
+
+    #[test]
+    fn pontic_base_is_left_out_at_default_and_round_trips() {
+        let tooth = ToothDesign {
+            insertion_axis: Some(DVec3::Z),
+            ..ToothDesign::default()
+        };
+        let text = serde_json::to_string(&tooth).unwrap();
+        assert!(!text.contains("pontic_base"), "{text}");
+        let old: ToothDesign = serde_json::from_str(r#"{"insertion_axis":[0.0,0.0,1.0]}"#).unwrap();
+        assert!(old.pontic_base.is_default());
+        let tooth = ToothDesign {
+            pontic_base: PonticBaseDesign {
+                kind: PonticBaseKind::Ovate,
+                clearance: -0.15,
+            },
+            ..tooth
+        };
+        let text = serde_json::to_string(&tooth).unwrap();
+        assert!(text.contains("pontic_base"), "{text}");
+        assert_eq!(serde_json::from_str::<ToothDesign>(&text).unwrap(), tooth);
+        let partial: ToothDesign =
+            serde_json::from_str(r#"{"pontic_base":{"kind":"sanitary"}}"#).unwrap();
+        assert_eq!(
+            partial.pontic_base,
+            PonticBaseDesign {
+                kind: PonticBaseKind::Sanitary,
+                clearance: 0.0,
             }
         );
     }

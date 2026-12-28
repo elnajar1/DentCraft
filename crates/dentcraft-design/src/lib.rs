@@ -1,13 +1,16 @@
-//! Insertion axes, undercut maps, crown intaglio surfaces and bridge connector checks. Geometry
-//! uses `f64`, distances are millimetres, and angles in the public API are degrees.
+//! Insertion axes, undercut maps, crown intaglio surfaces, pontic bases and bridge connector checks.
+//! Geometry uses `f64`, distances are millimetres, and angles in the public API are degrees.
 
 pub mod axis;
+pub mod case_export;
 pub mod connector;
 pub mod crown;
 pub mod error;
 pub mod inner;
+pub mod pontic;
 pub mod quality;
 pub mod synthetic;
+pub mod thickness;
 
 mod geometry;
 mod margin_overhang;
@@ -23,6 +26,7 @@ pub use axis::{
     best_insertion_axis_with_margin, best_insertion_axis_with_margin_and_params,
     best_insertion_axis_with_params, undercut_map, undercut_map_with_params,
 };
+pub use case_export::{MAX_SIMPLIFY_ERROR_MM, SavedCaseBuildOptions, build_saved_case_package};
 pub use connector::{
     CONNECTOR_MARGINAL_FACTOR, ConnectorCheck, ConnectorMeasureParams, ConnectorMeasurement,
     ConnectorSlice, ConnectorStatus, check_connector_area, check_connector_area_with_params,
@@ -31,15 +35,23 @@ pub use connector::{
     measure_units_connector_area_with_params, meshes_touch,
 };
 pub use contacts::{
-    AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, adapt_to_neighbours, signed_distance_map,
+    AdaptParams, AdaptReport, CONTACT_TOLERANCE_MM, NEIGHBOUR_BEHIND_EXTREME_MM,
+    NEIGHBOUR_BELOW_MARGIN_MM, NEIGHBOUR_BESIDE_CROWN_MM, NEIGHBOUR_BEYOND_EXTREME_MM,
+    NEIGHBOUR_EXCLUDE_MM, NEIGHBOUR_KEEP_MM, NEIGHBOUR_MARGIN_GROW_MM, adapt_to_neighbours,
+    antagonist_near, crop_neighbours, signed_distance_at, signed_distance_map,
 };
 pub use crown::contacts;
 pub use crown::{
-    Crown, CrownParams, CrownPlacement, CrownReport, auto_placement, build_crown,
-    original_size_placement,
+    Crown, CrownParams, CrownPlacement, CrownReport, MIN_LEDGE_OVERRIDE, auto_placement,
+    build_crown, original_size_placement,
 };
 pub use error::DesignError;
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
+pub use pontic::{
+    GINGIVA_LATERAL_PAD_MM, PONTIC_CLEARANCE_MAX_MM, PONTIC_CLEARANCE_MIN_MM, PonticBase,
+    PonticBaseParams, PonticBaseReport, PonticBaseType, PonticGap, SANITARY_GAP_MM,
+    crop_gingiva_patch, place_pontic_template, pontic_base, pontic_base_profile_relief,
+};
 pub use quality::{
     CERVICAL_RAMP_MM, CheckKind, CheckStatus, DEFAULT_MIN_CONNECTOR_AREA_MM2,
     DEFAULT_MIN_THICKNESS_MM, MARGIN_FIT_FAIL_MM, MARGIN_FIT_PASS_MM, QualityCheck, QualityInput,
@@ -47,10 +59,17 @@ pub use quality::{
     check_self_intersections, check_single_component, check_watertight, crown_margin_points,
 };
 pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
+pub use thickness::{
+    CrownThicknessQuery, THICKNESS_TOLERANCE_MM, ThicknessMeasurement, ThicknessSample,
+    crown_thickness_map, signed_wall_thickness_at, wall_thickness_map,
+};
 
 pub mod margin;
 pub mod orient;
-pub use margin::{Margin, MarginTracer, PROPOSAL_MARGIN_LENGTH_MM};
+pub use margin::{
+    Margin, MarginSection, MarginTracer, PROPOSAL_MARGIN_LENGTH_MM, RIDGE_SNAP_RADIUS_MM,
+    TraceWaypoint, margin_section,
+};
 pub use orient::{JawFrame, arch_front, jaw_frame, occlusal_direction};
 pub use synthetic::{FinishLine, ToothParams, prepared_tooth};
 

@@ -1,4 +1,4 @@
-//! The DentCraft case model: teeth, restorations, scans, materials and design reports.
+//! The DentCraft case model: teeth, restorations, pontic bases, scans, materials and design reports.
 
 mod case;
 mod design;
@@ -7,13 +7,14 @@ mod report;
 mod tooth;
 
 pub use case::{
-    Case, CaseFileError, CaseIssue, Connector, QualityOverride, RestorationKind, Scan, ScanRole,
-    Unit,
+    Case, CaseFileError, CaseIssue, CaseRepair, Connector, QualityOverride, RestorationKind, Scan,
+    ScanRole, Unit,
 };
 pub use design::{
-    AnatomyDesign, ContactDesign, Design, InnerSurfaceOverrides, JawFrame, ToothDesign,
+    AnatomyDesign, ContactDesign, Design, InnerSurfaceOverrides, JawFrame, MarginControl,
+    PonticBaseDesign, PonticBaseKind, ToothDesign,
 };
-pub use material::Material;
+pub use material::{InvalidMaterial, Material};
 pub use report::{
     AnatomyParameters, ConnectorReport, ContactParameters, DEFAULT_MARGIN_THICKNESS_MM,
     DEFAULT_SEAL_GAP_MM, DEFAULT_THICKNESS_RAMP_MM, DEFAULT_TRANSITION_WIDTH_MM, DesignReport,

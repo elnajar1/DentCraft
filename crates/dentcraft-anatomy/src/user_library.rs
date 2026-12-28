@@ -69,13 +69,16 @@ const ROWS: usize = 58;
 /// Taubin smoothing iterations over the resampled crown.
 const SMOOTHING: u32 = 30;
 /// Smallest cosine, between a face's normal and the ray to it from the radial pole, that the
-/// radial repair leaves. `dentcraft_design::build_crown` needs it above 0; the margin survives
+/// radial repair aims for. `dentcraft_design::build_crown` needs it above 0; the margin survives
 /// the crown's placement on a die and its thickening.
 const RADIAL_MARGIN: f64 = 0.05;
+/// Smallest strictly positive cosine accepted when [`RADIAL_MARGIN`] cannot be reached within
+/// the move or round budget.
+const RADIAL_ACCEPT_MARGIN: f64 = 1e-3;
 /// Smoothing rounds the radial repair may take.
-const REPAIR_ROUNDS: usize = 400;
+const REPAIR_ROUNDS: usize = 800;
 /// Largest vertex move (template millimetres) the radial repair may make before it gives up.
-const REPAIR_MAX_MOVE: f64 = 1.0;
+const REPAIR_MAX_MOVE: f64 = 2.0;
 
 /// A tooth library that failed to load or could not build a crown.
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +99,18 @@ pub struct RadialRepair {
     pub faces: usize,
     /// Largest distance a vertex moved, template millimetres.
     pub largest_move: f64,
+}
+
+impl RadialRepair {
+    /// The note to show the user when the repair moved the tooth's surface noticeably.
+    pub fn note(&self) -> Option<String> {
+        (self.largest_move >= 0.01).then(|| {
+            format!(
+                "Library crown smoothed locally (up to {:.2} mm) to remove overhang.",
+                self.largest_move
+            )
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -344,11 +359,7 @@ fn open_crown(mesh: &TriMesh) -> Option<(TriMesh, Vec<u32>)> {
     }
     // Closed with a fan over its cervical line, an outward crown has a positive volume.
     let fan = |crown: &TriMesh, l: &[u32]| {
-        let c = l
-            .iter()
-            .map(|&v| crown.positions[v as usize])
-            .sum::<DVec3>()
-            / l.len() as f64;
+        let c = cervical_area_centroid(crown, l);
         let mut closed = crown.clone();
         let ci = closed.positions.len() as u32;
         closed.positions.push(c);
@@ -374,13 +385,8 @@ fn build_open(
     p: &CrownParams,
 ) -> Result<(CrownTemplate, RadialRepair), String> {
     let at = |crown: &TriMesh, v: u32| crown.positions[v as usize];
-    let (clo, chi) = cervical
-        .iter()
-        .map(|&v| at(&crown, v))
-        .fold((DVec3::MAX, DVec3::MIN), |(lo, hi), q| {
-            (lo.min(q), hi.max(q))
-        });
-    let (cx, cy) = ((clo.x + chi.x) / 2.0, (clo.y + chi.y) / 2.0);
+    let centre = cervical_area_centroid(&crown, &cervical);
+    let (cx, cy) = (centre.x, centre.y);
     let angle = |q: DVec3| (q.x - cx).atan2(q.y - cy);
     // Seen from occlusal the outward crown's cervical line runs counter-clockwise, its angle
     // from +Y (facial) towards +X falling steadily.
@@ -651,15 +657,61 @@ fn build(
     ))
 }
 
-/// The point `dentcraft_design::build_crown` sees a crown's faces from: 0.01 mm below the
-/// centre (vertex mean) of its cervical loop.
-pub fn radial_pole(mesh: &TriMesh, cervical: &[u32]) -> DVec3 {
-    cervical
+/// Area centroid of the cervical outline in XY with edge-length-weighted Z, falling back to
+/// unweighted vertex mean when the projected polygon is degenerate.
+fn cervical_area_centroid(mesh: &TriMesh, cervical: &[u32]) -> DVec3 {
+    let pts: Vec<DVec3> = cervical
         .iter()
-        .map(|&v| mesh.positions[v as usize])
-        .sum::<DVec3>()
-        / cervical.len().max(1) as f64
-        - DVec3::Z * 0.01
+        .filter_map(|&v| mesh.positions.get(v as usize).copied())
+        .filter(|p| p.is_finite())
+        .collect();
+    if pts.is_empty() {
+        return DVec3::ZERO;
+    }
+    let mean = pts.iter().copied().sum::<DVec3>() / pts.len() as f64;
+    if pts.len() < 3 {
+        return mean;
+    }
+    let mut area2 = 0.0;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    let mut z_sum = 0.0;
+    let mut perimeter = 0.0;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let cross = a.x * b.y - b.x * a.y;
+        area2 += cross;
+        cx += (a.x + b.x) * cross;
+        cy += (a.y + b.y) * cross;
+        let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+        z_sum += 0.5 * (a.z + b.z) * len;
+        perimeter += len;
+    }
+    let (x, y) = if area2.is_finite() && area2.abs() >= 1e-12 {
+        let x = cx / (3.0 * area2);
+        let y = cy / (3.0 * area2);
+        if x.is_finite() && y.is_finite() {
+            (x, y)
+        } else {
+            (mean.x, mean.y)
+        }
+    } else {
+        (mean.x, mean.y)
+    };
+    let z = if perimeter.is_finite() && perimeter >= 1e-12 {
+        let z = z_sum / perimeter;
+        if z.is_finite() { z } else { mean.z }
+    } else {
+        mean.z
+    };
+    DVec3::new(x, y, z)
+}
+
+/// The point `dentcraft_design::build_crown` sees a crown's faces from: 0.01 mm below the
+/// area centroid of its cervical outline.
+pub fn radial_pole(mesh: &TriMesh, cervical: &[u32]) -> DVec3 {
+    cervical_area_centroid(mesh, cervical) - DVec3::Z * 0.01
 }
 
 /// Faces that are degenerate or whose normal makes a cosine of at most `margin` with the ray
@@ -677,17 +729,72 @@ pub fn radially_failing(mesh: &TriMesh, pole: DVec3, margin: f64) -> Vec<usize> 
         .collect()
 }
 
-/// Smooths the neighbourhood of the faces failing the radial test until none fails with
-/// [`RADIAL_MARGIN`]; the cervical line stays fixed. Bounded by [`REPAIR_ROUNDS`] and
-/// [`REPAIR_MAX_MOVE`].
+/// Pushes free vertices of radially failing faces along the linear gradient of the signed
+/// tetrahedron volume `det(p0 - pole, p1 - pole, p2 - pole)` to unfold small creases or
+/// overhanging slopes adjacent to locked vertices.
+fn unfold_radial_faces(
+    mesh: &mut TriMesh,
+    bad: &[usize],
+    locked: &[bool],
+    pole: DVec3,
+    target_cos: f64,
+) {
+    for &f in bad {
+        let tri = mesh.triangles[f];
+        let q = tri.map(|v| mesh.positions[v as usize] - pole);
+        let cross = (q[1] - q[0]).cross(q[2] - q[0]);
+        let cross_len = cross.length();
+        let centroid_len = ((q[0] + q[1] + q[2]) / 3.0).length();
+        if !cross_len.is_finite() || !centroid_len.is_finite() || centroid_len < 1e-12 {
+            continue;
+        }
+        let value = cross.dot(q[0]);
+        let target = cross_len.max(1e-12) * centroid_len * target_cos;
+        if value >= target {
+            continue;
+        }
+        let mut grads = [DVec3::ZERO; 3];
+        for k in 0..3 {
+            if !locked[tri[k] as usize] {
+                grads[k] = q[(k + 1) % 3].cross(q[(k + 2) % 3]);
+            }
+        }
+        let norm_sq: f64 = grads.iter().map(|g| g.length_squared()).sum();
+        if norm_sq < 1e-24 {
+            continue;
+        }
+        let raw_scale = 0.5 * (target - value) / norm_sq;
+        let max_grad = grads.iter().map(|g| g.length()).fold(0.0, f64::max);
+        let scale = if max_grad * raw_scale > 0.05 {
+            0.05 / max_grad
+        } else {
+            raw_scale
+        };
+        for (&idx, &grad) in tri.iter().zip(&grads) {
+            let v = idx as usize;
+            if !locked[v] {
+                mesh.positions[v] += grad * scale;
+            }
+        }
+    }
+}
+
+/// Smooths and unfolds the neighbourhood of the faces failing the radial test until none fails
+/// with [`RADIAL_MARGIN`] (or at least [`RADIAL_ACCEPT_MARGIN`] within the move budget); the
+/// cervical line stays fixed. Bounded by [`REPAIR_ROUNDS`] and [`REPAIR_MAX_MOVE`].
 pub(crate) fn repair_radial(mesh: &mut TriMesh, cervical: &[u32]) -> Result<RadialRepair, String> {
+    if mesh.is_empty() {
+        return Ok(RadialRepair::default());
+    }
     let pole = radial_pole(mesh, cervical);
     let faces = radially_failing(mesh, pole, 0.0).len();
     let original = mesh.positions.clone();
     let adjacency = mesh.vertex_adjacency();
     let mut locked = vec![false; original.len()];
     for &v in cervical {
-        locked[v as usize] = true;
+        if let Some(slot) = locked.get_mut(v as usize) {
+            *slot = true;
+        }
     }
     let largest = |mesh: &TriMesh| {
         mesh.positions
@@ -696,13 +803,19 @@ pub(crate) fn repair_radial(mesh: &mut TriMesh, cervical: &[u32]) -> Result<Radi
             .map(|(a, b)| a.distance(*b))
             .fold(0.0, f64::max)
     };
-    for _ in 0..REPAIR_ROUNDS {
+    let mut best_valid: Option<(Vec<DVec3>, f64)> = None;
+    for round in 0..REPAIR_ROUNDS {
+        let cur_move = largest(mesh);
         let bad = radially_failing(mesh, pole, RADIAL_MARGIN);
         if bad.is_empty() {
             return Ok(RadialRepair {
                 faces,
-                largest_move: largest(mesh),
+                largest_move: cur_move,
             });
+        }
+        let strict_bad = radially_failing(mesh, pole, RADIAL_ACCEPT_MARGIN);
+        if strict_bad.is_empty() && cur_move <= REPAIR_MAX_MOVE {
+            best_valid = Some((mesh.positions.clone(), cur_move));
         }
         let mut region = vec![false; original.len()];
         for &f in &bad {
@@ -710,7 +823,14 @@ pub(crate) fn repair_radial(mesh: &mut TriMesh, cervical: &[u32]) -> Result<Radi
                 region[v as usize] = true;
             }
         }
-        for _ in 0..2 {
+        let rings = if round < 200 {
+            2
+        } else if round < 450 {
+            3
+        } else {
+            4
+        };
+        for _ in 0..rings {
             let ring: Vec<u32> = (0..region.len() as u32)
                 .filter(|&v| region[v as usize])
                 .collect();
@@ -729,9 +849,28 @@ pub(crate) fn repair_radial(mesh: &mut TriMesh, cervical: &[u32]) -> Result<Radi
             let mean = ring.iter().map(|&w| old[w as usize]).sum::<DVec3>() / ring.len() as f64;
             mesh.positions[v] = old[v].lerp(mean, 0.5);
         }
+        if round >= 20 && !strict_bad.is_empty() {
+            unfold_radial_faces(mesh, &strict_bad, &locked, pole, RADIAL_ACCEPT_MARGIN * 2.0);
+        }
         if largest(mesh) > REPAIR_MAX_MOVE {
             break;
         }
+    }
+    let final_move = largest(mesh);
+    if final_move <= REPAIR_MAX_MOVE
+        && radially_failing(mesh, pole, RADIAL_ACCEPT_MARGIN).is_empty()
+    {
+        return Ok(RadialRepair {
+            faces,
+            largest_move: final_move,
+        });
+    }
+    if let Some((positions, largest_move)) = best_valid {
+        mesh.positions = positions;
+        return Ok(RadialRepair {
+            faces,
+            largest_move,
+        });
     }
     Err(format!(
         "{faces} faces are seen from behind from the crown's axis; smoothing them away would \

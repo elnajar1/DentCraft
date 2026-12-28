@@ -15,6 +15,10 @@ Third-party material
 
 Software dependencies are listed in Cargo.lock and keep their own licences.
 
+Mesh booleans use the Manifold library (https://github.com/elalish/manifold), Copyright (c) the
+Manifold authors, licensed under the Apache License, Version 2.0, through the manifold3d Rust
+binding (manifold-csg 0.5.1).
+
 The application's UI colour tokens, type scale and layout conventions (toolbar, browser
 panels) are adapted from SolidCraft (https://github.com/tangency-labs/solidcraft), Copyright (c)
 2026 SolidCraft contributors, licensed under the Apache License, Version 2.0. Text colours were

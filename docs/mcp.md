@@ -40,7 +40,7 @@ or pass `tooth_library` to `open_case`.
 | `set_margin_points` | Trace (`"trace"`) or directly snap (`"follow"`) an explicit closed loop of margin points | `tooth`, `points_mm[]`, `mode` (optional) |
 | `set_parameter` | Update cement gap, seal band, thickness, contacts, anatomy factors or material preset (clamped to material ranges) | `tooth`, `parameter`, `value` / `string_value` |
 | `design_crown` | Run insertion axis, inner surface, library/parametric crown build and optional contact adaptation | `tooth`, `insertion_axis` (optional), `prep_seed_mm` (optional), `adapt_contacts` (optional), `grid_step_mm` (optional) |
-| `design_bridge` | Inspect bridge readiness and connector area requirements (full bridge geometry lands in Phase 4) | `teeth[]` (optional) |
+| `design_bridge` | Design one connected bridge end to end: common insertion axis, abutment crowns, pontics with shaped bases and the connector area check (see [Bridges and pontics](#bridges-and-pontics)) | `teeth[]`, `common_axis`, `insertion_axis`, `adapt_contacts`, `grid_step_mm` (all optional) |
 | `measure` | Measure size, area, volume, watertight status, boundary loops, non-manifold edges, min wall thickness and connector limits | `target` (`crown`/`inner_surface`/`scan`/`file`), `tooth`, `scan_role`, `path` |
 | `export_stl` | Write a designed crown, inner surface or scan to `.stl` (or `.ply`/`.obj`) | `path`, `tooth`, `target` |
 | `screenshot` | Render the scene (scans, margins, crowns) to a PNG image via `dentcraft-render` | `output_path`, `view`, `width`, `height`, `theme`, `focus_tooth` |
@@ -62,7 +62,39 @@ or pass `tooth_library` to `open_case`.
 | `cusp_height` | `0.3` – `2.0` | factor |
 | `wear` | `0.0` – `1.0` | factor |
 | `rotation_deg` | `-90.0` – `+90.0` | `deg` |
-| `material` | `zirconia`, `lithium_disilicate`, `pmma`, `wax` | preset |
+| `material` | `zirconia` (3Y), `zirconia_4y`, `zirconia_5y`, `lithium_disilicate`, `printed_resin`, `pmma`, `wax` | preset |
+| `pontic_base` (pontic units, `string_value`) | `ovate`, `modified_ridge_lap` (default), `sanitary` | preset |
+| `pontic_clearance` (pontic units) | `-0.3` – `+0.5` (negative presses into the tissue; added to the 2 mm gap of a sanitary base) | `mm` |
+
+## Bridges and pontics
+
+The bridge workflow of the app, driven headlessly:
+
+1. **Units and connectors** — `open_case` with `units` (`crown` abutments and `pontic` units) and
+   `connectors`. A pontic connects itself to adjacent crown, coping and pontic units. Each pair in
+   `connectors` goes through the same check as the app: the two teeth must be adjacent in one arch
+   and both must be crown, coping or pontic units, otherwise `open_case` fails with the reason and
+   no case is opened.
+2. **Margins** — `detect_margin` or `set_margin_points` on every crown abutment.
+3. **Pontic base** — optionally `set_parameter` `pontic_base` and `pontic_clearance` on each pontic.
+4. **`design_bridge`** — for one connected bridge (`teeth`, or the case's first bridge):
+   - finds one **common insertion axis** over all crown abutments (the best low-undercut axis, or
+     `insertion_axis` used as given; `common_axis: false` designs each abutment as `design_crown`
+     does, on its stored axis or its own best axis);
+   - designs each **abutment crown** on that axis, as `design_crown` does;
+   - places each **pontic** in its gap between its neighbours and shapes its base against the
+     gingiva under it at the chosen clearance;
+   - measures every **connector**'s minimum cross-section against the material minimum
+     (`status` `ok`, `marginal` within 10 % above it, `below_minimum`, or `error`).
+
+   The result lists `common_axis` (axis, undercut area, draft, margin overhang, tilt), `units`
+   (size, volume, and for pontics the measured `pontic_base` clearance) and `connector_checks`.
+   Its `status` is `designed`, `connector_below_minimum` or `connector_error`; a connector below
+   the minimum is reported, not refused, as in the app.
+5. **Export** — `measure` and `export_stl` with `target: "crown"` work on every unit, pontics
+   included. A single merged bridge STL is not available over MCP yet.
+
+Bridge abutments other than crowns (copings) are refused by `design_bridge` with a clear error.
 
 ## Client configuration
 

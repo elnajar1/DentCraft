@@ -30,7 +30,7 @@ about-website = 4kdental.com/DentCraft
 about-github = GitHub repository
 about-updates = Check for updates
 about-credits-heading = Credits
-about-credits-crates = Built with Rust, eframe/egui, wgpu, glam, spade, rayon, fluent-bundle and resvg. UI design tokens and icons adapted from SolidCraft (Apache-2.0).
+about-credits-crates = Built with Rust, eframe/egui, wgpu, glam, spade, rayon, fluent-bundle, resvg and Manifold (Apache-2.0, mesh booleans). UI design tokens and icons adapted from SolidCraft (Apache-2.0).
 about-credits-library = Tooth library: { $library } (parametric fallback from public dental anatomy literature).
 about-brand-note = 4K Dental Models marks are trademarks of 4K Dental Models (all rights reserved; excluded from MIT/Apache-2.0).
 about-disclaimer = Research software — not a cleared or certified medical device.
@@ -130,6 +130,8 @@ scan-loading = Loading…
 scan-opacity = Opacity
 # $count is already formatted with thousands separators.
 scan-triangles = { $count } triangles
+# $count is already formatted with thousands separators.
+scan-collapsed-dropped = Collapsed faces dropped on import: { $count }
 role-upper = Upper jaw
 role-lower = Lower jaw
 role-upper-pre-op = Upper jaw (pre-op)

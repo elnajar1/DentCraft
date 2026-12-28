@@ -404,6 +404,8 @@ pub struct InnerStep {
     repaint: Option<egui::Context>,
     /// The latest surface computed for each tooth and what it was computed from.
     built: BTreeMap<Fdi, (Key, Arc<InnerSurface>)>,
+    /// The preparation region inside the margin for each built tooth, kept for colour maps.
+    preps: BTreeMap<Fdi, Arc<Prep>>,
 }
 
 impl InnerStep {
@@ -424,7 +426,18 @@ impl InnerStep {
             error: None,
             repaint,
             built: BTreeMap::new(),
+            preps: BTreeMap::new(),
         }
+    }
+
+    /// The preparation region of `tooth`, while its stored margin still matches what it was
+    /// built on. Kept for every built tooth so colour maps work at any step after Anatomy.
+    pub(crate) fn built_prep(&self, design: &Design, tooth: Fdi) -> Option<Arc<Prep>> {
+        let margin = design.teeth.get(&tooth)?.margin.as_ref()?;
+        self.preps
+            .get(&tooth)
+            .filter(|p| p.margin == *margin)
+            .cloned()
     }
 
     /// The latest inner surface computed for `tooth`, while its margin, axis and parameters in
@@ -438,6 +451,18 @@ impl InnerStep {
     ) -> Option<Arc<InnerSurface>> {
         let (key, surface) = self.built.get(&tooth)?;
         (Key::of(design, material, tooth).as_ref() == Some(key)).then(|| surface.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_built_for_test(
+        &mut self,
+        design: &Design,
+        material: &Material,
+        tooth: Fdi,
+        surface: Arc<InnerSurface>,
+    ) {
+        let key = Key::of(design, material, tooth).expect("a margin and an axis");
+        self.built.insert(tooth, (key, surface));
     }
 
     /// Forgets the open case's surface, jobs and error; keeps the Section toggle.
@@ -489,8 +514,9 @@ impl InnerStep {
     /// What the step panel shows for `tooth`.
     pub fn card(&self, design: &Design, material: &Material, tooth: Fdi) -> InnerCard {
         let stored = design.teeth.get(&tooth);
-        let overrides = stored.map(|t| t.inner_surface).unwrap_or_default();
-        let params = resolve(material, &overrides);
+        let default_overrides = InnerSurfaceOverrides::default();
+        let overrides = stored.map_or(&default_overrides, |t| &t.inner_surface);
+        let params = resolve(material, overrides);
         let current = self.wanted.as_ref().is_some_and(|k| k.tooth == tooth);
         InnerCard {
             tooth,
@@ -498,7 +524,7 @@ impl InnerStep {
             has_axis: stored.is_some_and(|t| t.insertion_axis.is_some()),
             values: InnerParam::ALL.map(|p| p.get(&params)),
             ranges: InnerParam::ALL.map(|p| p.range_for(material)),
-            param_overridden: InnerParam::ALL.map(|p| p.is_overridden(&overrides)),
+            param_overridden: InnerParam::ALL.map(|p| p.is_overridden(overrides)),
             overridden: !overrides.is_empty(),
             section: self.section,
             busy: (current && self.busy()).then_some("Computing inner surface…"),
@@ -548,7 +574,8 @@ impl InnerStep {
             self.running = false;
             match message {
                 Ok(o) => {
-                    self.prep = Some(o.prep);
+                    self.prep = Some(o.prep.clone());
+                    self.preps.insert(o.key.tooth, o.prep);
                     self.built
                         .insert(o.key.tooth, (o.key.clone(), o.surface.clone()));
                     if Some(&o.key) == self.wanted.as_ref() {
@@ -681,8 +708,8 @@ mod tests {
         let over = InnerSurfaceOverrides {
             cement_gap: Some(0.07),
             seal_gap: Some(0.01),
-            seal_width: None,
             transition_width: Some(1.2),
+            ..InnerSurfaceOverrides::default()
         };
         let p = resolve(&material, &over);
         assert_eq!(

@@ -200,12 +200,16 @@ impl DentCraftMcp {
         self.run_engine(|e| e.design_crown(args)).await
     }
 
-    /// Report bridge readiness and connector constraints (full bridge geometry lands in Phase 4).
+    /// Design one connected bridge end to end: common axis, abutment crowns, pontics, connectors.
     #[tool(
         name = "design_bridge",
-        description = "Inspect or run bridge design for connected units. Full bridge geometry \
-                       (common axis, pontic base, connectors and merged STL) lands in Phase 4; \
-                       returns structured status, units, connectors and material minimum area (mm2)."
+        description = "Design one connected bridge end to end, as the app does: one common \
+                       insertion axis across the crown abutments (searched, or fixed with \
+                       insertion_axis; common_axis false designs each abutment as design_crown does), each \
+                       abutment crown, each pontic placed in its gap with its base shaped against \
+                       the gingiva (set_parameter pontic_base / pontic_clearance), and the \
+                       connector cross-section check against the material minimum (mm2). Units \
+                       export one by one with export_stl target crown."
     )]
     pub async fn design_bridge(
         &self,
@@ -466,16 +470,17 @@ mod tests {
             crown_json["triangles"].as_u64().unwrap() as usize
         );
 
-        // 8. design_bridge reports structured Phase 4 status
+        // 8. design_bridge refuses teeth that are not one connected bridge
         let bridge_res = server
             .design_bridge(Parameters(DesignBridgeArgs {
                 teeth: vec![35, 36, 37],
+                ..DesignBridgeArgs::default()
             }))
             .await
             .unwrap();
-        let bridge_json = extract_json(&bridge_res);
-        assert_eq!(bridge_json["status"], "not_implemented_phase4");
-        assert_eq!(bridge_json["min_connector_area_mm2"], 9.0);
+        assert_eq!(bridge_res.is_error, Some(true), "{bridge_res:?}");
+        let msg = extract_json(&bridge_res)["error"].to_string();
+        assert!(msg.contains("tooth 35 is not configured"), "{msg}");
 
         // 9. screenshot: assert valid PNG output unless the host genuinely has no GPU adapter
         let png_path = dir.join("crown_36.png");
@@ -565,6 +570,366 @@ mod tests {
         assert!(det_json["perimeter_mm"].as_f64().unwrap() > 10.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One lower scan holding two prepared stumps (teeth 34 and 36) 18 mm apart and a gingiva
+    /// ridge in the gap between them (tooth 35), with the stumps' margins.
+    fn three_unit_bridge_scan() -> (dentcraft_mesh::TriMesh, Vec<[f64; 3]>, Vec<[f64; 3]>) {
+        use glam::DVec3;
+        let stump = prepared_stump(&StumpParams::default()).unwrap();
+        let shifted = |dx: f64| {
+            let mut mesh = stump.mesh.clone();
+            for p in &mut mesh.positions {
+                p.x += dx;
+            }
+            let margin: Vec<[f64; 3]> = stump
+                .margin
+                .iter()
+                .map(|p| (*p + DVec3::new(dx, 0.0, 0.0)).to_array())
+                .collect();
+            (mesh, margin)
+        };
+        let (mut scan, margin_34) = shifted(-9.0);
+        let (right, margin_36) = shifted(9.0);
+        scan.merge(&right);
+        // Ridge crest along X between the plates (|x| <= 4), 0.4 mm above their tops.
+        let (nx, ny) = (32, 40);
+        let mut positions = Vec::new();
+        for iy in 0..=ny {
+            let fy = iy as f64 / ny as f64 * 2.0 - 1.0;
+            for ix in 0..=nx {
+                let fx = ix as f64 / nx as f64 * 2.0 - 1.0;
+                positions.push(DVec3::new(fx * 4.0, fy * 5.5, 0.3 + 0.4 * (1.0 - fy * fy)));
+            }
+        }
+        let cols = (nx + 1) as u32;
+        let mut triangles = Vec::new();
+        for iy in 0..ny as u32 {
+            for ix in 0..nx as u32 {
+                let a = iy * cols + ix;
+                triangles.push([a, a + 1, a + cols + 1]);
+                triangles.push([a, a + cols + 1, a + cols]);
+            }
+        }
+        scan.merge(&dentcraft_mesh::TriMesh::new(positions, triangles));
+        (scan, margin_34, margin_36)
+    }
+
+    fn bridge_case_args(scan_path: &std::path::Path, connectors: Vec<[u8; 2]>) -> OpenCaseArgs {
+        OpenCaseArgs {
+            name: Some("synthetic-bridge-34-36".into()),
+            material: Some("zirconia".into()),
+            scans: vec![ScanInput {
+                path: scan_path.display().to_string(),
+                role: "lower".into(),
+            }],
+            units: vec![
+                UnitInput {
+                    tooth: 34,
+                    kind: "crown".into(),
+                },
+                UnitInput {
+                    tooth: 35,
+                    kind: "pontic".into(),
+                },
+                UnitInput {
+                    tooth: 36,
+                    kind: "crown".into(),
+                },
+            ],
+            connectors,
+            ..OpenCaseArgs::default()
+        }
+    }
+
+    /// An agent drives a 3-unit bridge (two prepared stumps and a gap) through the MCP tools
+    /// alone: units and connectors, margins, pontic base style and clearance, one common
+    /// insertion axis, abutment crowns, a shaped pontic, the connector area check and the export
+    /// of every unit.
+    #[tokio::test]
+    async fn three_unit_bridge_designs_end_to_end_through_mcp_tools() {
+        let dir = temp_dir("bridge");
+        let (scan, margin_34, margin_36) = three_unit_bridge_scan();
+        let scan_path = dir.join("lower_bridge.stl");
+        save_mesh(&scan_path, &scan).unwrap();
+
+        let server = DentCraftMcp::new();
+        let open = server
+            .open_case(Parameters(bridge_case_args(
+                &scan_path,
+                vec![[34, 35], [35, 36]],
+            )))
+            .await
+            .unwrap();
+        assert_ne!(open.is_error, Some(true), "{open:?}");
+        assert_eq!(
+            extract_json(&open)["connectors"],
+            serde_json::json!([[34, 35], [35, 36]])
+        );
+
+        for (tooth, margin) in [(34, margin_34), (36, margin_36)] {
+            let res = server
+                .set_margin_points(Parameters(SetMarginPointsArgs {
+                    tooth,
+                    points_mm: margin,
+                    mode: Some("follow".into()),
+                }))
+                .await
+                .unwrap();
+            assert_ne!(res.is_error, Some(true), "{res:?}");
+        }
+
+        let base = server
+            .set_parameter(Parameters(SetParameterArgs {
+                tooth: Some(35),
+                parameter: "pontic_base".into(),
+                value: None,
+                string_value: Some("Sanitary".into()),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(base.is_error, Some(true), "{base:?}");
+        assert_eq!(extract_json(&base)["string_value"], "sanitary");
+        let clearance = server
+            .set_parameter(Parameters(SetParameterArgs {
+                tooth: Some(35),
+                parameter: "pontic_clearance".into(),
+                value: Some(0.9),
+                string_value: None,
+            }))
+            .await
+            .unwrap();
+        let clearance = extract_json(&clearance);
+        assert_eq!(clearance["clamped"], true);
+        assert_eq!(clearance["applied"], 0.5);
+
+        let bridge = server
+            .design_bridge(Parameters(DesignBridgeArgs {
+                adapt_contacts: Some(false),
+                grid_step_mm: Some(0.08),
+                ..DesignBridgeArgs::default()
+            }))
+            .await
+            .unwrap();
+        assert_ne!(bridge.is_error, Some(true), "{bridge:?}");
+        let bridge = extract_json(&bridge);
+        assert_eq!(bridge["teeth"], serde_json::json!([34, 35, 36]));
+
+        // One searched axis shared by both abutments, close to the stumps' common path (+Z).
+        let common = &bridge["common_axis"];
+        assert_eq!(common["fixed"], false);
+        assert_eq!(common["abutments"], serde_json::json!([34, 36]));
+        let axis: Vec<f64> = serde_json::from_value(common["axis"].clone()).unwrap();
+        assert!(axis[2] > 0.95, "common axis {axis:?}");
+        let units = bridge["units"].as_array().unwrap();
+        assert_eq!(units.len(), 3);
+        for unit in units.iter().filter(|u| u["kind"] == "crown") {
+            assert_eq!(unit["insertion_axis"], common["axis"], "{unit}");
+            assert_eq!(unit["closed"], true, "{unit}");
+        }
+
+        // The pontic is closed and its sanitary base keeps the 2 mm gap plus the clearance.
+        let pontic = units.iter().find(|u| u["tooth"] == 35).unwrap();
+        assert_eq!(pontic["kind"], "pontic");
+        assert_eq!(pontic["closed"], true, "{pontic}");
+        let base = &pontic["pontic_base"];
+        assert_eq!(base["kind"], "sanitary");
+        assert!((base["target_clearance_mm"].as_f64().unwrap() - 2.5).abs() < 1e-9);
+        assert!(
+            base["min_distance_mm"].as_f64().unwrap() >= 2.45,
+            "pontic base {base}"
+        );
+
+        // Both connectors are measured against the zirconia minimum.
+        let checks = bridge["connector_checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0]["teeth"], serde_json::json!([34, 35]));
+        assert_eq!(checks[1]["teeth"], serde_json::json!([35, 36]));
+        for check in checks {
+            assert_eq!(check["min_area_mm2"], 9.0);
+            let area = check["area_mm2"].as_f64().expect("measured area");
+            assert!(area.is_finite() && area >= 0.0, "{check}");
+            let status = check["status"].as_str().unwrap();
+            assert_eq!(status == "below_minimum", area < 9.0, "{check}");
+        }
+        let expected_status = if checks.iter().any(|c| c["status"] == "below_minimum") {
+            "connector_below_minimum"
+        } else {
+            "designed"
+        };
+        assert_eq!(bridge["status"], expected_status);
+
+        // Every unit, the pontic included, measures and exports like a crown.
+        let measured = extract_json(
+            &server
+                .measure(Parameters(MeasureArgs {
+                    tooth: Some(35),
+                    ..MeasureArgs::default()
+                }))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(measured["closed"], true);
+        for tooth in [34, 35, 36] {
+            let path = dir.join(format!("unit_{tooth}.stl"));
+            let res = server
+                .export_stl(Parameters(ExportStlArgs {
+                    path: path.display().to_string(),
+                    tooth: Some(tooth),
+                    target: Some("crown".into()),
+                    scan_role: None,
+                }))
+                .await
+                .unwrap();
+            assert_ne!(res.is_error, Some(true), "{res:?}");
+            assert!(load_mesh(&path).unwrap().is_closed());
+        }
+        let steps = extract_json(&server.list_steps().await.unwrap());
+        for id in ["insertion_axis", "pontic_base", "connectors"] {
+            let step = steps["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == id)
+                .unwrap_or_else(|| panic!("no {id} step in {steps}"));
+            assert_eq!(step["status"], "done", "{step}");
+        }
+
+        // A fixed common axis is used as given and reported as fixed.
+        let fixed = server
+            .design_bridge(Parameters(DesignBridgeArgs {
+                teeth: vec![36, 35, 34],
+                insertion_axis: Some([0.0, 0.0, 2.0]),
+                adapt_contacts: Some(false),
+                grid_step_mm: Some(0.08),
+                ..DesignBridgeArgs::default()
+            }))
+            .await
+            .unwrap();
+        assert_ne!(fixed.is_error, Some(true), "{fixed:?}");
+        let fixed = extract_json(&fixed);
+        assert_eq!(fixed["common_axis"]["fixed"], true);
+        assert_eq!(
+            fixed["common_axis"]["axis"],
+            serde_json::json!([0.0, 0.0, 1.0])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `open_case` connects units through `Case::set_connected`, so a connector the app would
+    /// refuse is refused with the reason, and no case is left open.
+    #[tokio::test]
+    async fn open_case_refuses_connectors_the_app_refuses() {
+        let server = DentCraftMcp::new();
+        let scan_path = std::path::Path::new("unused.stl");
+        // (connectors, kind of tooth 35: "" drops the unit, None keeps the pontic, message)
+        let cases = [
+            ([34, 36], None, "adjacent"),
+            ([35, 36], Some(""), "tooth 35 has no unit"),
+            ([35, 36], Some("inlay"), "tooth 35 is an inlay"),
+        ];
+        for (connector, unit_35, expected) in cases {
+            let mut args = bridge_case_args(scan_path, vec![connector]);
+            args.scans.clear();
+            match unit_35 {
+                Some("") => args.units.retain(|u| u.tooth != 35),
+                Some(kind) => args.units[1].kind = kind.into(),
+                None => {}
+            }
+            let res = server.open_case(Parameters(args)).await.unwrap();
+            assert_eq!(res.is_error, Some(true), "{expected}: {res:?}");
+            let msg = extract_json(&res)["error"].to_string();
+            assert!(msg.contains(expected), "{expected}: {msg}");
+            let info = server.case_info().await.unwrap();
+            assert_eq!(info.is_error, Some(true), "a refused case stays closed");
+        }
+    }
+
+    /// Bridge and pontic inputs that cannot apply fail with a clear error, before any geometry.
+    #[tokio::test]
+    async fn design_bridge_and_pontic_parameters_report_clear_errors() {
+        let server = DentCraftMcp::new();
+        let error = |res: CallToolResult| {
+            assert_eq!(res.is_error, Some(true), "{res:?}");
+            extract_json(&res)["error"].to_string()
+        };
+
+        // Three single crowns: no bridge, and no pontic to take pontic parameters.
+        let mut args = bridge_case_args(std::path::Path::new("unused.stl"), Vec::new());
+        args.scans.clear();
+        args.units[1].kind = "crown".into();
+        server.open_case(Parameters(args)).await.unwrap();
+        let msg = error(
+            server
+                .design_bridge(Parameters(DesignBridgeArgs::default()))
+                .await
+                .unwrap(),
+        );
+        assert!(msg.contains("the case has no bridge"), "{msg}");
+        let msg = error(
+            server
+                .set_parameter(Parameters(SetParameterArgs {
+                    tooth: Some(34),
+                    parameter: "pontic_clearance".into(),
+                    value: Some(0.1),
+                    string_value: None,
+                }))
+                .await
+                .unwrap(),
+        );
+        assert!(
+            msg.contains("applies to pontic units; tooth 34 is a crown"),
+            "{msg}"
+        );
+
+        // A pontic between two crowns joins them into one bridge [34, 35, 36].
+        let mut args = bridge_case_args(std::path::Path::new("unused.stl"), Vec::new());
+        args.scans.clear();
+        server.open_case(Parameters(args)).await.unwrap();
+        let msg = error(
+            server
+                .set_parameter(Parameters(SetParameterArgs {
+                    tooth: Some(35),
+                    parameter: "pontic_base".into(),
+                    value: None,
+                    string_value: Some("flat".into()),
+                }))
+                .await
+                .unwrap(),
+        );
+        assert!(msg.contains("unknown pontic base 'flat'"), "{msg}");
+        let msg = error(
+            server
+                .design_bridge(Parameters(DesignBridgeArgs {
+                    teeth: vec![34, 35],
+                    ..DesignBridgeArgs::default()
+                }))
+                .await
+                .unwrap(),
+        );
+        assert!(
+            msg.contains("[34, 35] are not one connected bridge (case bridges: [34, 35, 36])"),
+            "{msg}"
+        );
+        let msg = error(
+            server
+                .design_bridge(Parameters(DesignBridgeArgs {
+                    common_axis: Some(false),
+                    insertion_axis: Some([0.0, 0.0, 1.0]),
+                    ..DesignBridgeArgs::default()
+                }))
+                .await
+                .unwrap(),
+        );
+        assert!(msg.contains("needs common_axis true"), "{msg}");
+        let msg = error(
+            server
+                .design_bridge(Parameters(DesignBridgeArgs::default()))
+                .await
+                .unwrap(),
+        );
+        assert!(msg.contains("tooth 34 has no margin yet"), "{msg}");
     }
 
     #[test]
@@ -989,6 +1354,158 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A case file can carry a material thinner than the default 0.08 mm cervical ledge (or
+    /// the 0.04 mm floor of a ledge override). Building its crown must cap the ledge instead of
+    /// panicking in `f64::clamp` or rejecting the thicknesses.
+    #[tokio::test]
+    async fn thin_material_from_a_case_file_caps_the_ledge_instead_of_panicking() {
+        use dentcraft_case::{Case, Fdi, RestorationKind, Scan, ScanRole};
+        let dir = temp_dir("thin-material");
+        let stump = prepared_stump(&StumpParams::default()).unwrap();
+        save_mesh(&dir.join("lower.stl"), &stump.mesh).unwrap();
+        let mut case = Case::new("thin-material");
+        case.scans.push(Scan {
+            role: ScanRole::Lower,
+            file: "lower.stl".into(),
+        });
+        case.set_unit(Fdi::new(36).unwrap(), RestorationKind::Crown);
+        case.material.min_wall_thickness = 0.02;
+        case.material.min_occlusal_thickness = 0.03;
+        let case_path = dir.join("thin.dentcraft");
+        case.save(&case_path).unwrap();
+
+        let server = DentCraftMcp::new();
+        let opened = server
+            .open_case(Parameters(OpenCaseArgs {
+                case_file: Some(case_path.display().to_string()),
+                ..OpenCaseArgs::default()
+            }))
+            .await
+            .unwrap();
+        assert_ne!(opened.is_error, Some(true), "{opened:?}");
+        let margin_pts: Vec<[f64; 3]> = stump.margin.iter().map(|p| p.to_array()).collect();
+        let margin = server
+            .set_margin_points(Parameters(SetMarginPointsArgs {
+                tooth: 36,
+                points_mm: margin_pts,
+                mode: Some("follow".into()),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(margin.is_error, Some(true), "{margin:?}");
+
+        for ledge in [None, Some(0.06)] {
+            if let Some(value) = ledge {
+                let set = server
+                    .set_parameter(Parameters(SetParameterArgs {
+                        tooth: Some(36),
+                        parameter: "margin_thickness".into(),
+                        value: Some(value),
+                        string_value: None,
+                    }))
+                    .await
+                    .unwrap();
+                assert_ne!(set.is_error, Some(true), "{set:?}");
+            }
+            let built = server
+                .design_crown(Parameters(DesignCrownArgs {
+                    tooth: 36,
+                    insertion_axis: Some([0.0, 0.0, 1.0]),
+                    prep_seed_mm: None,
+                    adapt_contacts: Some(false),
+                    grid_step_mm: Some(0.1),
+                }))
+                .await
+                .unwrap();
+            let text = format!("{built:?}");
+            assert!(!text.contains("panic"), "ledge {ledge:?}: {text}");
+            assert!(
+                !text.contains("crown thicknesses"),
+                "ledge {ledge:?}: {text}"
+            );
+        }
+    }
+
+    /// A material minimum above the 3 mm cap of `set_parameter` keeps the minimum.
+    #[tokio::test]
+    async fn material_minimum_above_the_cap_does_not_panic_in_set_parameter() {
+        use dentcraft_case::{Case, Fdi, RestorationKind};
+        let dir = temp_dir("thick-material");
+        let mut case = Case::new("thick-material");
+        case.set_unit(Fdi::new(36).unwrap(), RestorationKind::Crown);
+        case.material.min_occlusal_thickness = 3.5;
+        let case_path = dir.join("thick.dentcraft");
+        case.save(&case_path).unwrap();
+
+        let server = DentCraftMcp::new();
+        server
+            .open_case(Parameters(OpenCaseArgs {
+                case_file: Some(case_path.display().to_string()),
+                ..OpenCaseArgs::default()
+            }))
+            .await
+            .unwrap();
+        let set = server
+            .set_parameter(Parameters(SetParameterArgs {
+                tooth: Some(36),
+                parameter: "min_occlusal_thickness".into(),
+                value: Some(1.0),
+                string_value: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(set.is_error, Some(true), "{set:?}");
+        assert_eq!(extract_json(&set)["applied"], 3.5);
+    }
+
+    /// A hand-edited case file with a duplicate unit, an impossible connector, a two-point
+    /// margin and a zero insertion axis opens repaired, listing the repairs; one with a zero
+    /// wall minimum is refused with an error that names the field.
+    #[tokio::test]
+    async fn damaged_case_file_opens_repaired_without_a_panic() {
+        let dir = temp_dir("damaged");
+        let case_path = dir.join("damaged.dentcraft");
+        std::fs::write(
+            &case_path,
+            r#"{"format":"dentcraft-case","version":2,"case":{"name":"damaged",
+    "units":[{"tooth":36,"kind":"crown"},{"tooth":36,"kind":"inlay"},{"tooth":37,"kind":"crown"}],
+    "connectors":[{"a":36,"b":38}],
+    "design":{"teeth":{"36":{"margin":[[0,0,0],[1,0,0]],"insertion_axis":[0,0,0]}}}}}"#,
+        )
+        .unwrap();
+        let server = DentCraftMcp::new();
+        let opened = server
+            .open_case(Parameters(OpenCaseArgs {
+                case_file: Some(case_path.display().to_string()),
+                ..OpenCaseArgs::default()
+            }))
+            .await
+            .unwrap();
+        assert_ne!(opened.is_error, Some(true), "{opened:?}");
+        let info = extract_json(&opened);
+        assert_eq!(info["repairs"].as_array().unwrap().len(), 4, "{info}");
+        assert_eq!(info["units"].as_array().unwrap().len(), 2, "{info}");
+        assert_eq!(info["connectors"].as_array().unwrap().len(), 0, "{info}");
+        assert_eq!(info["units"][0]["has_margin"], false, "{info}");
+        assert!(info["units"][0]["insertion_axis"].is_null(), "{info}");
+
+        let mut case = dentcraft_case::Case::new("zero-wall");
+        case.material.min_wall_thickness = 0.0;
+        case.save(&case_path).unwrap();
+        let refused = server
+            .open_case(Parameters(OpenCaseArgs {
+                case_file: Some(case_path.display().to_string()),
+                ..OpenCaseArgs::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        let text = format!("{refused:?}");
+        assert!(text.contains("min_wall_thickness"), "{text}");
+        assert!(!text.contains("panic"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
