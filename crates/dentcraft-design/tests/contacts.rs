@@ -257,6 +257,78 @@ fn impossible_occlusion_preserves_thickness() {
 }
 
 #[test]
+fn fold_limit_reports_the_remaining_distance() {
+    let (die, inner, crown, params) = scene();
+    let top = crown
+        .mesh
+        .positions
+        .iter()
+        .map(|p| p.z)
+        .fold(f64::NEG_INFINITY, f64::max);
+    // An opposing tooth sunk 0.5 mm into the occlusal table, moved by a falloff too
+    // narrow for it: centred it adapts, with its side wall over the cusp a fold stops it.
+    for (x, folds) in [(0.0, false), (2.0, true)] {
+        let mut crown = crown.clone();
+        let antagonist = tooth(DVec3::new(x, 0.0, top - 0.5 + 4.0), 16);
+        let report = adapt_to_neighbours(
+            &mut crown,
+            &inner,
+            &params,
+            &AdaptParams {
+                influence_radius: 0.3,
+                ..Default::default()
+            },
+            None,
+            None,
+            Some(&antagonist),
+        )
+        .unwrap();
+        let distance = report.min_occlusal_distance.unwrap();
+        assert!(report.thickness_ok);
+        if folds {
+            // The target is 0, so what remains is the penetration itself.
+            assert!((-0.5..-0.1).contains(&distance), "{report:?}");
+            assert_eq!(report.fold_shortfall, Some(-distance));
+        } else {
+            assert!(distance >= -0.001, "{report:?}");
+            assert_eq!(report.fold_shortfall, None);
+        }
+        verification::verify(&crown, &inner, &die, &params);
+    }
+}
+
+#[test]
+fn fold_limit_is_reported_when_thickness_binds_sooner() {
+    let (_, inner, mut crown, params) = scene();
+    let top = crown
+        .mesh
+        .positions
+        .iter()
+        .map(|p| p.z)
+        .fold(f64::NEG_INFINITY, f64::max);
+    // As on real crowns: the full move folds, and a smaller one is already too thin.
+    let antagonist = tooth(DVec3::new(2.0, 1.0, top - 2.5 + 4.0), 16);
+    let report = adapt_to_neighbours(
+        &mut crown,
+        &inner,
+        &params,
+        &AdaptParams {
+            influence_radius: 0.3,
+            ..Default::default()
+        },
+        None,
+        None,
+        Some(&antagonist),
+    )
+    .unwrap();
+    assert!(!report.thickness_ok);
+    assert_eq!(
+        report.fold_shortfall,
+        report.min_occlusal_distance.map(|d| -d)
+    );
+}
+
+#[test]
 fn no_scans_and_invalid_inputs_are_transactional() {
     let (_, inner, mut crown, params) = scene();
     let before = crown.mesh.positions.clone();
@@ -336,6 +408,7 @@ fn rotated_noisy_scene() {
     }
     die.axis = q * die.axis;
     inner.axis = q * inner.axis;
+    crown.radial_pole = q * crown.radial_pole;
     let report = adapt_to_neighbours(
         &mut crown,
         &inner,
@@ -763,6 +836,7 @@ fn disc_trim_oblique_plane_and_two_crown_separation() {
     }
     die.axis = q * die.axis;
     inner.axis = q * inner.axis;
+    crown.radial_pole = q * crown.radial_pole;
 
     let oblique_normal = (q * DVec3::new(0.92, 0.32, 0.22)).normalize();
     let peak = *crown.mesh.positions[offset..]
@@ -802,6 +876,7 @@ fn disc_trim_oblique_plane_and_two_crown_separation() {
     for p in &mut crown_b.mesh.positions {
         *p += shift;
     }
+    crown_b.radial_pole += shift;
     let plane_x = right_a - 0.12;
     let total_gap = 0.16;
     let center = DVec3::new(plane_x, 0.0, 3.0);

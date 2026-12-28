@@ -28,7 +28,7 @@ use dentcraft_case::{
 use dentcraft_design::{
     AdaptMode, AdaptParams, Crown, CrownParams as BuildParams, CuttingDisc, DesignError,
     ExclusionSphere, InnerSurface, adapt_to_neighbours_with_exclusions, exclusion_mask,
-    signed_distance_map, trim_with_disc,
+    fold_shortfall_note, signed_distance_map, trim_with_disc,
 };
 use dentcraft_mesh::{Bvh, TriMesh};
 use dentcraft_render::{DrawItem, MeshData, MeshId, Overlay, colormap};
@@ -66,6 +66,8 @@ pub struct ContactReport {
     /// Area of the moved outer surface, mm².
     pub moved_area: f64,
     pub thickness_ok: bool,
+    /// Distance still missing to a target because moving further would fold the crown, mm.
+    pub fold_shortfall: Option<f64>,
 }
 
 /// [`ContactReport`] as one line for logs: each distance in mm, or which side had nothing to
@@ -81,6 +83,9 @@ pub fn report_line(report: &ContactReport) -> String {
     );
     if let Some(disc) = report.disc_clearance {
         line.push_str(&format!(", disc clearance {disc:.3} mm"));
+    }
+    if let Some(shortfall) = report.fold_shortfall {
+        line += &format!(", {shortfall:.3} mm short of the target (fold limit)");
     }
     line
 }
@@ -115,7 +120,7 @@ pub struct ContactsCard {
     pub antagonist: bool,
     /// What the step is busy with.
     pub busy: Option<&'static str>,
-    /// Recoverable fallback note when adaptation would fold the crown.
+    /// Recoverable note when a fold prevented the adaptation or stopped it short of the target.
     pub note: Option<String>,
     pub error: Option<String>,
 }
@@ -574,6 +579,7 @@ fn adapt_result_to_outcome(
                 disc_clearance: None,
                 moved_area: r.moved_area,
                 thickness_ok: r.thickness_ok,
+                fold_shortfall: r.fold_shortfall,
             },
         })),
         Err(DesignError::CrownIntersection) => Ok(AdaptOutcome::Folded {
@@ -619,6 +625,7 @@ fn adapt_or_fallback(
                         disc_clearance: None,
                         moved_area: 0.0,
                         thickness_ok: true,
+                        fold_shortfall: None,
                     },
                 )
             }
@@ -1333,6 +1340,11 @@ impl ContactsStep {
                 .get(&tooth)
                 .filter(|(s, _)| s == stamp)
                 .map(|(_, text)| text.clone())
+        });
+        let note = note.or_else(|| {
+            current
+                .and_then(|a| a.report.fold_shortfall)
+                .map(fold_shortfall_note)
         });
         let busy = upstream.or(match self.running {
             Some(true) => Some("Adapting crown\u{2026}"),
@@ -2054,6 +2066,7 @@ mod tests {
         let base = Arc::new(Crown {
             mesh: TriMesh::new(vec![], vec![]),
             margin_vertices: vec![],
+            radial_pole: DVec3::ZERO,
             report: dentcraft_design::CrownReport {
                 min_thickness: 0.5,
                 thickened_area: 0.0,
@@ -2149,6 +2162,30 @@ mod tests {
         assert_eq!(card.note.as_deref(), Some(FOLD_FALLBACK_NOTE));
         assert_eq!(card.map_available, Some(true));
         assert!(step.settled(&case, &objects, t(36), &base), "kept as built");
+
+        // An adaptation that a fold stopped short of its target says how much remains.
+        let partial = adapt_result_to_outcome(
+            stamp,
+            (*base).clone(),
+            Ok(dentcraft_design::AdaptReport {
+                mesial_contact: None,
+                distal_contact: None,
+                min_occlusal_distance: Some(-0.207),
+                moved_area: 3.0,
+                thickness_ok: true,
+                fold_shortfall: Some(0.207),
+            }),
+        );
+        let Ok(AdaptOutcome::Adapted(partial)) = partial else {
+            panic!("expected an adapted crown");
+        };
+        assert!(
+            report_line(&partial.report).ends_with("0.207 mm short of the target (fold limit)")
+        );
+        step.notes.clear();
+        step.adapted.insert(t(36), partial);
+        let card = step.card(&case, &objects, t(36), Some(&base), None);
+        assert!(card.note.is_some_and(|n| n.contains("0.207 mm")));
 
         // Changing a contact target invalidates the stamp and clears the stale note.
         case.design

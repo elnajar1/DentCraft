@@ -39,14 +39,14 @@ pub use contacts::{
     NEIGHBOUR_BESIDE_CROWN_MM, NEIGHBOUR_BEYOND_EXTREME_MM, NEIGHBOUR_EXCLUDE_MM,
     NEIGHBOUR_KEEP_MM, NEIGHBOUR_MARGIN_GROW_MM, adapt_to_neighbours,
     adapt_to_neighbours_with_exclusions, antagonist_near, crop_neighbours, exclusion_mask,
-    signed_distance_at, signed_distance_map, trim_with_disc,
+    fold_shortfall_note, signed_distance_at, signed_distance_map, trim_with_disc,
 };
 pub use crown::contacts;
 pub use crown::{
     Crown, CrownParams, CrownPlacement, CrownReport, MIN_LEDGE_OVERRIDE, auto_placement,
     build_crown, original_size_placement,
 };
-pub use error::DesignError;
+pub use error::{CrownBuildLimit, DesignError};
 pub use inner::{InnerSurface, InnerSurfaceParams, inner_surface};
 pub use pontic::{
     GINGIVA_LATERAL_PAD_MM, PONTIC_CLEARANCE_MAX_MM, PONTIC_CLEARANCE_MIN_MM, PonticBase,

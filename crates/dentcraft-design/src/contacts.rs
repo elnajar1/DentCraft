@@ -11,8 +11,7 @@ use glam::DVec3;
 use rayon::prelude::*;
 
 use super::{
-    Crown, CrownParams, Polar, centroid, check_crossings, check_faces, face_samples,
-    validate_surface,
+    Crown, CrownParams, Polar, check_crossings, check_faces, face_samples, validate_surface,
 };
 use crate::{DesignError, InnerSurface, geometry::unit_axis};
 
@@ -330,6 +329,19 @@ pub struct AdaptReport {
     /// still respects the crown builder's 1 µm thickness tolerance. Inspect the
     /// distances for residual contact error, including unreachable/max_move cases.
     pub thickness_ok: bool,
+    /// Largest distance (mm) still missing to a target because the full move
+    /// would fold the crown; None when no fold limit left a contact unmet. A
+    /// thickness limit can apply as well, see `thickness_ok`.
+    pub fold_shortfall: Option<f64>,
+}
+
+/// User-facing note for [`AdaptReport::fold_shortfall`].
+pub fn fold_shortfall_note(shortfall: f64) -> String {
+    format!(
+        "Contacts adapted only partly: the full move would fold the crown. {shortfall:.3} mm \
+         remains to the target \u{2014} inspect the distance map and adjust the crown placement \
+         or the target."
+    )
 }
 
 fn distance(point: DVec3, other: &TriMesh, bvh: &Bvh) -> (f64, DVec3) {
@@ -582,6 +594,8 @@ struct Scan<'a> {
     bvh: Bvh,
     target: f64,
     grow: bool,
+    /// A fold refused the full last step toward the target (thickness may bind sooner).
+    fold_limited: bool,
     faces: Vec<Option<ScanFace>>,
     vertices: Vec<(DVec3, (f64, DVec3))>,
 }
@@ -777,6 +791,7 @@ fn prepare_outer<'a>(
         || !crown.mesh.is_closed()
         || !crown.mesh.is_consistently_oriented()
         || crown.mesh.signed_volume() <= 0.0
+        || !crown.radial_pole.is_finite()
     {
         return Err(DesignError::InvalidCrownSurface);
     }
@@ -815,7 +830,7 @@ fn prepare_outer<'a>(
         .map(|i| outer.triangle_cross(i))
         .collect();
     let polar = Polar {
-        origin: centroid(&inner.mesh, &inner.boundary).unwrap(),
+        origin: crown.radial_pole,
         x: DVec3::X,
         y: DVec3::Y,
         z: axis,
@@ -835,7 +850,10 @@ fn prepare_outer<'a>(
     };
     let initial = thickness.measure(&outer);
     if initial.1 > 0.001 {
-        return Err(DesignError::CrownThickness { deficit: initial.1 });
+        return Err(DesignError::CrownThickness {
+            deficit: initial.1,
+            reason: "crown is too thin before contacts",
+        });
     }
     Ok(OuterSetup {
         offset,
@@ -855,6 +873,8 @@ fn prepare_outer<'a>(
 struct GuardedStep {
     accepted_min: f64,
     thickness_blocked: bool,
+    /// A fold refused (part of) the full proposed move.
+    fold_limited: bool,
     progress: f64,
 }
 
@@ -871,6 +891,7 @@ fn apply_guarded_step(
     local_damping: bool,
 ) -> GuardedStep {
     let mut thickness_blocked = false;
+    let mut fold_limited = false;
     if local_damping {
         for _ in 0..10 {
             outer.positions.copy_from_slice(proposed);
@@ -886,6 +907,7 @@ fn apply_guarded_step(
                     }
                 }
             }
+            fold_limited |= any_bad_face;
             if !any_bad_face {
                 let measured = thickness.measure(outer);
                 if measured.1 <= 0.001 {
@@ -897,6 +919,7 @@ fn apply_guarded_step(
                     return GuardedStep {
                         accepted_min: measured.0,
                         thickness_blocked,
+                        fold_limited,
                         progress,
                     };
                 }
@@ -957,6 +980,7 @@ fn apply_guarded_step(
             if valid_faces {
                 thickness_blocked = true;
             }
+            fold_limited |= !valid_faces;
             hi = alpha;
         }
         alpha = (lo + hi) * 0.5;
@@ -973,6 +997,7 @@ fn apply_guarded_step(
     GuardedStep {
         accepted_min,
         thickness_blocked,
+        fold_limited,
         progress,
     }
 }
@@ -992,7 +1017,7 @@ fn moved_outer_area(original: &TriMesh, outer: &TriMesh) -> f64 {
 
 /// Adapt the outer cap, preserving inner and cervical vertices bit-for-bit.
 /// Input must be an unmodified `build_crown` assembly for this `inner` (or an
-/// earlier adaptation). Invalid inputs/errors leave the entire crown unchanged.
+/// earlier adaptation), with its `radial_pole`. Invalid inputs/errors leave the entire crown unchanged.
 /// Unreachable or conflicting contacts retain their measured residual distances.
 /// A conservative line search stops at the first thickness/fold constraint;
 /// this does not promise a global optimum for mutually incompatible scans.
@@ -1071,6 +1096,7 @@ pub fn adapt_to_neighbours_with_exclusions(
                     adapt.proximal_contact
                 },
                 grow: i != 2 && adapt.mode == AdaptMode::ShapePreserving,
+                fold_limited: false,
                 faces: Vec::new(),
                 vertices: Vec::new(),
             })
@@ -1083,6 +1109,7 @@ pub fn adapt_to_neighbours_with_exclusions(
     for _ in 0..8 {
         let mut progress = 0.0_f64;
         for scan in scans.iter_mut().flatten() {
+            scan.fold_limited = false;
             let moves = scan.proposal(&outer, &original, &locked, adapt);
             let previous = outer.positions.clone();
             let mut proposed: Vec<_> = previous
@@ -1118,6 +1145,7 @@ pub fn adapt_to_neighbours_with_exclusions(
             if step.thickness_blocked {
                 thickness_ok = false;
             }
+            scan.fold_limited |= step.fold_limited;
             minimum = step.accepted_min;
             progress = progress.max(step.progress);
         }
@@ -1131,19 +1159,28 @@ pub fn adapt_to_neighbours_with_exclusions(
         .iter_mut()
         .map(|s| s.as_mut().map(|s| s.inspect(&outer, &locked).minimum))
         .collect();
-    if scans.iter().zip(&distances).all(|(scan, measured)| {
-        scan.as_ref().is_none_or(|s| {
-            measured.is_some_and(|d| {
-                if s.grow {
-                    (d - s.target).abs() <= CONTACT_TOLERANCE_MM
-                } else {
-                    d >= s.target - CONTACT_TOLERANCE_MM
-                }
-            })
+    // (distance still missing to the target, stopped by a fold) per scan.
+    let residuals: Vec<_> = scans
+        .iter()
+        .flatten()
+        .zip(distances.iter().flatten())
+        .map(|(s, d)| {
+            let missing = if s.grow {
+                (d - s.target).abs()
+            } else {
+                s.target - d
+            };
+            (missing, s.fold_limited)
         })
-    }) {
+        .collect();
+    if residuals.iter().all(|r| r.0 <= CONTACT_TOLERANCE_MM) {
         thickness_ok = true;
     }
+    let fold_shortfall = residuals
+        .iter()
+        .filter(|r| r.1 && r.0 > CONTACT_TOLERANCE_MM)
+        .map(|r| r.0)
+        .reduce(f64::max);
     let moved_area = moved_outer_area(&original, &outer);
     // Commit only after every geometric check succeeds.
     let mut result = crown.mesh.clone();
@@ -1159,6 +1196,7 @@ pub fn adapt_to_neighbours_with_exclusions(
         min_occlusal_distance: distances[2],
         moved_area,
         thickness_ok,
+        fold_shortfall,
     })
 }
 
