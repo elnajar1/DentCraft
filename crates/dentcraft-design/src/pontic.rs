@@ -425,14 +425,12 @@ pub fn place_pontic_template(
     } else {
         None
     };
-    let mut x = gap.frame_x_hint.or(span_hint).unwrap_or_else(|| {
+    // The tooth numbers of two abutments say which way the span runs, so it beats the frame,
+    // whose front may be a guess.
+    let x = span_hint.or(gap.frame_x_hint).unwrap_or_else(|| {
         let helper = if w.x.abs() < 0.8 { DVec3::X } else { DVec3::Y };
         (helper - w * helper.dot(w)).normalize()
     });
-    if let (Some(sh), Some(fh)) = (span_hint, gap.frame_x_hint) {
-        // Align the mesiodistal axis with the span between abutments, keeping the facial sign.
-        x = if sh.dot(fh) < 0.0 { -sh } else { sh };
-    }
     let anchor = if neighbours.len() >= 2 {
         (neighbours[0].1 + neighbours[1].1) * 0.5
     } else if let Some(&(neighbour, only)) = neighbours.first() {
