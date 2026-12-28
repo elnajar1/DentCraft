@@ -1490,6 +1490,7 @@ mod tests {
                 distal_contact_mm: None,
                 moved_area_mm2: 1.0,
                 thickness_ok: true,
+                fold_shortfall_mm: None,
             }),
             notes: Vec::new(),
         }
