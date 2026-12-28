@@ -40,6 +40,7 @@ pub use contacts::{
     antagonist_near, crop_neighbours, fold_shortfall_note, signed_distance_at, signed_distance_map,
 };
 pub use crown::contacts;
+pub use crown::transform;
 pub use crown::{
     Crown, CrownParams, CrownPlacement, CrownReport, MIN_LEDGE_OVERRIDE, auto_placement,
     build_crown, original_size_placement,
@@ -55,6 +56,11 @@ pub use synthetic::{PreparedStump, StumpParams, prepared_stump};
 pub use thickness::{
     CrownThicknessQuery, THICKNESS_TOLERANCE_MM, ThicknessMeasurement, ThicknessSample,
     crown_thickness_map, signed_wall_thickness_at, wall_thickness_map,
+};
+pub use transform::{
+    CrownDragMode, CrownTransform, DragView, RotationDrag, drag_rotation_rad, drag_scale_factor,
+    drag_transform, enforce_minimum_thickness, ray_plane_intersection, view_plane_move,
+    view_plane_nudge,
 };
 
 pub mod margin;

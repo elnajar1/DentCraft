@@ -57,6 +57,21 @@ pub struct ScanColors {
     pub data: Arc<MeshData>,
 }
 
+/// Camera basis and keyboard modifiers for direct-manipulation viewport drags.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DragContext {
+    /// World ray under the pointer `(origin, unit direction)` in millimetres.
+    pub ray: (DVec3, DVec3),
+    /// Camera right, up, and forward unit directions in world space.
+    pub view_right: DVec3,
+    pub view_up: DVec3,
+    pub view_forward: DVec3,
+    /// Ctrl (or Cmd) held.
+    pub ctrl: bool,
+    /// Shift held.
+    pub shift: bool,
+}
+
 /// An interactive viewport tool. Every method has a do-nothing default.
 pub trait Tool {
     /// Shown in the toolbar menus and the status bar.
@@ -84,6 +99,17 @@ pub trait Tool {
     fn drag(&mut self, _handle: usize, _pointer: &Pointer) {}
     /// The drag of `handle` ended.
     fn drag_end(&mut self, _handle: usize, _pointer: &Pointer) {}
+    /// Whether the tool claims a primary drag starting along `ray` directly on its geometry
+    /// (for example dragging a crown mesh instead of orbiting the camera).
+    fn wants_surface_drag(&self, _ray: (DVec3, DVec3)) -> bool {
+        false
+    }
+    /// A primary surface drag claimed by [`Tool::wants_surface_drag`] started.
+    fn surface_drag_start(&mut self, _ctx: &DragContext) {}
+    /// The pointer moved or modifiers changed during a claimed surface drag.
+    fn surface_drag(&mut self, _ctx: &DragContext) {}
+    /// A claimed surface drag ended.
+    fn surface_drag_end(&mut self) {}
     /// Escape: drop work in progress and return true, or return false to be deactivated.
     fn cancel(&mut self) -> bool {
         false
@@ -114,22 +140,25 @@ pub trait Tool {
     }
 }
 
-/// The dispatcher: holds the active tool and the handle being dragged.
+/// The dispatcher: holds the active tool and the handle or surface being dragged.
 #[derive(Default)]
 pub struct Tools {
     active: Option<Box<dyn Tool>>,
     dragging: Option<usize>,
+    surface_dragging: bool,
 }
 
 impl Tools {
     pub fn activate(&mut self, tool: Box<dyn Tool>) {
         self.active = Some(tool);
         self.dragging = None;
+        self.surface_dragging = false;
     }
 
     pub fn deactivate(&mut self) {
         self.active = None;
         self.dragging = None;
+        self.surface_dragging = false;
     }
 
     /// Name of the active tool.
@@ -140,6 +169,46 @@ impl Tools {
     /// Handle being dragged.
     pub fn dragging(&self) -> Option<usize> {
         self.dragging
+    }
+
+    /// Whether a surface drag claimed by the active tool is in progress.
+    pub fn surface_dragging(&self) -> bool {
+        self.surface_dragging
+    }
+
+    /// Whether the active tool owns the current primary drag (handle or surface).
+    pub fn is_dragging(&self) -> bool {
+        self.dragging.is_some() || self.surface_dragging
+    }
+
+    pub fn wants_surface_drag(&self, ray: (DVec3, DVec3)) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|t| t.wants_surface_drag(ray))
+    }
+
+    pub fn surface_drag_start(&mut self, ctx: &DragContext) {
+        if let Some(t) = &mut self.active {
+            self.surface_dragging = true;
+            t.surface_drag_start(ctx);
+        }
+    }
+
+    pub fn surface_drag(&mut self, ctx: &DragContext) {
+        if self.surface_dragging
+            && let Some(t) = &mut self.active
+        {
+            t.surface_drag(ctx);
+        }
+    }
+
+    pub fn surface_drag_end(&mut self) {
+        if self.surface_dragging {
+            self.surface_dragging = false;
+            if let Some(t) = &mut self.active {
+                t.surface_drag_end();
+            }
+        }
     }
 
     pub fn picks_surface(&self) -> bool {
@@ -191,6 +260,12 @@ impl Tools {
     /// Escape: the tool drops its work in progress, or is deactivated when it has none.
     pub fn escape(&mut self) {
         self.dragging = None;
+        if self.surface_dragging {
+            self.surface_dragging = false;
+            if let Some(t) = &mut self.active {
+                t.surface_drag_end();
+            }
+        }
         if let Some(t) = &mut self.active
             && !t.cancel()
         {

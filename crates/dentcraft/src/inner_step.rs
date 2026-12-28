@@ -258,6 +258,23 @@ pub(crate) struct Prep {
     pub(crate) centroid: DVec3,
 }
 
+#[cfg(test)]
+impl Prep {
+    pub(crate) fn for_test(
+        tooth: Fdi,
+        margin: Vec<DVec3>,
+        region: Vec<u32>,
+        centroid: DVec3,
+    ) -> Self {
+        Self {
+            tooth,
+            margin,
+            region,
+            centroid,
+        }
+    }
+}
+
 /// State shared by the tool and the step.
 #[derive(Default)]
 struct Shared {
