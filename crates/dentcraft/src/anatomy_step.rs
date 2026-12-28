@@ -1671,7 +1671,14 @@ mod tests {
         let axis = surface.axis;
         let mut history = History::default();
         let mut step = AnatomyStep::new(None, LibrarySource::default());
-        for _ in 0..6000 {
+        // A deadline, not an iteration count: on a loaded test machine the crown job can take
+        // over a minute (as `export_step`'s `wait_export_finished` allows for).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{tooth:?}: crown job timed out"
+            );
             orient.update(&mut case.design, &mut history);
             let orienting =
                 orient.before_crown(&objects, &case.design, &[tooth], FrontHints::default());
