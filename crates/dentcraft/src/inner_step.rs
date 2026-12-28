@@ -470,6 +470,18 @@ impl InnerStep {
         (Key::of(design, material, tooth).as_ref() == Some(key)).then(|| surface.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_built_for_test(
+        &mut self,
+        design: &Design,
+        material: &Material,
+        tooth: Fdi,
+        surface: Arc<InnerSurface>,
+    ) {
+        let key = Key::of(design, material, tooth).expect("a margin and an axis");
+        self.built.insert(tooth, (key, surface));
+    }
+
     /// Forgets the open case's surface, jobs and error; keeps the Section toggle.
     pub fn reset(&mut self) {
         let section = self.section;

@@ -3,8 +3,14 @@
 use dentcraft_mesh::TriMesh;
 use glam::DVec3;
 
-/// Parses OBJ text; polygons are fan-triangulated and negative indices are relative.
+/// Parses OBJ text; polygons are fan-triangulated, triangles that repeat a vertex index are
+/// dropped and negative indices are relative.
 pub fn read_obj(bytes: &[u8]) -> Result<TriMesh, String> {
+    parse(bytes).map(|mesh| crate::drop_collapsed(mesh).mesh)
+}
+
+/// Parses the file, keeping triangles that repeat a vertex index.
+pub(crate) fn parse(bytes: &[u8]) -> Result<TriMesh, String> {
     let text = String::from_utf8_lossy(bytes);
     let mut mesh = TriMesh::default();
     let mut polygon: Vec<u32> = Vec::new();
