@@ -123,8 +123,14 @@ Slices, one PR each, with before and after screenshots:
    until the bite matters.
 4. **Honest check screen (`UX4`)**, after the quality checks (#22): green, amber or red per check, in
    plain words, with a button that goes to the step that fixes it. "Ready" only when nothing is red.
-5. **Arabic interface (`UX5`)**: right-to-left text and layout. egui has no bidirectional text, so it
-   starts with a small trial of text shaping before any translation.
+5. **Arabic interface (`UX5`)**, requested by the owner on 2026-12-27, with correct dental terms:
+   - `UX5a`: joined letters and right-to-left text in every label. egui 0.37 does not reorder
+     bidirectional text, so this comes first, with a small trial.
+   - `UX5b`: the full translation, using only the words in `docs/arabic-terms.md`. A test fails when a
+     string is missing or uses another word for a listed term.
+   - `UX5c`: right-to-left layout: panels, Next/Back and progress mirrored; numbers, units and the
+     3D view are not.
+   Done when the owner designs the demo crown in Arabic and has approved every word in the list.
 
 Done when a person who has not used DentCraft designs and exports the demo crown from the start screen
 in under 10 minutes without asking a question. The owner is the first tester; every hesitation becomes
